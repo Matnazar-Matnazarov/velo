@@ -1,0 +1,14 @@
+[package]
+name = "kino-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kino-core.workspace = true
+log.workspace = true
+rusty_h264-decoder = { version = "0.19", default-features = false, features = ["std", "asm"] }
+rusty_h264-common = { version = "0.19", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+kino-demux.workspace = true
