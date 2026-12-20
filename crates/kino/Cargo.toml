@@ -10,6 +10,7 @@ kino-core.workspace = true
 kino-demux.workspace = true
 kino-video = { path = "../kino-video" }
 kino-render = { path = "../kino-render" }
+kino-audio = { path = "../kino-audio" }
 log.workspace = true
 winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle", "x11", "rwh_06"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }

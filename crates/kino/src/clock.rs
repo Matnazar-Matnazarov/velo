@@ -1,33 +1,79 @@
-//! Playback clock. Will be driven by the audio device once audio lands;
-//! until then it follows the monotonic system clock.
+//! Playback clock.
+//!
+//! Runs on the monotonic system clock and is pulled onto the sound card's
+//! clock while audio is playing, so video follows what is heard. When audio
+//! stops advancing (it ended, or there is none) the system clock carries on
+//! alone, so the picture never freezes waiting for sound.
 
 use std::time::{Duration, Instant};
 
+use kino_audio::AudioOutput;
 use kino_core::Micros;
+
+/// Audio and system clocks may differ this much before the clock is moved.
+const MAX_DRIFT: Micros = 20_000;
 
 pub struct Clock {
     /// Media position at `anchor`.
     base: Micros,
     anchor: Instant,
     paused: bool,
+    audio: Option<AudioOutput>,
+    last_audio: Option<Micros>,
+    volume: f32,
+    muted: bool,
 }
 
 impl Clock {
     pub fn new() -> Self {
-        Self { base: 0, anchor: Instant::now(), paused: true }
+        Self {
+            base: 0,
+            anchor: Instant::now(),
+            paused: true,
+            audio: None,
+            last_audio: None,
+            volume: 1.0,
+            muted: false,
+        }
     }
 
-    pub fn now(&self) -> Micros {
+    pub fn attach_audio(&mut self, a: AudioOutput) {
+        a.set_paused(self.paused);
+        self.audio = Some(a);
+        self.apply_volume();
+    }
+
+    fn system_now(&self) -> Micros {
+        if self.paused { self.base } else { self.base + self.anchor.elapsed().as_micros() as Micros }
+    }
+
+    pub fn now(&mut self) -> Micros {
+        let sys = self.system_now();
         if self.paused {
-            self.base
-        } else {
-            self.base + self.anchor.elapsed().as_micros() as Micros
+            return sys;
         }
+        if let Some(a) = self.audio.as_ref().and_then(AudioOutput::position)
+            && self.last_audio != Some(a)
+        {
+            // Audio is advancing: it is the reference.
+            self.last_audio = Some(a);
+            if (a - sys).abs() > MAX_DRIFT {
+                self.set(a);
+                return a;
+            }
+        }
+        sys
     }
 
     pub fn set(&mut self, pos: Micros) {
         self.base = pos;
         self.anchor = Instant::now();
+    }
+
+    /// Jump after a seek: audio restarts from new samples, forget the old ones.
+    pub fn reset_to(&mut self, pos: Micros) {
+        self.set(pos);
+        self.last_audio = None;
     }
 
     pub fn paused(&self) -> bool {
@@ -38,13 +84,19 @@ impl Clock {
         if self.paused {
             self.anchor = Instant::now();
             self.paused = false;
+            if let Some(a) = &self.audio {
+                a.set_paused(false);
+            }
         }
     }
 
     pub fn pause(&mut self) {
         if !self.paused {
-            self.base = self.now();
+            self.base = self.system_now();
             self.paused = true;
+            if let Some(a) = &self.audio {
+                a.set_paused(true);
+            }
         }
     }
 
@@ -53,9 +105,28 @@ impl Clock {
     }
 
     /// Wall-clock instant at which the media reaches `pos` (if playing).
-    pub fn instant_of(&self, pos: Micros) -> Instant {
+    pub fn instant_of(&mut self, pos: Micros) -> Instant {
         let ahead = (pos - self.now()).max(0) as u64;
         Instant::now() + Duration::from_micros(ahead)
+    }
+
+    pub fn change_volume(&mut self, delta: f32) -> f32 {
+        self.volume = (self.volume + delta).clamp(0.0, 1.5);
+        self.muted = false;
+        self.apply_volume();
+        self.volume
+    }
+
+    pub fn toggle_mute(&mut self) -> bool {
+        self.muted = !self.muted;
+        self.apply_volume();
+        self.muted
+    }
+
+    fn apply_volume(&self) {
+        if let Some(a) = &self.audio {
+            a.set_volume(if self.muted { 0.0 } else { self.volume });
+        }
     }
 }
 

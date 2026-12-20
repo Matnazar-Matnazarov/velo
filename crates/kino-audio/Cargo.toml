@@ -1,0 +1,20 @@
+[package]
+name = "kino-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kino-core.workspace = true
+log.workspace = true
+symphonia-core = "0.6"
+symphonia-codec-aac = "0.6"
+symphonia-codec-vorbis = "0.6"
+symphonia-bundle-flac = "0.6"
+symphonia-bundle-mp3 = "0.6"
+symphonia-codec-pcm = "0.6"
+symphonia-opus = "0.1"
+cpal = "0.18"
+
+[dev-dependencies]
+kino-demux.workspace = true

@@ -62,7 +62,7 @@ impl Player {
         self.next = None;
         self.seek_target = Some(to);
         self.ended = false;
-        self.clock.set(to);
+        self.clock.reset_to(to);
     }
 
     /// Takes what the decoder has produced and decides what to show.
@@ -139,7 +139,8 @@ impl Player {
         if self.clock.paused() || self.ended {
             return None;
         }
-        self.next.as_ref().map(|f| self.clock.instant_of(f.pts))
+        let pts = self.next.as_ref()?.pts;
+        Some(self.clock.instant_of(pts))
     }
 
     fn toggle_fullscreen(&self) {
@@ -157,15 +158,24 @@ impl Player {
                     self.clock.toggle();
                 }
             }
-            Key::Named(NamedKey::ArrowRight) => self.seek_to(self.clock.now() + SEEK_STEP),
-            Key::Named(NamedKey::ArrowLeft) => self.seek_to(self.clock.now() - SEEK_STEP),
+            Key::Named(NamedKey::ArrowRight) => {
+                let t = self.clock.now();
+                self.seek_to(t + SEEK_STEP)
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                let t = self.clock.now();
+                self.seek_to(t - SEEK_STEP)
+            }
             Key::Named(NamedKey::Home) => self.seek_to(0),
+            Key::Named(NamedKey::ArrowUp) => log::info!("volume {:.0} %", self.clock.change_volume(0.05) * 100.0),
+            Key::Named(NamedKey::ArrowDown) => log::info!("volume {:.0} %", self.clock.change_volume(-0.05) * 100.0),
             Key::Named(NamedKey::Escape) if self.window().fullscreen().is_some() => {
                 self.window().set_fullscreen(None)
             }
             Key::Named(NamedKey::Escape) => event_loop.exit(),
             Key::Character(c) => match c.as_str() {
                 "f" | "F" => self.toggle_fullscreen(),
+                "m" | "M" => log::info!("muted: {}", self.clock.toggle_mute()),
                 "q" | "Q" => event_loop.exit(),
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     // 0..9 jump to 0 %..90 %.
@@ -187,9 +197,25 @@ impl ApplicationHandler<Wake> for Player {
             return;
         }
         let proxy = self.proxy.clone();
-        let pipeline = match Pipeline::start(self.path.clone(), self.mode, move || {
+        let mut audio_out = None;
+        let open_audio = |a: &kino_core::StreamInfo| match kino_audio::AudioOutput::open(a.sample_rate) {
+            Ok(o) => {
+                let sink = o.sink();
+                audio_out = Some(o);
+                Some(sink)
+            }
+            Err(e) => {
+                log::warn!("no sound: {e}");
+                None
+            }
+        };
+        let started = Pipeline::start(self.path.clone(), self.mode, open_audio, move || {
             let _ = proxy.send_event(Wake);
-        }) {
+        });
+        if let Some(o) = audio_out {
+            self.clock.attach_audio(o);
+        }
+        let pipeline = match started {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("kino: {}: {e}", self.path.display());
@@ -221,13 +247,20 @@ impl ApplicationHandler<Wake> for Player {
         let size = window.inner_size();
         match Renderer::new(event_loop.owned_display_handle(), window.clone(), size.width, size.height) {
             Ok(r) => {
+                let audio = pipeline
+                    .info
+                    .audio
+                    .as_ref()
+                    .map(|a| format!("{} {} Hz {} ch", a.codec, a.sample_rate, a.channels))
+                    .unwrap_or_else(|| "no audio".into());
                 log::info!(
-                    "{}: {}x{} {} via {}, GPU {}",
+                    "{}: {}x{} {} via {}, {}, GPU {}",
                     name,
                     pipeline.info.video.width,
                     pipeline.info.video.height,
                     pipeline.info.video.codec,
                     pipeline.info.decoder,
+                    audio,
                     r.adapter_name()
                 );
                 self.renderer = Some(r);
@@ -300,7 +333,7 @@ impl Player {
 
 fn usage() -> ! {
     eprintln!("usage: kino [--cpu | --gpu] <file>");
-    eprintln!("keys: space pause, ←/→ seek 5 s, 0-9 jump, f fullscreen, q quit");
+    eprintln!("keys: space pause, ←/→ seek 5 s, ↑/↓ volume, m mute, 0-9 jump, f fullscreen, q quit");
     std::process::exit(2);
 }
 

@@ -12,5 +12,6 @@ rust-version = "1.90"
 [workspace.dependencies]
 kino-core = { path = "crates/kino-core" }
 kino-demux = { path = "crates/kino-demux" }
+kino-audio = { path = "crates/kino-audio" }
 thiserror = "2"
 log = "0.4"
