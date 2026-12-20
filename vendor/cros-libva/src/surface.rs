@@ -348,6 +348,17 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 
     /// Returns a PRIME descriptor for this surface.
     pub fn export_prime(&self) -> Result<DrmPrimeSurfaceDescriptor, VaError> {
+        self.export_prime_layers(true)
+    }
+
+    /// kino: like `export_prime`, but `composed = false` exports one layer
+    /// per plane (Y as R8, UV as GR88), which single-plane importers need.
+    pub fn export_prime_layers(&self, composed: bool) -> Result<DrmPrimeSurfaceDescriptor, VaError> {
+        let layers_flag = if composed {
+            bindings::VA_EXPORT_SURFACE_COMPOSED_LAYERS
+        } else {
+            bindings::VA_EXPORT_SURFACE_SEPARATE_LAYERS
+        };
         let mut desc: bindings::VADRMPRIMESurfaceDescriptor = Default::default();
 
         va_check(unsafe {
@@ -355,7 +366,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
                 self.display.handle(),
                 self.id(),
                 bindings::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                bindings::VA_EXPORT_SURFACE_READ_ONLY | bindings::VA_EXPORT_SURFACE_COMPOSED_LAYERS,
+                bindings::VA_EXPORT_SURFACE_READ_ONLY | layers_flag,
                 &mut desc as *mut _ as *mut c_void,
             )
         })?;

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use kino_core::Micros;
 use kino_render::ui::{Color, Painter, Rect, rgba};
 
+use crate::settings::{LONG_STEPS, SHORT_STEPS, SeekMode, Settings, VOLUME_STEPS};
+
 const IDLE: Duration = Duration::from_millis(2500);
 const FADE: f32 = 0.16; // seconds for a full fade
 const FLASH: Duration = Duration::from_millis(700);
@@ -41,6 +43,11 @@ pub enum Hit {
     Volume,
     Fullscreen,
     Close,
+    Gear,
+    /// A choice in the settings panel: (row, option).
+    Choice(u8, u8),
+    /// Elsewhere inside the settings panel.
+    Panel,
 }
 
 impl Hit {
@@ -67,6 +74,7 @@ pub struct View<'a> {
     pub fullscreen: bool,
     pub title: &'a str,
     pub subtitle: &'a str,
+    pub settings: &'a Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +90,7 @@ struct Layout {
     time_x: f32,
     row_y: f32,
     fullscreen: Rect,
+    gear: Rect,
     close: Rect,
 }
 
@@ -105,8 +114,57 @@ fn layout((w, h): (f32, f32)) -> Layout {
         time_x: volume.x + volume.w + 18.0,
         row_y,
         fullscreen: btn(w - PAD + 8.0 - BTN),
+        gear: btn(w - PAD + 8.0 - 2.0 * BTN),
         close: Rect::new(w - 12.0 - BTN, 12.0, BTN, BTN),
     }
+}
+
+const PANEL_W: f32 = 312.0;
+const ROW_H: f32 = 60.0;
+const PANEL_PAD: f32 = 16.0;
+
+/// Rows of the settings panel: title and option labels.
+fn panel_rows() -> [(&'static str, Vec<String>); 4] {
+    let secs = |s: u32| if s >= 60 && s % 60 == 0 { format!("{}m", s / 60) } else { format!("{s}s") };
+    [
+        ("Sakrash  \u{2190} \u{2192}", SHORT_STEPS.iter().map(|&s| secs(s)).collect()),
+        ("Uzoq sakrash  Shift / J L", LONG_STEPS.iter().map(|&s| secs(s)).collect()),
+        ("Seek rejimi", SeekMode::ALL.iter().map(|m| m.label().to_string()).collect()),
+        ("Ovoz qadami  \u{2191} \u{2193}", VOLUME_STEPS.iter().map(|v| format!("{v}%")).collect()),
+    ]
+}
+
+/// Which option of each row is selected.
+fn selected(s: &Settings) -> [Option<usize>; 4] {
+    [
+        SHORT_STEPS.iter().position(|&v| v == s.seek_short),
+        LONG_STEPS.iter().position(|&v| v == s.seek_long),
+        SeekMode::ALL.iter().position(|&m| m == s.seek_mode),
+        VOLUME_STEPS.iter().position(|&v| v == s.volume_step),
+    ]
+}
+
+struct PanelLayout {
+    panel: Rect,
+    /// Segment rects per row.
+    rows: Vec<Vec<Rect>>,
+}
+
+fn panel_layout((w, h): (f32, f32)) -> PanelLayout {
+    let rows = panel_rows();
+    let ph = PANEL_PAD * 2.0 + 26.0 + ROW_H * rows.len() as f32;
+    let panel = Rect::new((w - PAD - PANEL_W).max(8.0), (h - 92.0 - ph).max(8.0), PANEL_W.min(w - 16.0), ph);
+    let inner_w = panel.w - 2.0 * PANEL_PAD;
+    let rects = rows
+        .iter()
+        .enumerate()
+        .map(|(r, (_, opts))| {
+            let y = panel.y + PANEL_PAD + 26.0 + r as f32 * ROW_H + 22.0;
+            let seg = inner_w / opts.len() as f32;
+            (0..opts.len()).map(|i| Rect::new(panel.x + PANEL_PAD + i as f32 * seg, y, seg, 30.0)).collect()
+        })
+        .collect();
+    PanelLayout { panel, rows: rects }
 }
 
 pub fn format_time(t: Micros) -> String {
@@ -125,6 +183,7 @@ pub struct Osd {
     pub adjusting_volume: bool,
     flash: Option<(Flash, Instant)>,
     size: (f32, f32),
+    pub settings_open: bool,
 }
 
 impl Osd {
@@ -140,6 +199,7 @@ impl Osd {
             adjusting_volume: false,
             flash: None,
             size: (1.0, 1.0),
+            settings_open: false,
         }
     }
 
@@ -155,6 +215,19 @@ impl Osd {
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         let l = layout(self.size);
         let shown = self.shown > 0.05;
+        if shown && self.settings_open {
+            let pl = panel_layout(self.size);
+            for (r, row) in pl.rows.iter().enumerate() {
+                for (i, rect) in row.iter().enumerate() {
+                    if rect.contains(x, y) {
+                        return Hit::Choice(r as u8, i as u8);
+                    }
+                }
+            }
+            if pl.panel.contains(x, y) {
+                return Hit::Panel;
+            }
+        }
         if shown {
             for (r, h) in [
                 (l.close, Hit::Close),
@@ -164,6 +237,7 @@ impl Osd {
                 (l.mute, Hit::Mute),
                 (l.volume.grow(4.0), Hit::Volume),
                 (l.fullscreen, Hit::Fullscreen),
+                (l.gear, Hit::Gear),
                 (l.seek.grow(2.0), Hit::Seek),
             ] {
                 if r.contains(x, y) {
@@ -189,7 +263,7 @@ impl Osd {
     }
 
     fn wanted(&self, paused: bool, now: Instant) -> f32 {
-        let keep = paused || self.scrubbing || self.adjusting_volume || self.hover.is_control() || now < self.active_until;
+        let keep = paused || self.settings_open || self.scrubbing || self.adjusting_volume || self.hover.is_control() || now < self.active_until;
         if keep { 1.0 } else { 0.0 }
     }
 
@@ -215,7 +289,7 @@ impl Osd {
         let frame = now + Duration::from_millis(16);
         if self.shown != target {
             next = Some(frame);
-        } else if target == 1.0 && !paused && !self.scrubbing && !self.hover.is_control() {
+        } else if target == 1.0 && !paused && !self.settings_open && !self.scrubbing && !self.hover.is_control() {
             next = Some(self.active_until.max(now));
         }
         if let Some((_, at)) = &self.flash {
@@ -300,6 +374,11 @@ impl Osd {
         btn_bg(p, l.forward, Hit::Forward, self);
         btn_bg(p, l.mute, Hit::Mute, self);
         btn_bg(p, l.fullscreen, Hit::Fullscreen, self);
+        btn_bg(p, l.gear, Hit::Gear, self);
+        if self.settings_open {
+            let (cx, cy) = l.gear.center();
+            p.circle(cx, cy, 18.0, white(0.2 * a));
+        }
 
         let fg = white(0.95 * a);
         skip_icon(p, l.back, -1.0, fg);
@@ -331,6 +410,41 @@ impl Osd {
         p.text(x + pw, base, &format!("  /  {dur}"), 13.0, white(0.55 * a));
 
         fullscreen_icon(p, l.fullscreen, v.fullscreen, fg);
+        gear_icon(p, l.gear, fg);
+
+        if self.settings_open {
+            self.paint_panel(p, v.settings, a);
+        }
+    }
+
+    fn paint_panel(&self, p: &mut Painter, s: &Settings, a: f32) {
+        let pl = panel_layout(self.size);
+        let r = pl.panel;
+        // Soft shadow, then the card.
+        p.rect(r.grow(6.0), 18.0, black(0.18 * a));
+        p.rect(r, 14.0, rgba(0x17181c, 0.96 * a));
+        p.text(r.x + PANEL_PAD, r.y + PANEL_PAD + 14.0, "Sozlamalar", 15.0, white(0.96 * a));
+        let rows = panel_rows();
+        let sel = selected(s);
+        for (ri, ((title, opts), rects)) in rows.iter().zip(&pl.rows).enumerate() {
+            let ty = rects[0].y - 8.0;
+            p.text(r.x + PANEL_PAD, ty, title, 12.0, white(0.55 * a));
+            let track = Rect::new(rects[0].x, rects[0].y, rects.last().map_or(0.0, |l| l.x + l.w) - rects[0].x, 30.0);
+            p.rect(track, 9.0, white(0.07 * a));
+            for (i, (label, rect)) in opts.iter().zip(rects).enumerate() {
+                let on = sel[ri] == Some(i);
+                let hot = self.hover == Hit::Choice(ri as u8, i as u8);
+                let cell = rect.grow(-2.0);
+                if on {
+                    p.rect(cell, 7.0, accent(a));
+                } else if hot {
+                    p.rect(cell, 7.0, white(0.1 * a));
+                }
+                let tw = p.measure(label, 13.0);
+                let (cx, cy) = cell.center();
+                p.text(cx - tw / 2.0, cy + 4.5, label, 13.0, white(if on { a } else { 0.82 * a }));
+            }
+        }
     }
 }
 
@@ -396,6 +510,16 @@ fn speaker_icon(p: &mut Painter, r: Rect, muted: bool, volume: f32, c: Color) {
     }
 }
 
+fn gear_icon(p: &mut Painter, r: Rect, c: Color) {
+    let (cx, cy) = r.center();
+    // Eight teeth around a ring.
+    for k in 0..8 {
+        let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+        p.circle(cx + 7.6 * ang.cos(), cy + 7.6 * ang.sin(), 2.1, c);
+    }
+    p.ring(cx, cy, 7.0, 3.2, c);
+}
+
 fn fullscreen_icon(p: &mut Painter, r: Rect, inside: bool, c: Color) {
     // Four corner brackets: arms point inward for "enter", outward for "leave".
     let (cx, cy) = r.center();
@@ -421,6 +545,23 @@ mod tests {
         assert_eq!(format_time(0), "0:00");
         assert_eq!(format_time(65_500_000), "1:05");
         assert_eq!(format_time(3_725_000_000), "1:02:05");
+    }
+
+    #[test]
+    fn settings_panel_choices_are_hit() {
+        let mut o = Osd::new();
+        o.size = (1280.0, 720.0);
+        o.settings_open = true;
+        let pl = panel_layout(o.size);
+        let (x, y) = pl.rows[2][1].center();
+        assert_eq!(o.hit(x, y), Hit::Choice(2, 1));
+        assert_eq!(o.hit(pl.panel.x + 5.0, pl.panel.y + 5.0), Hit::Panel);
+        let l = layout(o.size);
+        let (x, y) = l.gear.center();
+        assert_eq!(o.hit(x, y), Hit::Gear);
+        // Panel fits inside the window even when small.
+        let small = panel_layout((360.0, 640.0));
+        assert!(small.panel.x >= 0.0 && small.panel.x + small.panel.w <= 360.0);
     }
 
     #[test]

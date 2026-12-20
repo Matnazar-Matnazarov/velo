@@ -70,6 +70,7 @@ impl VideoDecoder for H264Cpu {
             Ok(Some(f)) => {
                 let (w, h) = (f.width, f.height);
                 self.reorder.push(VideoFrame {
+                    gpu: None,
                     pts: p.pts,
                     width: w as u32,
                     height: h as u32,
@@ -87,6 +88,10 @@ impl VideoDecoder for H264Cpu {
                 Err(Error::Decode(format!("h264: {e:?}")))
             }
         }
+    }
+
+    fn disposable(&self, p: &Packet) -> bool {
+        crate::nal::disposable(&p.data, self.len_size, false)
     }
 
     fn receive(&mut self) -> Option<VideoFrame> {

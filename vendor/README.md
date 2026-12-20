@@ -7,3 +7,4 @@
   when the ChromeOS-only `GBM_BO_USE_HW_VIDEO_DECODER` flag is rejected
   (desktop Mesa). Test data removed.
   Also: `VaapiDecodedHandle::surface` made public for vaGetImage readback.
+- `cros-libva`: `Surface::export_prime_layers` can export one DMA-BUF layer per plane.

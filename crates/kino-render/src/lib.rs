@@ -91,6 +91,8 @@ fn fs(i: V) -> @location(0) vec4<f32> {
 struct Planes {
     size: (u32, u32),
     format: PixelFormat,
+    /// Imported from a DMA-BUF: not writable, replaced every frame.
+    imported: bool,
     textures: [wgpu::Texture; 3],
     bind: wgpu::BindGroup,
 }
@@ -111,6 +113,8 @@ pub struct Renderer {
     adapter_name: String,
     has_r16: bool,
     ui: ui::UiPipeline,
+    /// 1x1 stand-in for the unused third plane of semi-planar frames.
+    dummy: wgpu::Texture,
 }
 
 impl Renderer {
@@ -263,8 +267,20 @@ impl Renderer {
         });
 
         let ui = ui::UiPipeline::new(&device, config.format);
+        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy plane"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
         Ok(Self {
             ui,
+            dummy,
             surface,
             device,
             queue,
@@ -304,6 +320,7 @@ impl Renderer {
         if let Some(p) = &self.planes
             && p.size == (f.width, f.height)
             && p.format == f.format
+            && !p.imported
         {
             return;
         }
@@ -346,11 +363,108 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, textures, bind });
+        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: false, textures, bind });
+    }
+
+    /// Whether frames can be shown straight from GPU memory (DMA-BUF).
+    pub fn supports_dmabuf(&self) -> bool {
+        // SAFETY: only reads the list of enabled extensions.
+        let Some(dev) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else { return false };
+        let ext = dev.enabled_device_extensions();
+        let has = |n: &str| ext.iter().any(|e| e.to_str() == Ok(n));
+        has("VK_EXT_external_memory_dma_buf") && has("VK_EXT_image_drm_format_modifier") && has("VK_KHR_external_memory_fd")
+    }
+
+    fn import_plane(
+        &self,
+        p: &kino_core::DmaBufPlane,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, String> {
+        let fd = p.fd.try_clone().map_err(|e| format!("dup: {e}"))?;
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: Some("dmabuf plane"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::wgt::TextureUses::RESOURCE,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            texture_binding_view_dimension: None,
+            view_formats: vec![],
+        };
+        // SAFETY: the fd is a DMA-BUF exported by the VA driver for a picture
+        // of this size; offset, pitch and modifier come from the same export.
+        let raw = unsafe {
+            let dev = self.device.as_hal::<wgpu::hal::api::Vulkan>().ok_or("not Vulkan")?;
+            dev.texture_from_dmabuf_fd(fd, &hal_desc, p.modifier, p.pitch, p.offset)
+                .map_err(|e| format!("import: {e}"))?
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("dmabuf plane"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        };
+        // SAFETY: `raw` was created from `desc`; its contents are already
+        // valid (decoded), so wgpu must not clear it.
+        Ok(unsafe {
+            self.device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                raw,
+                &desc,
+                wgpu::wgt::TextureUses::UNINITIALIZED,
+                true,
+            )
+        })
+    }
+
+    fn upload_dmabuf(&mut self, f: &VideoFrame, d: &kino_core::DmaBuf) -> Result<(), String> {
+        use wgpu::TextureFormat as T;
+        if d.planes.len() < 2 {
+            return Err("DMA-BUF frame without two planes".into());
+        }
+        let y = self.import_plane(&d.planes[0], f.width, f.height, T::R8Unorm)?;
+        let uv = self.import_plane(&d.planes[1], f.width.div_ceil(2), f.height.div_ceil(2), T::Rg8Unorm)?;
+        let dummy = self.dummy.clone();
+        let views = [y.create_view(&Default::default()), uv.create_view(&Default::default()), dummy.create_view(&Default::default())];
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv dmabuf"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: true, textures: [y, uv, dummy], bind });
+        Ok(())
     }
 
     /// Uploads a frame; it is shown by the next [`Renderer::draw`].
     pub fn upload(&mut self, f: &VideoFrame) {
+        if let Some(d) = &f.gpu {
+            if let Err(e) = self.upload_dmabuf(f, d) {
+                // Later frames come through the CPU instead.
+                log::warn!("zero-copy disabled: {e}");
+                kino_core::ZERO_COPY.store(false, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            self.matrix = yuv_matrix(f.color, f.full_range, 1.0);
+            self.semi_planar = true;
+            self.video_size = (f.width, f.height);
+            self.write_uniforms();
+            return;
+        }
         if matches!(f.format, PixelFormat::I420P10 | PixelFormat::P010) && !self.has_r16 {
             log::warn!("10-bit frame dropped: GPU lacks 16-bit normalised textures");
             return;

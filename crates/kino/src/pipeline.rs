@@ -34,6 +34,8 @@ pub struct MediaInfo {
     pub audio: Option<StreamInfo>,
     pub duration: Option<Micros>,
     pub decoder: &'static str,
+    /// Video keyframe times, ascending; empty if the container has no index.
+    pub keyframes: Vec<Micros>,
 }
 
 pub struct Pipeline {
@@ -83,6 +85,7 @@ impl Pipeline {
         }
         let sink = audio.as_ref().map(|a| a.sink.clone());
         let duration = demux.duration();
+        let keyframes = demux.keyframes();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let (out_tx, out_rx) = mpsc::sync_channel::<Output>(AHEAD);
@@ -109,6 +112,7 @@ impl Pipeline {
                 // Media time the user asked for; earlier audio is cut so sound
                 // starts exactly where the picture does.
                 let mut audio_from: Micros = Micros::MIN;
+                let mut skip_until: Micros = Micros::MIN;
                 let send = |tx: &SyncSender<Output>, o: Output| {
                     let ok = tx.send(o).is_ok();
                     wake();
@@ -141,6 +145,7 @@ impl Pipeline {
                                     a.sink.clear();
                                 }
                                 audio_from = to;
+                                skip_until = to - 100_000;
                                 ended = false;
                                 if let Err(e) = demux.seek(to) {
                                     log::warn!("seek failed: {e}");
@@ -151,6 +156,11 @@ impl Pipeline {
 
                     match demux.read_packet() {
                         Ok(Some(p)) if p.stream == video.index => {
+                            // Pictures before a seek target are decoded only to
+                            // rebuild references; ones nothing refers to are skipped.
+                            if p.pts < skip_until && decoder.disposable(&p) {
+                                continue;
+                            }
                             if let Err(e) = decoder.send(&p) {
                                 // The decoder has reset itself and waits for the next keyframe.
                                 log::warn!("{e}");
@@ -192,7 +202,7 @@ impl Pipeline {
             })
             .map_err(|e| e.to_string())?;
         let decoder = ready_rx.recv().map_err(|_| "decode thread died".to_string())??;
-        let info = MediaInfo { video, audio: audio_info, duration, decoder };
+        let info = MediaInfo { video, audio: audio_info, duration, decoder, keyframes };
 
         Ok(Self { cmd: cmd_tx, frames: out_rx, thread: Some(thread), sink, info })
     }
@@ -266,7 +276,13 @@ mod tests {
         let after = frames_until_end(&p, 1);
         // GOP is 1 s: decoding restarts at the 2 s keyframe and runs to the end.
         assert_eq!(after.first().copied(), Some(2_000_000));
-        assert_eq!(after.len(), 90);
+        assert!(after.windows(2).all(|w| w[0] < w[1]));
+        // Non-reference pictures well before the target may be skipped, but
+        // every picture from the target on is there.
+        let expected: Vec<_> = all.iter().copied().filter(|&t| t >= 2_400_000).collect();
+        let got: Vec<_> = after.iter().copied().filter(|&t| t >= 2_400_000).collect();
+        assert_eq!(got, expected);
+        assert!(after.len() <= 90);
     }
 }
 

@@ -3,6 +3,7 @@
 mod clock;
 mod osd;
 mod pipeline;
+mod settings;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,14 +16,16 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use clock::Clock;
 use osd::{Flash, Hit, Osd, View};
 use pipeline::{Output, Pipeline};
+use settings::{LONG_STEPS, SHORT_STEPS, SeekMode, Settings, VOLUME_STEPS};
 
-const SEEK_STEP: Micros = 5_000_000;
+/// A seek may take this long before Auto mode lands on a keyframe instead.
+const SEEK_BUDGET_MS: f64 = 350.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 const SCRUB_EVERY: Duration = Duration::from_millis(90);
 /// Pointer travel (logical px) that turns a press on the video into a window move.
@@ -66,6 +69,20 @@ struct Player {
     pointer_hidden: bool,
     title: String,
     subtitle: String,
+    /// When the current seek was asked for, and whether the one before it was
+    /// so recent that the user is holding a key or dragging.
+    seek_started: Option<Instant>,
+    rapid_seek: bool,
+    previewed: bool,
+    settings: Settings,
+    modifiers: ModifiersState,
+    /// Learned cost of exact seeks: milliseconds per second decoded from the
+    /// keyframe to the target.
+    seek_cost: Option<f64>,
+    /// Decode distance (keyframe to target) of the pending seek.
+    seek_distance: Micros,
+    /// Frames shown / skipped as late since the last report (KINO_STATS=1).
+    stats: Option<(u32, u32, Instant)>,
 }
 
 impl Player {
@@ -85,6 +102,11 @@ impl Player {
         // this seek are recognised and dropped without waiting for a reply.
         self.generation += 1;
         self.next = None;
+        let now = Instant::now();
+        self.rapid_seek = self.seek_started.is_some_and(|t| now - t < Duration::from_millis(400));
+        self.seek_started = Some(now);
+        self.previewed = false;
+        self.seek_distance = to - self.keyframe_before(to).unwrap_or(to);
         self.seek_target = Some(to);
         self.ended = false;
         self.clock.reset_to(to);
@@ -102,6 +124,16 @@ impl Player {
                             // Accurate seek: decode from the keyframe, show from the target.
                             // A frame lasting past the target still counts.
                             if frame.pts + 40_000 <= target {
+                                // While seeks come in quick succession (key held,
+                                // scrubbing) show the keyframe at once, so the
+                                // picture follows the input without waiting.
+                                if self.rapid_seek && !self.previewed {
+                                    self.previewed = true;
+                                    if let Some(r) = &mut self.renderer {
+                                        r.upload(&frame);
+                                    }
+                                    self.window().request_redraw();
+                                }
                                 continue;
                             }
                         }
@@ -140,6 +172,16 @@ impl Player {
             if seeking {
                 self.seek_target = None;
                 self.clock.set(frame.pts);
+                if let Some(t) = self.seek_started {
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    log::debug!("seek shown after {ms:.0} ms");
+                    // Learn how fast this file decodes, from seeks that had to
+                    // decode a while (and were not cut short by the next one).
+                    if self.seek_distance > 300_000 && !self.rapid_seek {
+                        let per_sec = ms / (self.seek_distance as f64 / 1e6);
+                        self.seek_cost = Some(self.seek_cost.map_or(per_sec, |c| c * 0.6 + per_sec * 0.4));
+                    }
+                }
             }
             // If the following frame is due too, this one is late: skip it.
             if !seeking
@@ -148,11 +190,21 @@ impl Player {
                 if generation == self.generation {
                     self.next = Some(after);
                     if self.next.as_ref().is_some_and(|n| n.pts <= now) {
+                        if let Some(s) = &mut self.stats {
+                            s.1 += 1;
+                        }
                         continue;
                     }
                 }
             }
             self.shown_pts = frame.pts;
+            if let Some(s) = &mut self.stats {
+                s.0 += 1;
+                if s.2.elapsed() >= Duration::from_secs(5) {
+                    log::info!("stats: {:.1} fps shown, {} late frames skipped", s.0 as f64 / s.2.elapsed().as_secs_f64(), s.1);
+                    *s = (0, 0, Instant::now());
+                }
+            }
             if let Some(r) = &mut self.renderer {
                 r.upload(&frame);
             }
@@ -188,12 +240,84 @@ impl Player {
         self.osd.flash(if self.clock.paused() { Flash::Pause } else { Flash::Play });
     }
 
+    fn keyframes(&self) -> &[Micros] {
+        self.pipeline.as_ref().map_or(&[], |p| &p.info.keyframes)
+    }
+
+    fn keyframe_before(&self, t: Micros) -> Option<Micros> {
+        let k = self.keyframes();
+        let i = k.partition_point(|&x| x <= t);
+        (i > 0).then(|| k[i - 1])
+    }
+
+    fn keyframe_after(&self, t: Micros) -> Option<Micros> {
+        let k = self.keyframes();
+        k.get(k.partition_point(|&x| x < t)).copied()
+    }
+
+    /// Expected milliseconds for an exact seek to `t`.
+    fn seek_cost_ms(&self, t: Micros) -> f64 {
+        let Some(k) = self.keyframe_before(t) else { return 0.0 };
+        let per_sec = self.seek_cost.unwrap_or_else(|| {
+            // Before anything is learned: scale by picture size (4K about
+            // 200 ms per second of video on an integrated GPU).
+            let v = self.pipeline.as_ref().map(|p| (p.info.video.width * p.info.video.height) as f64);
+            v.map_or(50.0, |px| (px / 8.3e6 * 200.0).max(30.0))
+        });
+        (t - k) as f64 / 1e6 * per_sec
+    }
+
+    /// Where a seek from `base` toward `target` should land under the
+    /// current seek mode: the exact time, or a keyframe in the same direction.
+    fn landing(&self, base: Micros, target: Micros) -> Micros {
+        let snap = match self.settings.seek_mode {
+            SeekMode::Precise => false,
+            SeekMode::Fast => true,
+            SeekMode::Auto => self.seek_cost_ms(target) > SEEK_BUDGET_MS,
+        };
+        if !snap {
+            return target;
+        }
+        let k = if target >= base { self.keyframe_after(target) } else { self.keyframe_before(target) };
+        // Never let snapping reverse the direction or overshoot the end.
+        match k {
+            Some(k) if (target >= base && k > base) || (target < base && k < base) => k,
+            _ => target,
+        }
+    }
+
     fn seek_by(&mut self, d: Micros) {
-        let t = if self.seek_target.is_some() { self.shown_pts } else { self.clock.now() };
-        self.seek_to(t + d);
-        let s = d / 1_000_000;
-        self.osd.flash(Flash::Text(if d >= 0 { format!("+{s} s") } else { format!("\u{2212}{} s", -s) }));
+        let base = if self.seek_target.is_some() { self.seek_target.unwrap_or(self.shown_pts) } else { self.clock.now() };
+        let to = self.landing(base, base + d);
+        self.seek_to(to);
+        let moved = (to - base) as f64 / 1e6;
+        let text = if moved >= 0.0 { format!("+{:.0} s", moved) } else { format!("\u{2212}{:.0} s", -moved) };
+        self.osd.flash(Flash::Text(text));
         self.osd.poke();
+    }
+
+    fn seek_short(&self) -> Micros {
+        self.settings.seek_short as Micros * 1_000_000
+    }
+
+    fn seek_long(&self) -> Micros {
+        self.settings.seek_long as Micros * 1_000_000
+    }
+
+    fn choose(&mut self, row: u8, i: u8) {
+        let i = i as usize;
+        let s = &mut self.settings;
+        match row {
+            0 => s.seek_short = SHORT_STEPS[i.min(SHORT_STEPS.len() - 1)],
+            1 => s.seek_long = LONG_STEPS[i.min(LONG_STEPS.len() - 1)],
+            2 => s.seek_mode = SeekMode::ALL[i.min(SeekMode::ALL.len() - 1)],
+            _ => s.volume_step = VOLUME_STEPS[i.min(VOLUME_STEPS.len() - 1)],
+        }
+        self.settings.save();
+    }
+
+    fn volume_step(&self) -> f32 {
+        self.settings.volume_step as f32 / 100.0
     }
 
     fn volume_by(&mut self, d: f32) {
@@ -248,14 +372,17 @@ impl Player {
     fn on_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
         match key {
             Key::Named(NamedKey::Space) => self.toggle_pause(),
-            Key::Named(NamedKey::ArrowRight) => self.seek_by(SEEK_STEP),
-            Key::Named(NamedKey::ArrowLeft) => self.seek_by(-SEEK_STEP),
+            Key::Named(NamedKey::ArrowRight) if self.modifiers.shift_key() => self.seek_by(self.seek_long()),
+            Key::Named(NamedKey::ArrowLeft) if self.modifiers.shift_key() => self.seek_by(-self.seek_long()),
+            Key::Named(NamedKey::ArrowRight) => self.seek_by(self.seek_short()),
+            Key::Named(NamedKey::ArrowLeft) => self.seek_by(-self.seek_short()),
             Key::Named(NamedKey::Home) => {
                 self.seek_to(0);
                 self.osd.poke();
             }
-            Key::Named(NamedKey::ArrowUp) => self.volume_by(0.05),
-            Key::Named(NamedKey::ArrowDown) => self.volume_by(-0.05),
+            Key::Named(NamedKey::ArrowUp) => self.volume_by(self.volume_step()),
+            Key::Named(NamedKey::ArrowDown) => self.volume_by(-self.volume_step()),
+            Key::Named(NamedKey::Escape) if self.osd.settings_open => self.osd.settings_open = false,
             Key::Named(NamedKey::Escape) if self.window().fullscreen().is_some() => {
                 self.window().set_fullscreen(None)
             }
@@ -264,14 +391,17 @@ impl Player {
                 "f" | "F" => self.toggle_fullscreen(),
                 "m" | "M" => self.toggle_mute(),
                 "q" | "Q" => event_loop.exit(),
-                "l" | "L" => self.seek_by(10 * 1_000_000),
-                "j" | "J" => self.seek_by(-10 * 1_000_000),
+                "l" | "L" => self.seek_by(self.seek_long()),
+                "j" | "J" => self.seek_by(-self.seek_long()),
+                "s" | "S" => self.osd.settings_open = !self.osd.settings_open,
                 "k" | "K" => self.toggle_pause(),
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     // 0..9 jump to 0 %..90 %.
                     if let Some(total) = self.duration() {
                         let pct = (d.as_bytes()[0] - b'0') as i64;
-                        self.seek_to(total * pct / 10);
+                        let base = self.shown_pts;
+                        let to = self.landing(base, total * pct / 10);
+                        self.seek_to(to);
                         self.osd.poke();
                     }
                 }
@@ -320,6 +450,11 @@ impl Player {
         }
         let hit = self.osd.hit(x, y);
         self.osd.poke();
+        if self.osd.settings_open && matches!(hit, Hit::Video | Hit::TopBar | Hit::None) {
+            // A click outside the open panel just closes it.
+            self.osd.settings_open = false;
+            return;
+        }
         match hit {
             Hit::Seek => {
                 self.osd.scrubbing = true;
@@ -331,8 +466,11 @@ impl Player {
                 self.clock.set_volume(f);
             }
             Hit::Play => self.toggle_pause(),
-            Hit::Back => self.seek_by(-SEEK_STEP * 2),
-            Hit::Forward => self.seek_by(SEEK_STEP * 2),
+            Hit::Back => self.seek_by(-self.seek_short()),
+            Hit::Forward => self.seek_by(self.seek_short()),
+            Hit::Gear => self.osd.settings_open = !self.osd.settings_open,
+            Hit::Choice(r, i) => self.choose(r, i),
+            Hit::Panel => {}
             Hit::Mute => self.toggle_mute(),
             Hit::Fullscreen => self.toggle_fullscreen(),
             Hit::Close => event_loop.exit(),
@@ -388,6 +526,7 @@ impl Player {
             fullscreen,
             title: &self.title,
             subtitle: &self.subtitle,
+            settings: &self.settings,
         };
         self.osd.paint(&mut self.painter, &view);
     }
@@ -417,6 +556,7 @@ impl ApplicationHandler<Wake> for Player {
         if let Some(o) = audio_out {
             self.clock.attach_audio(o);
         }
+        self.clock.set_volume(self.settings.volume);
         let pipeline = match started {
             Ok(p) => p,
             Err(e) => {
@@ -471,6 +611,9 @@ impl ApplicationHandler<Wake> for Player {
                 let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
                 self.subtitle = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
                 self.title = name.clone();
+                if r.supports_dmabuf() && std::env::var_os("KINO_NO_ZERO_COPY").is_none() {
+                    kino_core::ZERO_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.renderer = Some(r);
             }
             Err(e) => {
@@ -497,6 +640,7 @@ impl ApplicationHandler<Wake> for Player {
                 self.window().request_redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::RedrawRequested => {
                 self.paint_overlay();
                 let window = self.window.clone().expect("window exists");
@@ -537,7 +681,7 @@ impl ApplicationHandler<Wake> for Player {
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
                 if steps != 0.0 {
-                    self.volume_by(0.05 * steps.clamp(-3.0, 3.0));
+                    self.volume_by(self.volume_step() * steps.clamp(-3.0, 3.0));
                     self.window().request_redraw();
                 }
             }
@@ -582,12 +726,53 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Decodes as fast as possible and reports speed: `kino --bench [--cpu|--gpu] file [seconds]`.
+fn bench(path: PathBuf, mode: kino_video::Mode, seconds: f64) {
+    // Measures decoding as the player does it: GPU frames stay on the GPU.
+    let zero_copy = std::env::var_os("KINO_NO_ZERO_COPY").is_none();
+    kino_core::ZERO_COPY.store(zero_copy, std::sync::atomic::Ordering::Relaxed);
+    let p = match Pipeline::start(path, mode, |_| None, || {}) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kino: {e}");
+            std::process::exit(1);
+        }
+    };
+    let v = &p.info.video;
+    println!("{}x{} {} via {}", v.width, v.height, v.codec, p.info.decoder);
+    let start = Instant::now();
+    let (mut n, mut first, mut last) = (0u64, None, 0);
+    while start.elapsed().as_secs_f64() < seconds {
+        match p.frames.recv_timeout(Duration::from_secs(5)) {
+            Ok(Output::Frame { frame, .. }) => {
+                n += 1;
+                first.get_or_insert(frame.pts);
+                last = frame.pts;
+            }
+            Ok(Output::End { .. }) => break,
+            Ok(Output::Error(e)) => println!("error: {e}"),
+            Err(_) => {
+                println!("stalled");
+                break;
+            }
+        }
+    }
+    let t = start.elapsed().as_secs_f64();
+    let media = (last - first.unwrap_or(0)) as f64 / 1e6;
+    println!("{n} frames in {t:.2} s = {:.1} fps, {:.2}x realtime", n as f64 / t, media / t);
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("kino=info,warn")).init();
     let mut mode = kino_video::Mode::Auto;
     let mut path = None;
+    let mut bench_secs = None;
     for a in std::env::args_os().skip(1) {
         match a.to_str() {
+            Some("--bench") => bench_secs = Some(10.0),
+            Some(n) if bench_secs.is_some() && path.is_some() && n.parse::<f64>().is_ok() => {
+                bench_secs = n.parse().ok()
+            }
             Some("--cpu") => mode = kino_video::Mode::Cpu,
             Some("--gpu") => mode = kino_video::Mode::Gpu,
             Some("-h" | "--help") => usage(),
@@ -595,6 +780,10 @@ fn main() {
         }
     }
     let Some(path) = path else { usage() };
+    if let Some(s) = bench_secs {
+        bench(path, mode, s);
+        return;
+    }
 
     let event_loop = match EventLoop::<Wake>::with_user_event().build() {
         Ok(l) => l,
@@ -627,6 +816,14 @@ fn main() {
         pointer_hidden: false,
         title: String::new(),
         subtitle: String::new(),
+        settings: Settings::load(),
+        modifiers: ModifiersState::empty(),
+        seek_cost: None,
+        seek_distance: 0,
+        seek_started: None,
+        rapid_seek: false,
+        previewed: false,
+        stats: std::env::var_os("KINO_STATS").map(|_| (0, 0, Instant::now())),
     };
     if let Err(e) = event_loop.run_app(&mut player) {
         eprintln!("kino: {e}");
@@ -634,6 +831,10 @@ fn main() {
     }
     // Stop decoding before the window goes away.
     player.pipeline = None;
+    if (player.clock.volume() - player.settings.volume).abs() > 0.001 {
+        player.settings.volume = player.clock.volume();
+        player.settings.save();
+    }
     if player.error.is_some() {
         std::process::exit(1);
     }

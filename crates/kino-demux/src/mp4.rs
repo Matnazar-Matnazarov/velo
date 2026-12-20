@@ -34,6 +34,60 @@ fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
     ]
 }
 
+/// Finds the Opus sample entry's `dOps` box in `moov` and rebuilds the
+/// `OpusHead` header decoders expect (as Ogg and Matroska carry it).
+/// Returns (OpusHead, channels, input sample rate).
+fn opus_head(file: &File, size: u64) -> Option<(Vec<u8>, u16, u32)> {
+    // Walk the top-level boxes to moov; it is small enough to read whole.
+    let mut at = 0u64;
+    let moov = loop {
+        if at + 8 > size {
+            return None;
+        }
+        let mut h = [0u8; 16];
+        file.read_exact_at(&mut h[..8], at).ok()?;
+        let mut len = u32::from_be_bytes(h[..4].try_into().ok()?) as u64;
+        let mut header = 8;
+        if len == 1 {
+            file.read_exact_at(&mut h[8..16], at + 8).ok()?;
+            len = u64::from_be_bytes(h[8..16].try_into().ok()?);
+            header = 16;
+        } else if len == 0 {
+            len = size - at;
+        }
+        if len < header {
+            return None;
+        }
+        if &h[4..8] == b"moov" {
+            if len > 256 << 20 {
+                return None;
+            }
+            let mut buf = vec![0u8; (len - header) as usize];
+            file.read_exact_at(&mut buf, at + header).ok()?;
+            break buf;
+        }
+        at += len;
+    };
+    let i = moov.windows(4).position(|w| w == b"dOps")?;
+    let d = moov.get(i + 4..)?;
+    // dOps: version, channels, pre-skip (BE), rate (BE), gain (BE), family, [table].
+    let channels = *d.get(1)?;
+    let pre_skip = u16::from_be_bytes(d.get(2..4)?.try_into().ok()?);
+    let rate = u32::from_be_bytes(d.get(4..8)?.try_into().ok()?);
+    let gain = i16::from_be_bytes(d.get(8..10)?.try_into().ok()?);
+    let family = *d.get(10)?;
+    let mut head = b"OpusHead".to_vec();
+    head.extend_from_slice(&[1, channels]);
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&rate.to_le_bytes());
+    head.extend_from_slice(&gain.to_le_bytes());
+    head.push(family);
+    if family != 0 {
+        head.extend_from_slice(d.get(11..13 + channels as usize)?);
+    }
+    Some((head, channels as u16, if rate == 0 { 48_000 } else { rate }))
+}
+
 impl Mp4Demuxer {
     pub fn open(file: File) -> Result<Self> {
         let size = file.metadata()?.len();
@@ -57,6 +111,10 @@ impl Mp4Demuxer {
                 (Some(TrackKind::Video), StsdBoxContent::Vp09(_)) => (StreamKind::Video, Codec::Vp9),
                 (Some(TrackKind::Video), StsdBoxContent::Av01(_)) => (StreamKind::Video, Codec::Av1),
                 (Some(TrackKind::Audio), StsdBoxContent::Mp4a(_)) => (StreamKind::Audio, Codec::Aac),
+                // re_mp4 does not know Opus and leaves such tracks without a kind.
+                (_, StsdBoxContent::Unknown(f)) if f.value == *b"Opus" => {
+                    (StreamKind::Audio, Codec::Opus)
+                }
                 (Some(TrackKind::Video), _) => (StreamKind::Video, Codec::Unknown),
                 (Some(TrackKind::Audio), _) => (StreamKind::Audio, Codec::Unknown),
                 _ => continue,
@@ -75,6 +133,10 @@ impl Mp4Demuxer {
                         a.channelcount,
                     )
                 }
+                _ if codec == Codec::Opus => match opus_head(&file, size) {
+                    Some((head, channels, rate)) => (Extradata::Raw(head), rate, channels),
+                    None => (Extradata::None, 48_000, 2),
+                },
                 _ => (
                     match (codec, raw) {
                         (_, None) => Extradata::None,
@@ -148,6 +210,15 @@ impl Demuxer for Mp4Demuxer {
             keyframe: s.is_sync,
             data,
         }))
+    }
+
+    fn keyframes(&self) -> Vec<Micros> {
+        let Some(v) = self.video else { return Vec::new() };
+        let t = &self.tracks[v];
+        let mut k: Vec<Micros> =
+            t.samples.iter().filter(|s| s.is_sync).map(|s| us(s.composition_timestamp, t.timescale)).collect();
+        k.sort_unstable();
+        k
     }
 
     fn seek(&mut self, to: Micros) -> Result<Micros> {

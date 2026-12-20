@@ -44,8 +44,79 @@ pub fn to_annex_b(data: &[u8], len_size: usize, out: &mut Vec<u8>) -> Result<()>
     Ok(())
 }
 
+/// Whether an access unit can be skipped without harming later pictures:
+/// every coded slice in it is a non-reference picture. `len_size` is the
+/// NAL length prefix size, or `None` for Annex-B start codes.
+pub fn disposable(data: &[u8], len_size: Option<usize>, hevc: bool) -> bool {
+    let mut any = false;
+    let mut check = |nal: &[u8]| -> bool {
+        let Some(&h) = nal.first() else { return true };
+        if hevc {
+            let t = (h >> 1) & 0x3f;
+            if t <= 31 {
+                any = true;
+                // Sub-layer non-reference types are the even ones up to 14.
+                return t <= 14 && t % 2 == 0;
+            }
+        } else {
+            let t = h & 0x1f;
+            if (1..=5).contains(&t) {
+                any = true;
+                return h & 0x60 == 0;
+            }
+        }
+        true
+    };
+    match len_size {
+        Some(n) => {
+            let mut at = 0;
+            while at + n <= data.len() {
+                let len = data[at..at + n].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+                at += n;
+                let Some(nal) = data.get(at..at + len) else { return false };
+                if !check(nal) {
+                    return false;
+                }
+                at += len;
+            }
+        }
+        None => {
+            // Split on 00 00 01 start codes.
+            let mut starts = Vec::new();
+            let mut i = 0;
+            while i + 3 <= data.len() {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    starts.push(i + 3);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            for (k, &st) in starts.iter().enumerate() {
+                let end = starts.get(k + 1).map_or(data.len(), |&n| n - 3);
+                if !check(&data[st..end.max(st)]) {
+                    return false;
+                }
+            }
+        }
+    }
+    any
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_reference_b_slices_are_disposable() {
+        // 4-byte length prefix, H.264 non-IDR slice with nal_ref_idc 0 / 2.
+        assert!(super::disposable(&[0, 0, 0, 2, 0x01, 0x88], Some(4), false));
+        assert!(!super::disposable(&[0, 0, 0, 2, 0x41, 0x88], Some(4), false));
+        // SEI only: nothing to judge, keep it.
+        assert!(!super::disposable(&[0, 0, 0, 2, 0x06, 0x05], Some(4), false));
+        // HEVC TRAIL_N (0) vs TRAIL_R (1).
+        assert!(super::disposable(&[0, 0, 1, 0x00, 0x01, 0xaa], None, true));
+        assert!(!super::disposable(&[0, 0, 1, 0x02, 0x01, 0xaa], None, true));
+    }
+
     use super::*;
 
     #[test]

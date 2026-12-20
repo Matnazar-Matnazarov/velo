@@ -20,7 +20,8 @@ use cros_codecs::libva::{self, Display, Image, Surface};
 use cros_codecs::video_frame::{ReadMapping, VideoFrame as CrosFrame, WriteMapping};
 use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
 use kino_core::{
-    Codec, ColorSpace, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame,
+    Codec, ColorSpace, DmaBuf, DmaBufPlane, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder,
+    VideoFrame,
 };
 
 use crate::nal;
@@ -181,6 +182,68 @@ impl Vaapi {
     }
 
     /// Copies decoded pictures out of the GPU buffers.
+    /// Hands the surface to the renderer as DMA-BUFs: no pixels are copied.
+    fn export(&self, surface: &Surface<()>, pts: i64, w: u32, h: u32) -> Result<VideoFrame> {
+        let d = surface
+            .export_prime_layers(false)
+            .map_err(|e| Error::Decode(format!("vaExportSurfaceHandle: {e}")))?;
+        if d.layers.len() < 2 {
+            return Err(Error::Decode(format!("expected 2 layers, got {}", d.layers.len())));
+        }
+        let mut planes = Vec::with_capacity(2);
+        for l in d.layers.iter().take(2) {
+            let o = &d.objects[l.object_index[0] as usize];
+            planes.push(DmaBufPlane {
+                fd: o.fd.try_clone().map_err(|e| Error::Decode(format!("dup: {e}")))?,
+                offset: l.offset[0] as u64,
+                pitch: l.pitch[0] as u64,
+                modifier: o.drm_format_modifier,
+            });
+        }
+        Ok(VideoFrame {
+            pts,
+            width: w,
+            height: h,
+            format: PixelFormat::Nv12,
+            color: self.color,
+            full_range: false,
+            strides: [0; 3],
+            planes: [Vec::new(), Vec::new(), Vec::new()],
+            gpu: Some(std::sync::Arc::new(DmaBuf { planes })),
+        })
+    }
+
+    /// Copies the picture to CPU memory with vaGetImage.
+    fn read_back(&self, surface: &Surface<()>, pts: i64, coded: (u32, u32), res: (u32, u32)) -> Result<VideoFrame> {
+        let image = Image::create_from(surface, self.nv12, coded, res)
+            .map_err(|e| Error::Decode(format!("vaGetImage: {e}")))?;
+        let va = *image.image();
+        let data: &[u8] = image.as_ref();
+        let (w, hgt) = (res.0 as usize, res.1 as usize);
+        let copy = |offset: usize, pitch: usize, rows: usize, row_bytes: usize| {
+            let mut v = Vec::with_capacity(rows * row_bytes);
+            for r in 0..rows {
+                let at = offset + r * pitch;
+                v.extend_from_slice(&data[at..at + row_bytes]);
+            }
+            v
+        };
+        let uv_bytes = w.div_ceil(2) * 2;
+        let y = copy(va.offsets[0] as usize, va.pitches[0] as usize, hgt, w);
+        let uv = copy(va.offsets[1] as usize, va.pitches[1] as usize, hgt.div_ceil(2), uv_bytes);
+        Ok(VideoFrame {
+            pts,
+            width: res.0,
+            height: res.1,
+            format: PixelFormat::Nv12,
+            color: self.color,
+            full_range: false,
+            strides: [w, uv_bytes, 0],
+            planes: [y, uv, Vec::new()],
+            gpu: None,
+        })
+    }
+
     fn collect(&mut self) -> Result<()> {
         while let Some(ev) = self.dec.next_event() {
             match ev {
@@ -190,39 +253,13 @@ impl Vaapi {
                     let coded = h.coded_resolution();
                     let pts = h.timestamp() as i64 - TS_BIAS;
                     let handle = h.borrow();
-                    let image = Image::create_from(
-                        handle.surface(),
-                        self.nv12,
-                        (coded.width, coded.height),
-                        (res.width, res.height),
-                    )
-                    .map_err(|e| Error::Decode(format!("vaGetImage: {e}")))?;
-                    let va = *image.image();
-                    let data: &[u8] = image.as_ref();
-                    let (w, hgt) = (res.width as usize, res.height as usize);
-                    let copy = |offset: usize, pitch: usize, rows: usize, row_bytes: usize| {
-                        let mut v = Vec::with_capacity(rows * row_bytes);
-                        for r in 0..rows {
-                            let at = offset + r * pitch;
-                            v.extend_from_slice(&data[at..at + row_bytes]);
-                        }
-                        v
+                    let frame = if kino_core::ZERO_COPY.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.export(handle.surface(), pts, res.width, res.height)?
+                    } else {
+                        self.read_back(handle.surface(), pts, (coded.width, coded.height), (res.width, res.height))?
                     };
-                    let uv_bytes = w.div_ceil(2) * 2;
-                    let y = copy(va.offsets[0] as usize, va.pitches[0] as usize, hgt, w);
-                    let uv = copy(va.offsets[1] as usize, va.pitches[1] as usize, hgt.div_ceil(2), uv_bytes);
-                    drop(image);
                     drop(handle);
-                    self.out.push_back(VideoFrame {
-                        pts,
-                        width: res.width,
-                        height: res.height,
-                        format: PixelFormat::Nv12,
-                        color: self.color,
-                        full_range: false,
-                        strides: [w, uv_bytes, 0],
-                        planes: [y, uv, Vec::new()],
-                    });
+                    self.out.push_back(frame);
                 }
                 DecoderEvent::FormatChanged => {
                     if let Some(info) = self.dec.stream_info()
@@ -288,6 +325,10 @@ impl VideoDecoder for Vaapi {
             return Err(e);
         }
         Ok(())
+    }
+
+    fn disposable(&self, p: &Packet) -> bool {
+        matches!(self.codec, Codec::H264 | Codec::Hevc) && crate::nal::disposable(&p.data, self.len_size, self.codec == Codec::Hevc)
     }
 
     fn receive(&mut self) -> Option<VideoFrame> {

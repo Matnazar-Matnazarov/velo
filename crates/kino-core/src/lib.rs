@@ -112,7 +112,28 @@ pub enum ColorSpace {
     Bt2020,
 }
 
-/// A decoded picture in CPU memory.
+/// Set when the renderer can show pictures straight from GPU memory
+/// (DMA-BUF import). Decoders then hand out [`DmaBuf`] frames instead of
+/// copying pixels to the CPU. Cleared again if an import ever fails.
+pub static ZERO_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One plane of a picture in GPU memory, shared as a Linux DMA-BUF.
+#[derive(Debug)]
+pub struct DmaBufPlane {
+    pub fd: std::os::fd::OwnedFd,
+    pub offset: u64,
+    pub pitch: u64,
+    /// DRM format modifier (memory tiling).
+    pub modifier: u64,
+}
+
+/// A picture that stays in GPU memory: Y plane, then the interleaved UV plane.
+#[derive(Debug)]
+pub struct DmaBuf {
+    pub planes: Vec<DmaBufPlane>,
+}
+
+/// A decoded picture, in CPU memory or (with `gpu`) in GPU memory.
 #[derive(Clone)]
 pub struct VideoFrame {
     pub pts: Micros,
@@ -125,6 +146,8 @@ pub struct VideoFrame {
     pub planes: [Vec<u8>; 3],
     /// Bytes per row of each plane.
     pub strides: [usize; 3],
+    /// Set for zero-copy frames; `planes` are then empty.
+    pub gpu: Option<std::sync::Arc<DmaBuf>>,
 }
 
 impl fmt::Debug for VideoFrame {
@@ -161,6 +184,11 @@ pub trait Demuxer: Send {
     /// Moves to the last keyframe at or before `to` (of the video stream if
     /// there is one). Returns the position actually reached.
     fn seek(&mut self, to: Micros) -> Result<Micros>;
+    /// Presentation times of the video keyframes, ascending, when the
+    /// container indexes them (empty when unknown).
+    fn keyframes(&self) -> Vec<Micros> {
+        Vec::new()
+    }
 }
 
 /// Turns compressed video packets into frames, in presentation order.
@@ -179,4 +207,10 @@ pub trait VideoDecoder {
     fn reset(&mut self);
     /// Hands a frame's buffers back for reuse. Optional.
     fn recycle(&mut self, _frame: VideoFrame) {}
+
+    /// Whether `packet` holds only pictures nothing else refers to, so it
+    /// can be skipped when its picture would not be shown anyway (seeking).
+    fn disposable(&self, _packet: &Packet) -> bool {
+        false
+    }
 }
