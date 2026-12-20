@@ -5,6 +5,8 @@
 //! once into textures. Nothing is drawn unless asked: the caller redraws on a
 //! new frame or a resize, never on a timer.
 
+pub mod ui;
+
 use std::borrow::Cow;
 
 use kino_core::{ColorSpace, PixelFormat, VideoFrame};

@@ -1,0 +1,547 @@
+//! Immediate-mode 2D layer drawn over the video: anti-aliased shapes (signed
+//! distance fields, crisp at any scale) and text from a glyph atlas. A whole
+//! overlay is one instanced draw call.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+const FONT: &[u8] = include_bytes!("../assets/ui.ttf");
+const ATLAS: u32 = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+
+    pub fn grow(&self, d: f32) -> Rect {
+        Rect::new(self.x - d, self.y - d, self.w + 2.0 * d, self.h + 2.0 * d)
+    }
+
+    pub fn center(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+}
+
+/// Straight (non-premultiplied) RGBA, 0..1.
+pub type Color = [f32; 4];
+
+pub fn rgba(hex: u32, alpha: f32) -> Color {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+        alpha,
+    ]
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum Kind {
+    RoundRect = 0,
+    Glyph = 1,
+    Triangle = 2,
+    /// Vertical gradient from `alpha * extra` at the top to `alpha` at the bottom.
+    Gradient = 3,
+    /// Ring (stroke) of width `extra`.
+    Ring = 4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Inst {
+    rect: [f32; 4],
+    color: [f32; 4],
+    /// radius, kind, extra, unused
+    params: [f32; 4],
+    uv: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Glyph {
+    uv: [f32; 4],
+    /// Bitmap size and offset from the pen position (y down, baseline at 0).
+    w: f32,
+    h: f32,
+    ox: f32,
+    oy: f32,
+    advance: f32,
+}
+
+/// Collects shapes and text for one frame.
+pub struct Painter {
+    insts: Vec<Inst>,
+    font: fontdue::Font,
+    glyphs: HashMap<(char, u32), Option<Glyph>>,
+    /// Pixels to upload to the atlas before drawing: (x, y, w, h, data).
+    pending: Vec<(u32, u32, u32, u32, Vec<u8>)>,
+    shelf: (u32, u32, u32),
+    atlas_reset: bool,
+    pub scale: f32,
+}
+
+impl Default for Painter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Painter {
+    pub fn new() -> Self {
+        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).expect("embedded font is valid");
+        Self {
+            insts: Vec::with_capacity(256),
+            font,
+            glyphs: HashMap::new(),
+            pending: Vec::new(),
+            shelf: (1, 1, 0),
+            atlas_reset: false,
+            scale: 1.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.insts.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.insts.is_empty()
+    }
+
+    fn push(&mut self, r: Rect, color: Color, radius: f32, kind: Kind, extra: f32, uv: [f32; 4]) {
+        if color[3] <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        self.insts.push(Inst {
+            rect: [r.x, r.y, r.w, r.h],
+            color,
+            params: [radius, kind as u32 as f32, extra, 0.0],
+            uv,
+        });
+    }
+
+    pub fn rect(&mut self, r: Rect, radius: f32, color: Color) {
+        self.push(r, color, radius.min(r.w / 2.0).min(r.h / 2.0), Kind::RoundRect, 0.0, [0.0; 4]);
+    }
+
+    pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
+        self.rect(Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius, color);
+    }
+
+    pub fn ring(&mut self, cx: f32, cy: f32, radius: f32, width: f32, color: Color) {
+        let r = Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+        self.push(r, color, radius, Kind::Ring, width, [0.0; 4]);
+    }
+
+    /// Triangle filling `r`, pointing right (`dir` = 1) or left (`dir` = -1).
+    pub fn triangle(&mut self, r: Rect, dir: f32, color: Color) {
+        self.push(r, color, 0.0, Kind::Triangle, dir, [0.0; 4]);
+    }
+
+    /// Fades from `top_alpha * color.a` at the top edge to `color.a` at the bottom.
+    pub fn gradient(&mut self, r: Rect, color: Color, top_alpha: f32) {
+        self.push(r, color, 0.0, Kind::Gradient, top_alpha, [0.0; 4]);
+    }
+
+    fn glyph(&mut self, c: char, px: u32) -> Option<Glyph> {
+        if let Some(g) = self.glyphs.get(&(c, px)) {
+            return *g;
+        }
+        let (m, bitmap) = self.font.rasterize(c, px as f32);
+        let g;
+        if m.width > 0 && m.height > 0 {
+            let (w, h) = (m.width as u32, m.height as u32);
+            let (mut x, mut y, mut row_h) = self.shelf;
+            if x + w + 1 > ATLAS {
+                x = 1;
+                y += row_h + 1;
+                row_h = 0;
+            }
+            if y + h + 1 > ATLAS {
+                // Full: start over. Glyphs are re-rasterised on demand.
+                self.glyphs.clear();
+                self.pending.clear();
+                self.atlas_reset = true;
+                self.shelf = (1, 1, 0);
+                return self.glyph(c, px);
+            }
+            self.pending.push((x, y, w, h, bitmap));
+            self.shelf = (x + w + 1, y, row_h.max(h));
+            let a = ATLAS as f32;
+            g = Some(Glyph {
+                uv: [x as f32 / a, y as f32 / a, (x + w) as f32 / a, (y + h) as f32 / a],
+                w: w as f32,
+                h: h as f32,
+                ox: m.xmin as f32,
+                oy: -(m.height as f32 + m.ymin as f32),
+                advance: m.advance_width,
+            });
+        } else {
+            g = Some(Glyph { uv: [0.0; 4], w: 0.0, h: 0.0, ox: 0.0, oy: 0.0, advance: m.advance_width });
+        }
+        self.glyphs.insert((c, px), g);
+        g
+    }
+
+    /// Width of `s` at `size` logical pixels. Digits use one fixed width so
+    /// changing numbers (timecodes) do not jitter.
+    pub fn measure(&mut self, s: &str, size: f32) -> f32 {
+        let px = (size * self.scale).round().max(1.0) as u32;
+        let digit = self.digit_advance(px);
+        let mut w = 0.0;
+        let mut prev = None;
+        for c in s.chars() {
+            if let Some(p) = prev {
+                w += self.font.horizontal_kern(p, c, px as f32).unwrap_or(0.0);
+            }
+            w += if c.is_ascii_digit() { digit } else { self.glyph(c, px).map_or(0.0, |g| g.advance) };
+            prev = Some(c);
+        }
+        w / self.scale
+    }
+
+    fn digit_advance(&mut self, px: u32) -> f32 {
+        ('0'..='9').filter_map(|d| self.glyph(d, px)).map(|g| g.advance).fold(0.0, f32::max)
+    }
+
+    /// Draws `s` with its baseline at `y`; returns the width drawn.
+    pub fn text(&mut self, x: f32, y: f32, s: &str, size: f32, color: Color) -> f32 {
+        let px = (size * self.scale).round().max(1.0) as u32;
+        let digit = self.digit_advance(px);
+        let k = 1.0 / self.scale;
+        let mut pen = x * self.scale;
+        let base = (y * self.scale).round();
+        let mut prev = None;
+        for c in s.chars() {
+            if let Some(p) = prev {
+                pen += self.font.horizontal_kern(p, c, px as f32).unwrap_or(0.0);
+            }
+            let Some(g) = self.glyph(c, px) else { continue };
+            let adv = if c.is_ascii_digit() { digit } else { g.advance };
+            // Centre digits in their fixed cell.
+            let shift = if c.is_ascii_digit() { (digit - g.advance) / 2.0 } else { 0.0 };
+            if g.w > 0.0 {
+                let gx = (pen + shift + g.ox).round();
+                let gy = base + g.oy;
+                self.push(Rect::new(gx * k, gy * k, g.w * k, g.h * k), color, 0.0, Kind::Glyph, 0.0, g.uv);
+            }
+            pen += adv;
+            prev = Some(c);
+        }
+        pen * k - x
+    }
+
+    /// Text shortened with an ellipsis to fit `max_w`.
+    pub fn text_fit(&mut self, x: f32, y: f32, s: &str, size: f32, max_w: f32, color: Color) -> f32 {
+        if self.measure(s, size) <= max_w {
+            return self.text(x, y, s, size, color);
+        }
+        let mut chars: Vec<char> = s.chars().collect();
+        while !chars.is_empty() {
+            chars.pop();
+            let t: String = chars.iter().collect::<String>() + "…";
+            if self.measure(&t, size) <= max_w {
+                return self.text(x, y, &t, size, color);
+            }
+        }
+        0.0
+    }
+}
+
+const SHADER: &str = r#"
+struct Screen { size: vec4<f32> };
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct In {
+    @builtin(vertex_index) vi: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) params: vec4<f32>,
+    @location(3) uv: vec4<f32>,
+};
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) half: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>,
+    @location(4) uv: vec2<f32>,
+    @location(5) t: f32,
+};
+
+@vertex
+fn vs(i: In) -> Out {
+    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
+    // One pixel of margin for anti-aliasing (none for glyphs, which are exact).
+    let pad = select(1.0, 0.0, i.params.y == 1.0);
+    let p = i.rect.xy - vec2<f32>(pad) + corner * (i.rect.zw + vec2<f32>(2.0 * pad));
+    var o: Out;
+    let ndc = p * screen.size.z / screen.size.xy * 2.0 - 1.0;
+    o.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    o.half = i.rect.zw * 0.5;
+    o.local = (p - i.rect.xy) - o.half;
+    o.color = i.color;
+    o.params = i.params;
+    o.uv = mix(i.uv.xy, i.uv.zw, corner);
+    // rect.w is the height.
+    o.t = clamp((p.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
+    return o;
+}
+
+fn sd_rrect(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn edge(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    // Distance from p to the line a->b, positive on the interior side.
+    let e = b - a;
+    return (e.x * (p.y - a.y) - e.y * (p.x - a.x)) / length(e);
+}
+
+@fragment
+fn fs(o: Out) -> @location(0) vec4<f32> {
+    let kind = o.params.y;
+    // Distances are in logical pixels; scale to physical for a 1-device-pixel edge.
+    let px = screen.size.z;
+    var a = 1.0;
+    if kind == 1.0 {
+        a = textureSample(atlas, samp, o.uv).r;
+    } else if kind == 2.0 {
+        // Right-pointing triangle; mirrored for dir = -1.
+        let h = o.half;
+        let q = o.local * vec2<f32>(o.params.z, 1.0);
+        let pa = vec2<f32>(-h.x, -h.y);
+        let pb = vec2<f32>(h.x, 0.0);
+        let pc = vec2<f32>(-h.x, h.y);
+        let inside = min(min(edge(q, pa, pb), edge(q, pb, pc)), edge(q, pc, pa));
+        a = clamp(0.5 + inside * px, 0.0, 1.0);
+    } else if kind == 3.0 {
+        a = mix(o.params.z, 1.0, o.t);
+    } else if kind == 4.0 {
+        let d = abs(length(o.local) - (o.params.x - o.params.z * 0.5)) - o.params.z * 0.5;
+        a = clamp(0.5 - d * px, 0.0, 1.0);
+    } else {
+        let d = sd_rrect(o.local, o.half, o.params.x);
+        a = clamp(0.5 - d * px, 0.0, 1.0);
+    }
+    let alpha = o.color.a * a;
+    return vec4<f32>(o.color.rgb * alpha, alpha);
+}
+"#;
+
+/// GPU side of the overlay.
+pub struct UiPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    screen: wgpu::Buffer,
+    atlas: wgpu::Texture,
+    instances: wgpu::Buffer,
+    capacity: usize,
+}
+
+impl UiPipeline {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let screen = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui screen"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui atlas"),
+            size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: screen.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Inst>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let capacity = 512;
+        let instances = Self::make_instances(device, capacity);
+        Self { pipeline, bind, screen, atlas, instances, capacity }
+    }
+
+    fn make_instances(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui instances"),
+            size: (n * std::mem::size_of::<Inst>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Uploads glyphs and instances; call before the render pass.
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        painter: &mut Painter,
+        size: (u32, u32),
+    ) {
+        if painter.atlas_reset {
+            painter.atlas_reset = false;
+        }
+        for (x, y, w, h, data) in painter.pending.drain(..) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        let s = painter.scale;
+        let screen = [size.0 as f32, size.1 as f32, s, 0.0];
+        queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&screen));
+        if painter.insts.len() > self.capacity {
+            self.capacity = painter.insts.len().next_power_of_two();
+            self.instances = Self::make_instances(device, self.capacity);
+        }
+        if !painter.insts.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&painter.insts));
+        }
+    }
+
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, painter: &Painter) {
+        if painter.insts.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..4, 0..painter.insts.len() as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digits_have_one_width() {
+        let mut p = Painter::new();
+        assert!((p.measure("11:11", 14.0) - p.measure("88:88", 14.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn ellipsis_fits() {
+        let mut p = Painter::new();
+        let long = "A very long video file name that will not fit in the title bar.mkv";
+        let w = p.text_fit(0.0, 20.0, long, 15.0, 120.0, [1.0; 4]);
+        assert!(w <= 120.5, "{w}");
+    }
+
+    #[test]
+    fn cyrillic_and_uzbek_letters_render() {
+        let mut p = Painter::new();
+        assert!(p.measure("Кино — oʻzbekcha", 14.0) > 50.0);
+    }
+}
