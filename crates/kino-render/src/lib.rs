@@ -110,6 +110,7 @@ pub struct Renderer {
     video_size: (u32, u32),
     adapter_name: String,
     has_r16: bool,
+    ui: ui::UiPipeline,
 }
 
 impl Renderer {
@@ -261,7 +262,9 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let ui = ui::UiPipeline::new(&device, config.format);
         Ok(Self {
+            ui,
             surface,
             device,
             queue,
@@ -389,10 +392,11 @@ impl Renderer {
         self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { rows, offset, scale }));
     }
 
-    /// Draws the current frame (or black). `pre_present` runs just before the
-    /// frame is handed to the compositor (winit uses it to throttle redraws).
-    /// Returns false if the surface was not ready; the caller should redraw later.
-    pub fn draw(&mut self, pre_present: impl FnOnce()) -> bool {
+    /// Draws the current frame (or black) with `overlay` on top. `pre_present`
+    /// runs just before the frame is handed to the compositor (winit uses it
+    /// to throttle redraws). Returns false if the surface was not ready; the
+    /// caller should redraw later.
+    pub fn draw(&mut self, overlay: &mut ui::Painter, pre_present: impl FnOnce()) -> bool {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -406,6 +410,7 @@ impl Renderer {
             self.write_uniforms();
         }
         let view = frame.texture.create_view(&Default::default());
+        self.ui.prepare(&self.device, &self.queue, overlay, (self.config.width, self.config.height));
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -423,6 +428,7 @@ impl Renderer {
                 pass.set_bind_group(0, &p.bind, &[]);
                 pass.draw(0..4, 0..1);
             }
+            self.ui.draw(&mut pass, overlay);
         }
         self.queue.submit([enc.finish()]);
         pre_present();

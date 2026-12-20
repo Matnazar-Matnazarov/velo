@@ -52,7 +52,7 @@ enum Kind {
     RoundRect = 0,
     Glyph = 1,
     Triangle = 2,
-    /// Vertical gradient from `alpha * extra` at the top to `alpha` at the bottom.
+    /// Vertical gradient, alpha factors `extra` (top) to `params.w` (bottom).
     Gradient = 3,
     /// Ring (stroke) of width `extra`.
     Ring = 4,
@@ -149,9 +149,13 @@ impl Painter {
         self.push(r, color, 0.0, Kind::Triangle, dir, [0.0; 4]);
     }
 
-    /// Fades from `top_alpha * color.a` at the top edge to `color.a` at the bottom.
-    pub fn gradient(&mut self, r: Rect, color: Color, top_alpha: f32) {
-        self.push(r, color, 0.0, Kind::Gradient, top_alpha, [0.0; 4]);
+    /// Vertical fade: `top * color.a` at the top edge to `bottom * color.a`
+    /// at the bottom edge.
+    pub fn gradient(&mut self, r: Rect, color: Color, top: f32, bottom: f32) {
+        self.push(r, color, 0.0, Kind::Gradient, top, [0.0; 4]);
+        if let Some(last) = self.insts.last_mut() {
+            last.params[3] = bottom;
+        }
     }
 
     fn glyph(&mut self, c: char, px: u32) -> Option<Glyph> {
@@ -330,7 +334,7 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
         let inside = min(min(edge(q, pa, pb), edge(q, pb, pc)), edge(q, pc, pa));
         a = clamp(0.5 + inside * px, 0.0, 1.0);
     } else if kind == 3.0 {
-        a = mix(o.params.z, 1.0, o.t);
+        a = mix(o.params.z, o.params.w, o.t);
     } else if kind == 4.0 {
         let d = abs(length(o.local) - (o.params.x - o.params.z * 0.5)) - o.params.z * 0.5;
         a = clamp(0.5 - d * px, 0.0, 1.0);

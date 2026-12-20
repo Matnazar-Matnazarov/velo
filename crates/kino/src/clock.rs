@@ -117,6 +117,19 @@ impl Clock {
         self.volume
     }
 
+    pub fn set_volume(&mut self, v: f32) -> f32 {
+        let d = v - self.volume;
+        self.change_volume(d)
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
     pub fn toggle_mute(&mut self) -> bool {
         self.muted = !self.muted;
         self.apply_volume();

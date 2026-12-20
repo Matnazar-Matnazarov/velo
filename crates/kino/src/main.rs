@@ -1,6 +1,7 @@
 //! kino — a pure-Rust video player.
 
 mod clock;
+mod osd;
 mod pipeline;
 
 use std::path::PathBuf;
@@ -9,18 +10,31 @@ use std::time::{Duration, Instant};
 
 use kino_core::{Micros, VideoFrame};
 use kino_render::Renderer;
+use kino_render::ui::Painter;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use clock::Clock;
+use osd::{Flash, Hit, Osd, View};
 use pipeline::{Output, Pipeline};
 
 const SEEK_STEP: Micros = 5_000_000;
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
+const SCRUB_EVERY: Duration = Duration::from_millis(90);
+/// Pointer travel (logical px) that turns a press on the video into a window move.
+const DRAG_SLOP: f32 = 5.0;
+/// Width of the invisible resize border of the undecorated window.
+const EDGE: f32 = 6.0;
+
+/// A left-button press that has not been released yet.
+struct Press {
+    hit: Hit,
+    at: (f32, f32),
+}
 
 struct Wake;
 
@@ -41,6 +55,17 @@ struct Player {
     ended: bool,
     last_click: Option<Instant>,
     error: Option<String>,
+    osd: Osd,
+    painter: Painter,
+    press: Option<Press>,
+    /// Release of the second click of a double-click does nothing.
+    swallow_release: bool,
+    last_scrub: Instant,
+    /// Timestamp of the picture on screen.
+    shown_pts: Micros,
+    pointer_hidden: bool,
+    title: String,
+    subtitle: String,
 }
 
 impl Player {
@@ -127,6 +152,7 @@ impl Player {
                     }
                 }
             }
+            self.shown_pts = frame.pts;
             if let Some(r) = &mut self.renderer {
                 r.upload(&frame);
             }
@@ -148,46 +174,222 @@ impl Player {
         w.set_fullscreen(if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
     }
 
+    fn duration(&self) -> Option<Micros> {
+        self.pipeline.as_ref().and_then(|p| p.info.duration)
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.ended {
+            self.seek_to(0);
+            self.clock.resume();
+        } else {
+            self.clock.toggle();
+        }
+        self.osd.flash(if self.clock.paused() { Flash::Pause } else { Flash::Play });
+    }
+
+    fn seek_by(&mut self, d: Micros) {
+        let t = if self.seek_target.is_some() { self.shown_pts } else { self.clock.now() };
+        self.seek_to(t + d);
+        let s = d / 1_000_000;
+        self.osd.flash(Flash::Text(if d >= 0 { format!("+{s} s") } else { format!("\u{2212}{} s", -s) }));
+        self.osd.poke();
+    }
+
+    fn volume_by(&mut self, d: f32) {
+        let v = self.clock.change_volume(d);
+        self.osd.flash(Flash::Text(format!("Ovoz {:.0}%", v * 100.0)));
+    }
+
+    fn toggle_mute(&mut self) {
+        let m = self.clock.toggle_mute();
+        let v = self.clock.volume();
+        self.osd.flash(Flash::Text(if m { "Ovoz o\u{2018}chirildi".into() } else { format!("Ovoz {:.0}%", v * 100.0) }));
+    }
+
+    fn scrub(&mut self, x: f32, force: bool) {
+        let Some(d) = self.duration() else { return };
+        let now = Instant::now();
+        if !force && now - self.last_scrub < SCRUB_EVERY {
+            return;
+        }
+        self.last_scrub = now;
+        let t = (d as f64 * self.osd.seek_fraction(x) as f64) as Micros;
+        self.seek_to(t);
+        self.shown_pts = t;
+    }
+
+    fn logical_size(&self) -> (f32, f32) {
+        let w = self.window();
+        let s = w.inner_size().to_logical::<f32>(w.scale_factor());
+        (s.width, s.height)
+    }
+
+    /// Edge of the undecorated window under the pointer, for resizing.
+    fn edge_at(&self, (x, y): (f32, f32)) -> Option<ResizeDirection> {
+        if self.window().fullscreen().is_some() {
+            return None;
+        }
+        let (w, h) = self.logical_size();
+        let (l, r, t, b) = (x < EDGE, x > w - EDGE, y < EDGE, y > h - EDGE);
+        Some(match (l, r, t, b) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
     fn on_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
         match key {
-            Key::Named(NamedKey::Space) => {
-                if self.ended {
-                    self.seek_to(0);
-                    self.clock.resume();
-                } else {
-                    self.clock.toggle();
-                }
+            Key::Named(NamedKey::Space) => self.toggle_pause(),
+            Key::Named(NamedKey::ArrowRight) => self.seek_by(SEEK_STEP),
+            Key::Named(NamedKey::ArrowLeft) => self.seek_by(-SEEK_STEP),
+            Key::Named(NamedKey::Home) => {
+                self.seek_to(0);
+                self.osd.poke();
             }
-            Key::Named(NamedKey::ArrowRight) => {
-                let t = self.clock.now();
-                self.seek_to(t + SEEK_STEP)
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                let t = self.clock.now();
-                self.seek_to(t - SEEK_STEP)
-            }
-            Key::Named(NamedKey::Home) => self.seek_to(0),
-            Key::Named(NamedKey::ArrowUp) => log::info!("volume {:.0} %", self.clock.change_volume(0.05) * 100.0),
-            Key::Named(NamedKey::ArrowDown) => log::info!("volume {:.0} %", self.clock.change_volume(-0.05) * 100.0),
+            Key::Named(NamedKey::ArrowUp) => self.volume_by(0.05),
+            Key::Named(NamedKey::ArrowDown) => self.volume_by(-0.05),
             Key::Named(NamedKey::Escape) if self.window().fullscreen().is_some() => {
                 self.window().set_fullscreen(None)
             }
             Key::Named(NamedKey::Escape) => event_loop.exit(),
             Key::Character(c) => match c.as_str() {
                 "f" | "F" => self.toggle_fullscreen(),
-                "m" | "M" => log::info!("muted: {}", self.clock.toggle_mute()),
+                "m" | "M" => self.toggle_mute(),
                 "q" | "Q" => event_loop.exit(),
+                "l" | "L" => self.seek_by(10 * 1_000_000),
+                "j" | "J" => self.seek_by(-10 * 1_000_000),
+                "k" | "K" => self.toggle_pause(),
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     // 0..9 jump to 0 %..90 %.
-                    if let Some(total) = self.pipeline.as_ref().and_then(|p| p.info.duration) {
+                    if let Some(total) = self.duration() {
                         let pct = (d.as_bytes()[0] - b'0') as i64;
                         self.seek_to(total * pct / 10);
+                        self.osd.poke();
                     }
                 }
                 _ => {}
             },
             _ => {}
         }
+    }
+
+    fn on_pointer_move(&mut self, x: f32, y: f32) {
+        self.osd.pointer = Some((x, y));
+        self.osd.poke();
+        if self.osd.scrubbing {
+            self.scrub(x, false);
+            return;
+        }
+        if self.osd.adjusting_volume {
+            let f = self.osd.volume_fraction(x);
+            self.clock.set_volume(f);
+            return;
+        }
+        if let Some(p) = &self.press
+            && matches!(p.hit, Hit::Video | Hit::TopBar)
+            && ((x - p.at.0).powi(2) + (y - p.at.1).powi(2)).sqrt() > DRAG_SLOP
+            && self.window().fullscreen().is_none()
+        {
+            self.press = None;
+            self.last_click = None;
+            let _ = self.window().drag_window();
+            return;
+        }
+        self.osd.hover = self.osd.hit(x, y);
+        let icon = match self.edge_at((x, y)) {
+            Some(d) => CursorIcon::from(d),
+            None if matches!(self.osd.hover, Hit::Video | Hit::TopBar | Hit::None) => CursorIcon::Default,
+            None => CursorIcon::Pointer,
+        };
+        self.window().set_cursor(icon);
+    }
+
+    fn on_press(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((x, y)) = self.osd.pointer else { return };
+        if let Some(d) = self.edge_at((x, y)) {
+            let _ = self.window().drag_resize_window(d);
+            return;
+        }
+        let hit = self.osd.hit(x, y);
+        self.osd.poke();
+        match hit {
+            Hit::Seek => {
+                self.osd.scrubbing = true;
+                self.scrub(x, true);
+            }
+            Hit::Volume => {
+                self.osd.adjusting_volume = true;
+                let f = self.osd.volume_fraction(x);
+                self.clock.set_volume(f);
+            }
+            Hit::Play => self.toggle_pause(),
+            Hit::Back => self.seek_by(-SEEK_STEP * 2),
+            Hit::Forward => self.seek_by(SEEK_STEP * 2),
+            Hit::Mute => self.toggle_mute(),
+            Hit::Fullscreen => self.toggle_fullscreen(),
+            Hit::Close => event_loop.exit(),
+            Hit::Video | Hit::TopBar => {
+                let now = Instant::now();
+                if self.last_click.is_some_and(|t| now - t < DOUBLE_CLICK) {
+                    // Double click: fullscreen, and undo the pause the first click made.
+                    self.last_click = None;
+                    self.swallow_release = true;
+                    self.toggle_fullscreen();
+                    if hit == Hit::Video {
+                        self.clock.toggle();
+                    }
+                } else {
+                    self.last_click = Some(now);
+                    self.press = Some(Press { hit, at: (x, y) });
+                }
+            }
+            Hit::None => {}
+        }
+    }
+
+    fn on_release(&mut self) {
+        if self.osd.scrubbing {
+            self.osd.scrubbing = false;
+            if let Some((x, _)) = self.osd.pointer {
+                self.scrub(x, true);
+            }
+        }
+        self.osd.adjusting_volume = false;
+        if std::mem::take(&mut self.swallow_release) {
+            return;
+        }
+        if let Some(p) = self.press.take()
+            && p.hit == Hit::Video
+        {
+            self.toggle_pause();
+        }
+    }
+
+    fn paint_overlay(&mut self) {
+        let window = self.window.clone().expect("window exists");
+        let (size, fullscreen) = (self.logical_size(), window.fullscreen().is_some());
+        self.painter.clear();
+        self.painter.scale = window.scale_factor() as f32;
+        let view = View {
+            size,
+            position: self.shown_pts,
+            duration: self.duration(),
+            paused: self.clock.paused() || self.ended,
+            volume: self.clock.volume(),
+            muted: self.clock.muted(),
+            fullscreen,
+            title: &self.title,
+            subtitle: &self.subtitle,
+        };
+        self.osd.paint(&mut self.painter, &view);
     }
 }
 
@@ -234,6 +436,8 @@ impl ApplicationHandler<Wake> for Player {
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let attrs = Window::default_attributes()
             .with_title(format!("{name} — kino"))
+            .with_decorations(false)
+            .with_transparent(false)
             .with_inner_size(LogicalSize::new(w, h))
             .with_min_inner_size(LogicalSize::new(240.0, 135.0));
         let window = match event_loop.create_window(attrs) {
@@ -263,6 +467,10 @@ impl ApplicationHandler<Wake> for Player {
                     audio,
                     r.adapter_name()
                 );
+                let v = &pipeline.info.video;
+                let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
+                self.subtitle = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
+                self.title = name.clone();
                 self.renderer = Some(r);
             }
             Err(e) => {
@@ -288,33 +496,54 @@ impl ApplicationHandler<Wake> for Player {
                 }
                 self.window().request_redraw();
             }
+            WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
             WindowEvent::RedrawRequested => {
+                self.paint_overlay();
                 let window = self.window.clone().expect("window exists");
                 if let Some(r) = &mut self.renderer
-                    && !r.draw(|| window.pre_present_notify())
+                    && !r.draw(&mut self.painter, || window.pre_present_notify())
                 {
                     window.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } => {
                 self.on_key(event_loop, &logical_key);
-                self.schedule(event_loop);
+                self.window().request_redraw();
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                let now = Instant::now();
-                if self.last_click.is_some_and(|t| now - t < DOUBLE_CLICK) {
-                    self.last_click = None;
-                    self.toggle_fullscreen();
-                } else {
-                    self.last_click = Some(now);
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = position.to_logical::<f32>(self.window().scale_factor());
+                self.on_pointer_move(p.x, p.y);
+                self.window().request_redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.osd.pointer = None;
+                self.osd.hover = Hit::None;
+                self.window().request_redraw();
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                match state {
+                    ElementState::Pressed => self.on_press(event_loop),
+                    ElementState::Released => self.on_release(),
                 }
+                self.window().request_redraw();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
-                self.clock.toggle();
-                self.schedule(event_loop);
+                self.toggle_pause();
+                self.window().request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+                if steps != 0.0 {
+                    self.volume_by(0.05 * steps.clamp(-3.0, 3.0));
+                    self.window().request_redraw();
+                }
             }
             _ => {}
         }
+        self.schedule(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -324,7 +553,23 @@ impl ApplicationHandler<Wake> for Player {
 
 impl Player {
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
-        match self.pump() {
+        let video = self.pump();
+        let Some(window) = self.window.clone() else { return };
+        let paused = self.clock.paused() || self.ended;
+        let (redraw, ui) = self.osd.tick(paused, Instant::now());
+        if redraw {
+            window.request_redraw();
+        }
+        let hide = self.osd.hide_pointer();
+        if hide != self.pointer_hidden {
+            self.pointer_hidden = hide;
+            window.set_cursor_visible(!hide);
+        }
+        let next = match (video, ui) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -333,7 +578,7 @@ impl Player {
 
 fn usage() -> ! {
     eprintln!("usage: kino [--cpu | --gpu] <file>");
-    eprintln!("keys: space pause, ←/→ seek 5 s, ↑/↓ volume, m mute, 0-9 jump, f fullscreen, q quit");
+    eprintln!("keys: space/k pause, ←/→ 5 s, j/l 10 s, ↑/↓ or wheel volume, m mute, 0-9 jump, f or double-click fullscreen, q quit");
     std::process::exit(2);
 }
 
@@ -373,6 +618,15 @@ fn main() {
         ended: false,
         last_click: None,
         error: None,
+        osd: Osd::new(),
+        painter: Painter::new(),
+        press: None,
+        swallow_release: false,
+        last_scrub: Instant::now(),
+        shown_pts: 0,
+        pointer_hidden: false,
+        title: String::new(),
+        subtitle: String::new(),
     };
     if let Err(e) = event_loop.run_app(&mut player) {
         eprintln!("kino: {e}");
