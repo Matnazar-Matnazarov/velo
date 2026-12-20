@@ -1,0 +1,185 @@
+//! MP4 / MOV (ISO base media). Only the index (`moov`) is parsed up front;
+//! sample data is read on demand with positioned reads.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
+use kino_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
+use re_mp4::{Mp4, StsdBoxContent, TrackKind};
+
+struct TrackState {
+    samples: Vec<re_mp4::Sample>,
+    timescale: u64,
+    cursor: usize,
+}
+
+pub struct Mp4Demuxer {
+    file: File,
+    streams: Vec<StreamInfo>,
+    tracks: Vec<TrackState>,
+    duration: Option<Micros>,
+    video: Option<usize>,
+}
+
+fn us(t: i64, timescale: u64) -> Micros {
+    (t as i128 * 1_000_000 / timescale.max(1) as i128) as Micros
+}
+
+/// AudioSpecificConfig for AAC from the fields re_mp4 exposes.
+fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
+    let object_type = profile.max(1);
+    vec![
+        (object_type << 3) | (freq_index >> 1),
+        ((freq_index & 1) << 7) | (chan_conf << 3),
+    ]
+}
+
+impl Mp4Demuxer {
+    pub fn open(file: File) -> Result<Self> {
+        let size = file.metadata()?.len();
+        let mp4 = Mp4::read(std::io::BufReader::with_capacity(1 << 16, &file), size)
+            .map_err(|e| Error::Malformed(format!("mp4: {e}")))?;
+
+        let mut streams = Vec::new();
+        let mut tracks = Vec::new();
+        let mut video = None;
+        let mut duration: Option<Micros> = None;
+
+        for track in mp4.tracks().values() {
+            let trak = track.trak(&mp4);
+            let content = &trak.mdia.minf.stbl.stsd.contents;
+            let (kind, codec) = match (track.kind, content) {
+                (Some(TrackKind::Video), StsdBoxContent::Avc1(_)) => (StreamKind::Video, Codec::H264),
+                (Some(TrackKind::Video), StsdBoxContent::Hev1(_) | StsdBoxContent::Hvc1(_)) => {
+                    (StreamKind::Video, Codec::Hevc)
+                }
+                (Some(TrackKind::Video), StsdBoxContent::Vp08(_)) => (StreamKind::Video, Codec::Vp8),
+                (Some(TrackKind::Video), StsdBoxContent::Vp09(_)) => (StreamKind::Video, Codec::Vp9),
+                (Some(TrackKind::Video), StsdBoxContent::Av01(_)) => (StreamKind::Video, Codec::Av1),
+                (Some(TrackKind::Audio), StsdBoxContent::Mp4a(_)) => (StreamKind::Audio, Codec::Aac),
+                (Some(TrackKind::Video), _) => (StreamKind::Video, Codec::Unknown),
+                (Some(TrackKind::Audio), _) => (StreamKind::Audio, Codec::Unknown),
+                _ => continue,
+            };
+
+            let raw = track.raw_codec_config(&mp4);
+            let (extradata, sample_rate, channels) = match content {
+                StsdBoxContent::Mp4a(a) => {
+                    let asc = a.esds.as_ref().map(|e| {
+                        let d = &e.es_desc.dec_config.dec_specific;
+                        aac_config(d.profile, d.freq_index, d.chan_conf)
+                    });
+                    (
+                        asc.map_or(Extradata::None, Extradata::AudioSpecificConfig),
+                        a.samplerate.value() as u32,
+                        a.channelcount,
+                    )
+                }
+                _ => (
+                    match (codec, raw) {
+                        (_, None) => Extradata::None,
+                        (Codec::H264, Some(r)) => Extradata::Avcc(r),
+                        (Codec::Hevc, Some(r)) => Extradata::Hvcc(r),
+                        (Codec::Av1, Some(r)) => Extradata::Av1c(r),
+                        (_, Some(r)) => Extradata::Raw(r),
+                    },
+                    0,
+                    0,
+                ),
+            };
+
+            let index = streams.len();
+            if kind == StreamKind::Video && video.is_none() && codec != Codec::Unknown {
+                video = Some(index);
+            }
+            let d = us(track.duration as i64, track.timescale);
+            duration = Some(duration.map_or(d, |x| x.max(d)));
+            let lang = trak.mdia.mdhd.language.clone();
+            streams.push(StreamInfo {
+                index,
+                kind,
+                codec,
+                extradata,
+                width: track.width as u32,
+                height: track.height as u32,
+                sample_rate,
+                channels,
+                language: (lang != "und" && !lang.is_empty()).then_some(lang),
+                default: true,
+            });
+            tracks.push(TrackState { samples: track.samples.clone(), timescale: track.timescale, cursor: 0 });
+        }
+
+        Ok(Self { file, streams, tracks, duration, video })
+    }
+
+    fn next_track(&self) -> Option<usize> {
+        // Interleave by decode time so the reader walks the file roughly in order.
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.samples.get(t.cursor).map(|s| (i, us(s.decode_timestamp, t.timescale))))
+            .min_by_key(|&(_, dts)| dts)
+            .map(|(i, _)| i)
+    }
+}
+
+impl Demuxer for Mp4Demuxer {
+    fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    fn duration(&self) -> Option<Micros> {
+        self.duration
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        let Some(i) = self.next_track() else { return Ok(None) };
+        let t = &mut self.tracks[i];
+        let s = t.samples[t.cursor];
+        t.cursor += 1;
+        let mut data = vec![0u8; s.size as usize];
+        self.file.read_exact_at(&mut data, s.offset)?;
+        Ok(Some(Packet {
+            stream: i,
+            pts: us(s.composition_timestamp, t.timescale),
+            dts: us(s.decode_timestamp, t.timescale),
+            duration: us(s.duration as i64, t.timescale),
+            keyframe: s.is_sync,
+            data,
+        }))
+    }
+
+    fn seek(&mut self, to: Micros) -> Result<Micros> {
+        // Land on the last video sync sample at or before the target; every
+        // other track resumes at the same decode time.
+        let start = match self.video {
+            Some(v) => {
+                let t = &mut self.tracks[v];
+                let ts = t.timescale;
+                let idx = t
+                    .samples
+                    .iter()
+                    .rposition(|s| s.is_sync && us(s.composition_timestamp, ts) <= to)
+                    .unwrap_or(0);
+                t.cursor = idx;
+                t.samples.get(idx).map_or(0, |s| us(s.decode_timestamp, ts))
+            }
+            None => to,
+        };
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            if Some(i) == self.video {
+                continue;
+            }
+            let ts = t.timescale;
+            t.cursor = t.samples.partition_point(|s| us(s.decode_timestamp, ts) < start);
+        }
+        Ok(self
+            .video
+            .and_then(|v| {
+                let t = &self.tracks[v];
+                t.samples.get(t.cursor).map(|s| us(s.composition_timestamp, t.timescale))
+            })
+            .unwrap_or(start))
+    }
+}

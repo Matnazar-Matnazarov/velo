@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Matnazar-Matnazarov/kino"
+rust-version = "1.90"
+
+[workspace.dependencies]
+kino-core = { path = "crates/kino-core" }
+kino-demux = { path = "crates/kino-demux" }
+thiserror = "2"
+log = "0.4"

@@ -1,0 +1,161 @@
+//! Shared types for kino: streams, packets, frames and the decoder contract.
+//!
+//! All timestamps are microseconds (`i64`) from the start of the media, so
+//! nothing downstream has to know about container time bases.
+
+use std::fmt;
+
+/// Microseconds.
+pub type Micros = i64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Vp8,
+    Vp9,
+    Av1,
+    Aac,
+    Opus,
+    Vorbis,
+    Flac,
+    Mp3,
+    Pcm,
+    Unknown,
+}
+
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+/// How the codec-private data of a stream is packaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extradata {
+    None,
+    /// `avcC` record (H.264; packets hold length-prefixed NAL units).
+    Avcc(Vec<u8>),
+    /// `hvcC` record (HEVC; packets hold length-prefixed NAL units).
+    Hvcc(Vec<u8>),
+    /// `av1C` record.
+    Av1c(Vec<u8>),
+    /// MPEG-4 AudioSpecificConfig (AAC).
+    AudioSpecificConfig(Vec<u8>),
+    /// Anything else, passed to the decoder as-is.
+    Raw(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamInfo {
+    /// Position in the demuxer's stream list; also the value of [`Packet::stream`].
+    pub index: usize,
+    pub kind: StreamKind,
+    pub codec: Codec,
+    pub extradata: Extradata,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub language: Option<String>,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Packet {
+    pub stream: usize,
+    pub pts: Micros,
+    pub dts: Micros,
+    pub duration: Micros,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// 8-bit planar 4:2:0.
+    I420,
+    /// 10-bit planar 4:2:0, little-endian 16-bit samples.
+    I420P10,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    Bt601,
+    #[default]
+    Bt709,
+    Bt2020,
+}
+
+/// A decoded picture in CPU memory.
+#[derive(Clone)]
+pub struct VideoFrame {
+    pub pts: Micros,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub color: ColorSpace,
+    pub full_range: bool,
+    /// Y, U, V planes.
+    pub planes: [Vec<u8>; 3],
+    /// Bytes per row of each plane.
+    pub strides: [usize; 3],
+}
+
+impl fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoFrame")
+            .field("pts", &self.pts)
+            .field("size", &(self.width, self.height))
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("malformed data: {0}")]
+    Malformed(String),
+    #[error("decoder: {0}")]
+    Decode(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Reads packets out of a container.
+pub trait Demuxer: Send {
+    fn streams(&self) -> &[StreamInfo];
+    /// Total duration, if the container knows it.
+    fn duration(&self) -> Option<Micros>;
+    /// Next packet in file order, `None` at the end.
+    fn read_packet(&mut self) -> Result<Option<Packet>>;
+    /// Moves to the last keyframe at or before `to` (of the video stream if
+    /// there is one). Returns the position actually reached.
+    fn seek(&mut self, to: Micros) -> Result<Micros>;
+}
+
+/// Turns compressed video packets into frames, in presentation order.
+pub trait VideoDecoder: Send {
+    fn name(&self) -> &'static str;
+    /// Feeds one packet (one access unit).
+    fn send(&mut self, packet: &Packet) -> Result<()>;
+    /// Returns the next frame ready for display, if any.
+    fn receive(&mut self) -> Option<VideoFrame>;
+    /// Signals end of stream: buffered frames become available to `receive`.
+    fn drain(&mut self);
+    /// Drops all state (after a seek). The next packet must be a keyframe.
+    fn reset(&mut self);
+    /// Hands a frame's buffers back for reuse. Optional.
+    fn recycle(&mut self, _frame: VideoFrame) {}
+}
