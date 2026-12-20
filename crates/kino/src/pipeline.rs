@@ -70,8 +70,6 @@ impl Pipeline {
             .find(|s| s.default)
             .or_else(|| streams.iter().find(|s| s.kind == StreamKind::Audio))
             .cloned();
-        let mut decoder = kino_video::open(&video, mode).map_err(|e| e.to_string())?;
-
         let mut audio = None;
         if let Some(a) = &audio_info {
             match AudioDecoder::new(a) {
@@ -84,13 +82,28 @@ impl Pipeline {
             }
         }
         let sink = audio.as_ref().map(|a| a.sink.clone());
-        let info = MediaInfo { video: video.clone(), audio: audio_info, duration: demux.duration(), decoder: decoder.name() };
+        let duration = demux.duration();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let (out_tx, out_rx) = mpsc::sync_channel::<Output>(AHEAD);
+        // GPU decoders are bound to the thread that creates them, so the
+        // decoder is opened in the decode thread and reports back.
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<&'static str, String>>(1);
+        let video_for_thread = video.clone();
         let thread = std::thread::Builder::new()
             .name("kino-decode".into())
             .spawn(move || {
+                let video = video_for_thread;
+                let mut decoder = match kino_video::open(&video, mode) {
+                    Ok(d) => {
+                        let _ = ready_tx.send(Ok(d.name()));
+                        d
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
                 let mut generation = 0u64;
                 let mut ended = false;
                 // Media time the user asked for; earlier audio is cut so sound
@@ -178,6 +191,8 @@ impl Pipeline {
                 }
             })
             .map_err(|e| e.to_string())?;
+        let decoder = ready_rx.recv().map_err(|_| "decode thread died".to_string())??;
+        let info = MediaInfo { video, audio: audio_info, duration, decoder };
 
         Ok(Self { cmd: cmd_tx, frames: out_rx, thread: Some(thread), sink, info })
     }

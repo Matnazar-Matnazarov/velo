@@ -15,3 +15,8 @@ kino-demux = { path = "crates/kino-demux" }
 kino-audio = { path = "crates/kino-audio" }
 thiserror = "2"
 log = "0.4"
+
+# cros-libva 0.0.12 does not build against libva >= 2.23 headers; see vendor/README.md.
+[patch.crates-io]
+cros-libva = { path = "vendor/cros-libva" }
+cros-codecs = { path = "vendor/cros-codecs" }

@@ -82,8 +82,26 @@ pub struct Packet {
 pub enum PixelFormat {
     /// 8-bit planar 4:2:0.
     I420,
-    /// 10-bit planar 4:2:0, little-endian 16-bit samples.
+    /// 10-bit planar 4:2:0, little-endian 16-bit samples (low 10 bits used).
     I420P10,
+    /// 8-bit 4:2:0, Y plane then one interleaved UV plane (GPU decoders).
+    Nv12,
+    /// 10-bit 4:2:0 like NV12, 16-bit samples with the value in the high bits.
+    P010,
+}
+
+impl PixelFormat {
+    /// Two planes (Y, interleaved UV) rather than three.
+    pub fn semi_planar(self) -> bool {
+        matches!(self, Self::Nv12 | Self::P010)
+    }
+
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::I420 | Self::Nv12 => 1,
+            Self::I420P10 | Self::P010 => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,7 +121,7 @@ pub struct VideoFrame {
     pub format: PixelFormat,
     pub color: ColorSpace,
     pub full_range: bool,
-    /// Y, U, V planes.
+    /// Y, U, V planes (Y, UV and an empty third plane when semi-planar).
     pub planes: [Vec<u8>; 3],
     /// Bytes per row of each plane.
     pub strides: [usize; 3],
@@ -146,7 +164,10 @@ pub trait Demuxer: Send {
 }
 
 /// Turns compressed video packets into frames, in presentation order.
-pub trait VideoDecoder: Send {
+///
+/// Not `Send`: GPU decoders hold thread-bound driver handles, so a decoder is
+/// created on the thread that uses it.
+pub trait VideoDecoder {
     fn name(&self) -> &'static str;
     /// Feeds one packet (one access unit).
     fn send(&mut self, packet: &Packet) -> Result<()>;

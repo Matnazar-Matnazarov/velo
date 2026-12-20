@@ -3,6 +3,7 @@
 pub mod nal;
 mod reorder;
 pub mod sw;
+pub mod vaapi;
 
 use kino_core::{Codec, Error, Result, StreamInfo, VideoDecoder};
 
@@ -16,12 +17,22 @@ pub enum Mode {
     Cpu,
 }
 
+/// Opens the best decoder for `stream`: the GPU when allowed and able,
+/// otherwise the CPU. Must be called on the thread that will decode.
 pub fn open(stream: &StreamInfo, mode: Mode) -> Result<Box<dyn VideoDecoder>> {
-    if mode == Mode::Gpu {
-        return Err(Error::Unsupported("GPU decoding is not built yet".into()));
+    if mode != Mode::Cpu {
+        match vaapi::Vaapi::new(stream) {
+            Ok(d) => return Ok(Box::new(d)),
+            Err(e) if mode == Mode::Gpu => return Err(e),
+            Err(e) => log::info!("GPU decoding unavailable ({e}), using the CPU"),
+        }
     }
+    cpu(stream)
+}
+
+fn cpu(stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
     match stream.codec {
         Codec::H264 => Ok(Box::new(sw::h264::H264Cpu::new(stream)?)),
-        c => Err(Error::Unsupported(format!("no decoder for {c}"))),
+        c => Err(Error::Unsupported(format!("no CPU decoder for {c} yet"))),
     }
 }

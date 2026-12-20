@@ -75,11 +75,12 @@ fn vs(@builtin(vertex_index) i: u32) -> V {
 
 @fragment
 fn fs(i: V) -> @location(0) vec4<f32> {
-    let yuv = vec3<f32>(
-        textureSample(ty, samp, i.uv).r,
-        textureSample(tu, samp, i.uv).r,
-        textureSample(tv, samp, i.uv).r,
-    ) + u.offset.xyz;
+    let y = textureSample(ty, samp, i.uv).r;
+    let c = textureSample(tu, samp, i.uv).rg;
+    let v = textureSample(tv, samp, i.uv).r;
+    // scale.z = 1: semi-planar (U and V interleaved in one texture).
+    let uv = select(vec2<f32>(c.r, v), c, u.scale.z > 0.5);
+    let yuv = vec3<f32>(y, uv) + u.offset.xyz;
     let rgb = vec3<f32>(dot(u.rows[0].xyz, yuv), dot(u.rows[1].xyz, yuv), dot(u.rows[2].xyz, yuv));
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
@@ -103,6 +104,7 @@ pub struct Renderer {
     uniforms: wgpu::Buffer,
     planes: Option<Planes>,
     matrix: Matrix,
+    semi_planar: bool,
     video_size: (u32, u32),
     adapter_name: String,
     has_r16: bool,
@@ -268,6 +270,7 @@ impl Renderer {
             uniforms,
             planes: None,
             matrix: yuv_matrix(ColorSpace::Bt709, false, 1.0),
+            semi_planar: false,
             video_size: (0, 0),
             adapter_name,
             has_r16,
@@ -299,11 +302,14 @@ impl Renderer {
         {
             return;
         }
-        let tex_format = match f.format {
-            PixelFormat::I420 => wgpu::TextureFormat::R8Unorm,
-            PixelFormat::I420P10 => wgpu::TextureFormat::R16Unorm,
+        use wgpu::TextureFormat as T;
+        let (luma, chroma) = match f.format {
+            PixelFormat::I420 => (T::R8Unorm, T::R8Unorm),
+            PixelFormat::I420P10 => (T::R16Unorm, T::R16Unorm),
+            PixelFormat::Nv12 => (T::R8Unorm, T::Rg8Unorm),
+            PixelFormat::P010 => (T::R16Unorm, T::Rg16Unorm),
         };
-        let make = |w: u32, h: u32| {
+        let make = |w: u32, h: u32, tex_format: wgpu::TextureFormat| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("plane"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -317,7 +323,12 @@ impl Renderer {
             })
         };
         let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
-        let textures = [make(f.width, f.height), make(cw, ch), make(cw, ch)];
+        let textures = if f.format.semi_planar() {
+            // The third binding is unused; a 1x1 texture keeps the layout fixed.
+            [make(f.width, f.height, luma), make(cw, ch, chroma), make(1, 1, T::R8Unorm)]
+        } else {
+            [make(f.width, f.height, luma), make(cw, ch, chroma), make(cw, ch, chroma)]
+        };
         let views: Vec<_> = textures.iter().map(|t| t.create_view(&Default::default())).collect();
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv"),
@@ -335,7 +346,7 @@ impl Renderer {
 
     /// Uploads a frame; it is shown by the next [`Renderer::draw`].
     pub fn upload(&mut self, f: &VideoFrame) {
-        if f.format == PixelFormat::I420P10 && !self.has_r16 {
+        if matches!(f.format, PixelFormat::I420P10 | PixelFormat::P010) && !self.has_r16 {
             log::warn!("10-bit frame dropped: GPU lacks 16-bit normalised textures");
             return;
         }
@@ -343,7 +354,8 @@ impl Renderer {
         let planes = self.planes.as_ref().expect("planes just created");
         let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
         let dims = [(f.width, f.height), (cw, ch), (cw, ch)];
-        for (i, (w, h)) in dims.into_iter().enumerate() {
+        let planes_used = if f.format.semi_planar() { 2 } else { 3 };
+        for (i, (w, h)) in dims.into_iter().enumerate().take(planes_used) {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &planes.textures[i],
@@ -356,8 +368,11 @@ impl Renderer {
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
         }
+        // I420P10 keeps 10-bit values in the low bits of 16-bit texels; P010
+        // keeps them in the high bits, which unorm sampling already scales.
         let k = if f.format == PixelFormat::I420P10 { 65535.0 / 1023.0 } else { 1.0 };
         self.matrix = yuv_matrix(f.color, f.full_range, k);
+        self.semi_planar = f.format.semi_planar();
         self.video_size = (f.width, f.height);
         self.write_uniforms();
     }
@@ -366,7 +381,8 @@ impl Renderer {
         let (vw, vh) = (self.video_size.0.max(1) as f32, self.video_size.1.max(1) as f32);
         let (sw, sh) = (self.config.width as f32, self.config.height as f32);
         let (va, sa) = (vw / vh, sw / sh);
-        let scale = if va > sa { [1.0, sa / va, 0.0, 0.0] } else { [va / sa, 1.0, 0.0, 0.0] };
+        let mode = if self.semi_planar { 1.0 } else { 0.0 };
+        let scale = if va > sa { [1.0, sa / va, mode, 0.0] } else { [va / sa, 1.0, mode, 0.0] };
         let (rows, offset) = self.matrix;
         self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { rows, offset, scale }));
     }
