@@ -30,6 +30,8 @@ pub enum Cmd {
     Volume(f64),
     Raise,
     Quit,
+    Next,
+    Previous,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,8 +150,12 @@ impl Player {
     fn stop(&self) {
         (self.send)(Cmd::Stop)
     }
-    fn next(&self) {}
-    fn previous(&self) {}
+    fn next(&self) {
+        (self.send)(Cmd::Next)
+    }
+    fn previous(&self) {
+        (self.send)(Cmd::Previous)
+    }
     fn seek(&self, offset: i64) {
         (self.send)(Cmd::Seek(offset))
     }
@@ -194,11 +200,11 @@ impl Player {
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        false
+        true
     }
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        false
+        true
     }
     #[zbus(property)]
     fn can_play(&self) -> bool {

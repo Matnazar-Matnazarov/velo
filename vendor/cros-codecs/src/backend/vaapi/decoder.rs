@@ -247,14 +247,20 @@ impl<V: VideoFrame> VaapiBackend<V> {
         self.stream_info.coded_resolution = stream_params.coded_size().clone();
         self.stream_info.min_num_frames = stream_params.min_num_surfaces();
 
-        // TODO: Handle context re-use
-        // TODO: We should obtain RT_FORMAT from stream_info
+        // kino: use the stream's real RT format so 10-bit streams decode;
+        // 10-bit 4:2:0 is reported as I010 and allocated as P010 surfaces.
+        let rt_format = stream_params.rt_format().unwrap_or(libva::VA_RT_FORMAT_YUV420);
+        self.stream_info.format = match rt_format {
+            libva::VA_RT_FORMAT_YUV420_10 => DecodedFormat::I010,
+            libva::VA_RT_FORMAT_YUV420 => DecodedFormat::NV12,
+            _ => return Err(anyhow!("unsupported RT format {rt_format:#x}").into()),
+        };
         let config = self
             .display
             .create_config(
                 vec![libva::VAConfigAttrib {
                     type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
-                    value: libva::VA_RT_FORMAT_YUV420,
+                    value: rt_format,
                 }],
                 stream_params.va_profile().map_err(|_| anyhow!("Could not get VAProfile!"))?,
                 libva::VAEntrypoint::VAEntrypointVLD,

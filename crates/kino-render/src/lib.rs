@@ -431,8 +431,13 @@ impl Renderer {
         if d.planes.len() < 2 {
             return Err("DMA-BUF frame without two planes".into());
         }
-        let y = self.import_plane(&d.planes[0], f.width, f.height, T::R8Unorm)?;
-        let uv = self.import_plane(&d.planes[1], f.width.div_ceil(2), f.height.div_ceil(2), T::Rg8Unorm)?;
+        let (luma, chroma) = match f.format {
+            PixelFormat::P010 if self.has_r16 => (T::R16Unorm, T::Rg16Unorm),
+            PixelFormat::Nv12 => (T::R8Unorm, T::Rg8Unorm),
+            other => return Err(format!("{other:?} cannot be shown from a DMA-BUF")),
+        };
+        let y = self.import_plane(&d.planes[0], f.width, f.height, luma)?;
+        let uv = self.import_plane(&d.planes[1], f.width.div_ceil(2), f.height.div_ceil(2), chroma)?;
         let dummy = self.dummy.clone();
         let views = [y.create_view(&Default::default()), uv.create_view(&Default::default()), dummy.create_view(&Default::default())];
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

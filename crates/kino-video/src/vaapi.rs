@@ -31,6 +31,8 @@ use crate::nal;
 #[derive(Debug)]
 pub struct VaFrame {
     resolution: Resolution,
+    /// 10-bit 4:2:0 (P010) instead of NV12.
+    ten_bit: bool,
 }
 
 impl CrosFrame for VaFrame {
@@ -38,7 +40,7 @@ impl CrosFrame for VaFrame {
     type NativeHandle = Surface<()>;
 
     fn fourcc(&self) -> Fourcc {
-        Fourcc::from(b"NV12")
+        Fourcc::from(if self.ten_bit { b"P010" } else { b"NV12" })
     }
 
     fn resolution(&self) -> Resolution {
@@ -46,12 +48,14 @@ impl CrosFrame for VaFrame {
     }
 
     fn get_plane_size(&self) -> Vec<usize> {
-        let (w, h) = (self.resolution.width as usize, self.resolution.height as usize);
+        let b = if self.ten_bit { 2 } else { 1 };
+        let (w, h) = (self.resolution.width as usize * b, self.resolution.height as usize);
         vec![w * h, w * h.div_ceil(2)]
     }
 
     fn get_plane_pitch(&self) -> Vec<usize> {
-        vec![self.resolution.width as usize; 2]
+        let b = if self.ten_bit { 2 } else { 1 };
+        vec![self.resolution.width as usize * b; 2]
     }
 
     fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
@@ -65,8 +69,8 @@ impl CrosFrame for VaFrame {
     fn to_native_handle(&self, display: &Rc<Display>) -> Result<Self::NativeHandle, String> {
         let mut s = display
             .create_surfaces(
-                libva::VA_RT_FORMAT_YUV420,
-                Some(libva::VA_FOURCC_NV12),
+                if self.ten_bit { libva::VA_RT_FORMAT_YUV420_10 } else { libva::VA_RT_FORMAT_YUV420 },
+                Some(if self.ten_bit { libva::VA_FOURCC_P010 } else { libva::VA_FOURCC_NV12 }),
                 self.resolution.width,
                 self.resolution.height,
                 Some(libva::UsageHint::USAGE_HINT_DECODER),
@@ -87,8 +91,9 @@ const TS_BIAS: i64 = 1 << 40;
 pub struct Vaapi {
     codec: Codec,
     display: Rc<Display>,
-    /// NV12 image format of the driver, for `vaGetImage`.
+    /// NV12 / P010 image formats of the driver, for `vaGetImage`.
     nv12: libva::VAImageFormat,
+    p010: Option<libva::VAImageFormat>,
     dec: Inner,
     len_size: Option<usize>,
     param_sets: Vec<u8>,
@@ -140,12 +145,14 @@ fn parse_hvcc(rec: &[u8]) -> Result<(usize, Vec<u8>)> {
 impl Vaapi {
     pub fn new(stream: &StreamInfo) -> Result<Self> {
         let display = Display::open().ok_or_else(|| Error::Unsupported("no VA-API display".into()))?;
-        let nv12 = display
-            .query_image_formats()
-            .map_err(|e| Error::Unsupported(format!("vaQueryImageFormats: {e}")))?
-            .into_iter()
+        let formats =
+            display.query_image_formats().map_err(|e| Error::Unsupported(format!("vaQueryImageFormats: {e}")))?;
+        let nv12 = formats
+            .iter()
             .find(|f| f.fourcc == libva::VA_FOURCC_NV12)
+            .copied()
             .ok_or_else(|| Error::Unsupported("driver has no NV12 images".into()))?;
+        let p010 = formats.iter().find(|f| f.fourcc == libva::VA_FOURCC_P010).copied();
         let dec = new_inner(stream.codec, &display)?;
         let (len_size, param_sets) = match &stream.extradata {
             Extradata::Avcc(r) => {
@@ -169,6 +176,7 @@ impl Vaapi {
             codec: stream.codec,
             display,
             nv12,
+            p010,
             dec,
             len_size,
             param_sets,
@@ -183,7 +191,7 @@ impl Vaapi {
 
     /// Copies decoded pictures out of the GPU buffers.
     /// Hands the surface to the renderer as DMA-BUFs: no pixels are copied.
-    fn export(&self, surface: &Surface<()>, pts: i64, w: u32, h: u32) -> Result<VideoFrame> {
+    fn export(&self, surface: &Surface<()>, pts: i64, w: u32, h: u32, ten_bit: bool) -> Result<VideoFrame> {
         let d = surface
             .export_prime_layers(false)
             .map_err(|e| Error::Decode(format!("vaExportSurfaceHandle: {e}")))?;
@@ -204,7 +212,7 @@ impl Vaapi {
             pts,
             width: w,
             height: h,
-            format: PixelFormat::Nv12,
+            format: if ten_bit { PixelFormat::P010 } else { PixelFormat::Nv12 },
             color: self.color,
             full_range: false,
             strides: [0; 3],
@@ -214,8 +222,21 @@ impl Vaapi {
     }
 
     /// Copies the picture to CPU memory with vaGetImage.
-    fn read_back(&self, surface: &Surface<()>, pts: i64, coded: (u32, u32), res: (u32, u32)) -> Result<VideoFrame> {
-        let image = Image::create_from(surface, self.nv12, coded, res)
+    fn read_back(
+        &self,
+        surface: &Surface<()>,
+        pts: i64,
+        coded: (u32, u32),
+        res: (u32, u32),
+        ten_bit: bool,
+    ) -> Result<VideoFrame> {
+        let format = if ten_bit {
+            self.p010.ok_or_else(|| Error::Unsupported("driver has no P010 images".into()))?
+        } else {
+            self.nv12
+        };
+        let bps = if ten_bit { 2 } else { 1 };
+        let image = Image::create_from(surface, format, coded, res)
             .map_err(|e| Error::Decode(format!("vaGetImage: {e}")))?;
         let va = *image.image();
         let data: &[u8] = image.as_ref();
@@ -228,17 +249,17 @@ impl Vaapi {
             }
             v
         };
-        let uv_bytes = w.div_ceil(2) * 2;
-        let y = copy(va.offsets[0] as usize, va.pitches[0] as usize, hgt, w);
+        let uv_bytes = w.div_ceil(2) * 2 * bps;
+        let y = copy(va.offsets[0] as usize, va.pitches[0] as usize, hgt, w * bps);
         let uv = copy(va.offsets[1] as usize, va.pitches[1] as usize, hgt.div_ceil(2), uv_bytes);
         Ok(VideoFrame {
             pts,
             width: res.0,
             height: res.1,
-            format: PixelFormat::Nv12,
+            format: if ten_bit { PixelFormat::P010 } else { PixelFormat::Nv12 },
             color: self.color,
             full_range: false,
-            strides: [w, uv_bytes, 0],
+            strides: [w * bps, uv_bytes, 0],
             planes: [y, uv, Vec::new()],
             gpu: None,
         })
@@ -252,18 +273,20 @@ impl Vaapi {
                     let res = h.display_resolution();
                     let coded = h.coded_resolution();
                     let pts = h.timestamp() as i64 - TS_BIAS;
+                    let ten_bit = self.dec.stream_info().is_some_and(|i| i.format == DecodedFormat::I010);
                     let handle = h.borrow();
                     let frame = if kino_core::ZERO_COPY.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.export(handle.surface(), pts, res.width, res.height)?
+                        self.export(handle.surface(), pts, res.width, res.height, ten_bit)?
                     } else {
-                        self.read_back(handle.surface(), pts, (coded.width, coded.height), (res.width, res.height))?
+                        let size = ((coded.width, coded.height), (res.width, res.height));
+                        self.read_back(handle.surface(), pts, size.0, size.1, ten_bit)?
                     };
                     drop(handle);
                     self.out.push_back(frame);
                 }
                 DecoderEvent::FormatChanged => {
                     if let Some(info) = self.dec.stream_info()
-                        && info.format != DecodedFormat::NV12
+                        && !matches!(info.format, DecodedFormat::NV12 | DecodedFormat::I010)
                     {
                         return Err(Error::Unsupported(format!("vaapi output {:?}", info.format)));
                     }
@@ -277,8 +300,8 @@ impl Vaapi {
         let mut offset = 0;
         let mut stalls = 0;
         while offset < self.buf.len() {
-            let res = self.dec.stream_info().map(|i| i.coded_resolution.clone());
-            let mut alloc = || res.clone().map(|resolution| VaFrame { resolution });
+            let info = self.dec.stream_info().map(|i| (i.coded_resolution.clone(), i.format == DecodedFormat::I010));
+            let mut alloc = || info.clone().map(|(resolution, ten_bit)| VaFrame { resolution, ten_bit });
             match self.dec.decode(ts, &self.buf[offset..], &mut alloc) {
                 Ok(n) => {
                     offset += n;

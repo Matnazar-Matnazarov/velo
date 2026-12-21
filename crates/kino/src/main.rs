@@ -1,6 +1,7 @@
 //! kino — a pure-Rust video player.
 
 mod clock;
+mod library;
 mod mpris;
 mod osd;
 mod pipeline;
@@ -90,6 +91,10 @@ struct Player {
     mpris: Option<mpris::Mpris>,
     mpris_at: Instant,
     url: String,
+    positions: library::Positions,
+    /// Videos in the current file's folder, and where we are in it.
+    playlist: Vec<PathBuf>,
+    playlist_at: Option<usize>,
     /// Frames shown / skipped as late since the last report (KINO_STATS=1).
     stats: Option<(u32, u32, Instant)>,
 }
@@ -252,6 +257,112 @@ impl Player {
         self.osd.flash(if self.clock.paused() { Flash::Pause } else { Flash::Play });
     }
 
+    /// Starts playing `path` in the existing window (or before it exists).
+    /// The previous file's position is remembered first.
+    fn start_file(&mut self, path: PathBuf) -> Result<(), String> {
+        self.remember_position();
+        // Stop the old decoder and sound before opening the new ones.
+        self.pipeline = None;
+        let muted = self.clock.muted();
+        let volume = if self.window.is_some() { self.clock.volume() } else { self.settings.volume };
+        self.clock = Clock::new();
+
+        let proxy = self.proxy.clone();
+        let mut audio_out = None;
+        let open_audio = |a: &kino_core::StreamInfo| match kino_audio::AudioOutput::open(a.sample_rate) {
+            Ok(o) => {
+                let sink = o.sink();
+                audio_out = Some(o);
+                Some(sink)
+            }
+            Err(e) => {
+                log::warn!("no sound: {e}");
+                None
+            }
+        };
+        let pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
+            let _ = proxy.send_event(Wake::Frames);
+        })?;
+        if let Some(o) = audio_out {
+            self.clock.attach_audio(o);
+        }
+        self.clock.set_volume(volume);
+        if muted {
+            self.clock.toggle_mute();
+        }
+
+        self.path = path;
+        self.generation = 0;
+        self.next = None;
+        self.seek_target = None;
+        self.started = false;
+        self.ended = false;
+        self.shown_pts = 0;
+        self.seek_cost = None;
+        self.seek_started = None;
+        self.rapid_seek = false;
+        self.error = None;
+        self.playlist = library::folder(&self.path);
+        self.playlist_at = library::index_of(&self.playlist, &self.path);
+
+        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let v = &pipeline.info.video;
+        let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
+        let mut sub = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
+        if let (Some(i), n) = (self.playlist_at, self.playlist.len())
+            && n > 1
+        {
+            sub.push_str(&format!("  \u{00b7}  {} / {n}", i + 1));
+        }
+        self.subtitle = sub;
+        self.title = name.clone();
+        self.url = std::fs::canonicalize(&self.path).map(|p| format!("file://{}", p.display())).unwrap_or_default();
+        if let Some(w) = &self.window {
+            w.set_title(&format!("{name} \u{2014} kino"));
+        }
+        self.pipeline = Some(pipeline);
+        if self.window.is_some() {
+            self.resume_position();
+            self.publish(true);
+        }
+        Ok(())
+    }
+
+    fn remember_position(&mut self) {
+        if self.pipeline.is_some() && self.started {
+            let d = self.duration();
+            let pos = if self.ended { d.unwrap_or(0) } else { self.shown_pts };
+            self.positions.set(&self.path.clone(), pos, d);
+            self.positions.save();
+        }
+    }
+
+    fn resume_position(&mut self) {
+        if let Some(t) = self.positions.get(&self.path) {
+            self.seek_to(t);
+            self.osd.flash(Flash::Text(format!("Davom ettirilmoqda  {}", osd::format_time(t))));
+            self.osd.poke();
+        }
+    }
+
+    /// Plays the next (`1`) or previous (`-1`) video of the folder.
+    fn step_playlist(&mut self, dir: isize) -> bool {
+        let (Some(i), n) = (self.playlist_at, self.playlist.len()) else { return false };
+        let j = i as isize + dir;
+        if j < 0 || j >= n as isize {
+            self.osd.flash(Flash::Text(if dir > 0 { "Oxirgi video".into() } else { "Birinchi video".into() }));
+            return false;
+        }
+        let next = self.playlist[j as usize].clone();
+        match self.start_file(next) {
+            Ok(()) => true,
+            Err(e) => {
+                self.osd.flash(Flash::Text(format!("Ochilmadi: {e}")));
+                false
+            }
+        }
+    }
+
     fn keyframes(&self) -> &[Micros] {
         self.pipeline.as_ref().map_or(&[], |p| &p.info.keyframes)
     }
@@ -388,6 +499,12 @@ impl Player {
             Key::Named(NamedKey::ArrowLeft) if self.modifiers.shift_key() => self.seek_by(-self.seek_long()),
             Key::Named(NamedKey::ArrowRight) => self.seek_by(self.seek_short()),
             Key::Named(NamedKey::ArrowLeft) => self.seek_by(-self.seek_short()),
+            Key::Named(NamedKey::PageDown) => {
+                self.step_playlist(1);
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.step_playlist(-1);
+            }
             Key::Named(NamedKey::Home) => {
                 self.seek_to(0);
                 self.osd.poke();
@@ -406,6 +523,12 @@ impl Player {
                 "l" | "L" => self.seek_by(self.seek_long()),
                 "j" | "J" => self.seek_by(-self.seek_long()),
                 "s" | "S" => self.osd.settings_open = !self.osd.settings_open,
+                "n" | "N" => {
+                    self.step_playlist(1);
+                }
+                "p" | "P" => {
+                    self.step_playlist(-1);
+                }
                 "k" | "K" => self.toggle_pause(),
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     // 0..9 jump to 0 %..90 %.
@@ -549,34 +672,13 @@ impl ApplicationHandler<Wake> for Player {
         if self.window.is_some() {
             return;
         }
-        let proxy = self.proxy.clone();
-        let mut audio_out = None;
-        let open_audio = |a: &kino_core::StreamInfo| match kino_audio::AudioOutput::open(a.sample_rate) {
-            Ok(o) => {
-                let sink = o.sink();
-                audio_out = Some(o);
-                Some(sink)
-            }
-            Err(e) => {
-                log::warn!("no sound: {e}");
-                None
-            }
-        };
-        let started = Pipeline::start(self.path.clone(), self.mode, open_audio, move || {
-            let _ = proxy.send_event(Wake::Frames);
-        });
-        if let Some(o) = audio_out {
-            self.clock.attach_audio(o);
+        let path = self.path.clone();
+        if let Err(e) = self.start_file(path.clone()) {
+            eprintln!("kino: {}: {e}", path.display());
+            event_loop.exit();
+            return;
         }
-        self.clock.set_volume(self.settings.volume);
-        let pipeline = match started {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("kino: {}: {e}", self.path.display());
-                event_loop.exit();
-                return;
-            }
-        };
+        let pipeline = self.pipeline.take().expect("just started");
         let (vw, vh) = (pipeline.info.video.width.max(320), pipeline.info.video.height.max(180));
         // Fit the video into 80 % of the screen, keeping its aspect ratio.
         let (mut w, mut h) = (vw as f64, vh as f64);
@@ -620,10 +722,6 @@ impl ApplicationHandler<Wake> for Player {
                     audio,
                     r.adapter_name()
                 );
-                let v = &pipeline.info.video;
-                let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
-                self.subtitle = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
-                self.title = name.clone();
                 if r.supports_dmabuf() && std::env::var_os("KINO_NO_ZERO_COPY").is_none() {
                     kino_core::ZERO_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -636,7 +734,6 @@ impl ApplicationHandler<Wake> for Player {
             }
         }
         let proxy = self.proxy.clone();
-        self.url = std::fs::canonicalize(&self.path).map(|p| format!("file://{}", p.display())).unwrap_or_default();
         let initial = mpris::State {
             title: name.clone(),
             url: self.url.clone(),
@@ -647,6 +744,7 @@ impl ApplicationHandler<Wake> for Player {
         self.mpris = mpris::Mpris::start(move |c| drop(proxy.send_event(Wake::Mpris(c))), initial);
         self.window = Some(window);
         self.pipeline = Some(pipeline);
+        self.resume_position();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, w: Wake) {
@@ -670,6 +768,12 @@ impl ApplicationHandler<Wake> for Player {
             }
             WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::DroppedFile(path) => {
+                if let Err(e) = self.start_file(path) {
+                    self.osd.flash(Flash::Text(format!("Ochilmadi: {e}")));
+                }
+                self.window().request_redraw();
+            }
             WindowEvent::RedrawRequested => {
                 self.paint_overlay();
                 let window = self.window.clone().expect("window exists");
@@ -754,6 +858,12 @@ impl Player {
                 }
             }
             Cmd::Quit => event_loop.exit(),
+            Cmd::Next => {
+                self.step_playlist(1);
+            }
+            Cmd::Previous => {
+                self.step_playlist(-1);
+            }
         }
         self.publish(true);
     }
@@ -781,7 +891,14 @@ impl Player {
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
         let paused_before = self.clock.paused() || self.ended;
         let seeking_before = self.seek_target.is_some();
+        let ended_before = self.ended;
         let video = self.pump();
+        // At the end of a file, go on with the next one in the folder.
+        if self.ended && !ended_before && self.playlist_at.is_some_and(|i| i + 1 < self.playlist.len()) {
+            self.step_playlist(1);
+            self.schedule(event_loop);
+            return;
+        }
         // Publish at once when play state flips or a seek has landed.
         let landed = seeking_before && self.seek_target.is_none();
         self.publish(landed || paused_before != (self.clock.paused() || self.ended));
@@ -850,7 +967,7 @@ fn bench(path: PathBuf, mode: kino_video::Mode, seconds: f64) {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("kino=info,warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("kino=info,warn,cros_codecs=off")).init();
     let mut mode = kino_video::Mode::Auto;
     let mut path = None;
     let mut bench_secs = None;
@@ -913,12 +1030,16 @@ fn main() {
         mpris: None,
         mpris_at: Instant::now(),
         url: String::new(),
+        positions: library::Positions::load(),
+        playlist: Vec::new(),
+        playlist_at: None,
         stats: std::env::var_os("KINO_STATS").map(|_| (0, 0, Instant::now())),
     };
     if let Err(e) = event_loop.run_app(&mut player) {
         eprintln!("kino: {e}");
         std::process::exit(1);
     }
+    player.remember_position();
     // Stop decoding before the window goes away.
     player.pipeline = None;
     if (player.clock.volume() - player.settings.volume).abs() > 0.001 {

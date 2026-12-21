@@ -8,3 +8,4 @@
   (desktop Mesa). Test data removed.
   Also: `VaapiDecodedHandle::surface` made public for vaGetImage readback.
 - `cros-libva`: `Surface::export_prime_layers` can export one DMA-BUF layer per plane.
+- `cros-codecs`: VA config uses the stream's RT format; 10-bit 4:2:0 streams are reported as `DecodedFormat::I010` (P010 surfaces).
