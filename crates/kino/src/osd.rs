@@ -75,6 +75,8 @@ pub struct View<'a> {
     pub title: &'a str,
     pub subtitle: &'a str,
     pub settings: &'a Settings,
+    /// Subtitle text to show now.
+    pub caption: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +312,11 @@ impl Osd {
         let l = layout(v.size);
         let a = ease(self.shown);
 
+        if let Some(text) = v.caption {
+            // Sit above the controls while they are shown.
+            let lift = (BOTTOM_H - 20.0) * a;
+            paint_caption(p, text, w, h, lift);
+        }
         if let Some((f, at)) = &self.flash {
             let t = at.elapsed().as_secs_f32() / FLASH.as_secs_f32();
             paint_flash(p, f, t.min(1.0), w, h);
@@ -450,6 +457,41 @@ impl Osd {
 
 fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Breaks `text` into lines no wider than `max_w`.
+fn wrap(p: &mut Painter, text: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && p.measure(&candidate, size) > max_w {
+                out.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = candidate;
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn paint_caption(p: &mut Painter, text: &str, w: f32, h: f32, lift: f32) {
+    let size = (h * 0.042).clamp(16.0, 46.0);
+    let line_h = size * 1.32;
+    let lines = wrap(p, text, size, w * 0.86);
+    let mut y = h - (h * 0.055).max(18.0) - lift - line_h * lines.len() as f32;
+    for line in &lines {
+        let tw = p.measure(line, size);
+        let pad = size * 0.32;
+        let bg = Rect::new((w - tw) / 2.0 - pad, y, tw + 2.0 * pad, line_h);
+        p.rect(bg, size * 0.18, black(0.62));
+        p.text((w - tw) / 2.0, y + line_h * 0.76, line, size, white(0.97));
+        y += line_h;
+    }
 }
 
 fn paint_flash(p: &mut Painter, f: &Flash, t: f32, w: f32, h: f32) {

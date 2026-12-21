@@ -6,6 +6,7 @@ mod mpris;
 mod osd;
 mod pipeline;
 mod settings;
+mod subs;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,6 +96,8 @@ struct Player {
     /// Videos in the current file's folder, and where we are in it.
     playlist: Vec<PathBuf>,
     playlist_at: Option<usize>,
+    subs: Option<subs::Subtitles>,
+    subs_on: bool,
     /// Frames shown / skipped as late since the last report (KINO_STATS=1).
     stats: Option<(u32, u32, Instant)>,
 }
@@ -302,6 +305,10 @@ impl Player {
         self.seek_started = None;
         self.rapid_seek = false;
         self.error = None;
+        self.subs = subs::Subtitles::find_for(&self.path).and_then(|p| subs::Subtitles::load(&p));
+        if let Some(s) = &self.subs {
+            log::info!("subtitles: {} ({} cues)", s.name, s.len());
+        }
         self.playlist = library::folder(&self.path);
         self.playlist_at = library::index_of(&self.playlist, &self.path);
 
@@ -523,6 +530,15 @@ impl Player {
                 "l" | "L" => self.seek_by(self.seek_long()),
                 "j" | "J" => self.seek_by(-self.seek_long()),
                 "s" | "S" => self.osd.settings_open = !self.osd.settings_open,
+                "v" | "V" => {
+                    let text = if self.subs.is_none() {
+                        "Subtitr yo\u{2018}q".to_string()
+                    } else {
+                        self.subs_on = !self.subs_on;
+                        if self.subs_on { "Subtitr yoqildi".into() } else { "Subtitr o\u{2018}chirildi".into() }
+                    };
+                    self.osd.flash(Flash::Text(text));
+                }
                 "n" | "N" => {
                     self.step_playlist(1);
                 }
@@ -662,6 +678,7 @@ impl Player {
             title: &self.title,
             subtitle: &self.subtitle,
             settings: &self.settings,
+            caption: if self.subs_on { self.subs.as_ref().and_then(|s| s.at(self.shown_pts)) } else { None },
         };
         self.osd.paint(&mut self.painter, &view);
     }
@@ -768,6 +785,19 @@ impl ApplicationHandler<Wake> for Player {
             }
             WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::DroppedFile(path)
+                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt")) =>
+            {
+                match subs::Subtitles::load(&path) {
+                    Some(s) => {
+                        self.osd.flash(Flash::Text(format!("Subtitr: {}", s.name)));
+                        self.subs = Some(s);
+                        self.subs_on = true;
+                    }
+                    None => self.osd.flash(Flash::Text("Subtitr o\u{2018}qilmadi".into())),
+                }
+                self.window().request_redraw();
+            }
             WindowEvent::DroppedFile(path) => {
                 if let Err(e) = self.start_file(path) {
                     self.osd.flash(Flash::Text(format!("Ochilmadi: {e}")));
@@ -1033,6 +1063,8 @@ fn main() {
         positions: library::Positions::load(),
         playlist: Vec::new(),
         playlist_at: None,
+        subs: None,
+        subs_on: true,
         stats: std::env::var_os("KINO_STATS").map(|_| (0, 0, Instant::now())),
     };
     if let Err(e) = event_loop.run_app(&mut player) {
