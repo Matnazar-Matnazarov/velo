@@ -283,6 +283,11 @@ impl Vaapi {
                 Ok(n) => {
                     offset += n;
                     stalls = 0;
+                    // Some encoders pad NAL units with zero bytes, which the
+                    // parser leaves behind as trailing_zero_8bits: nothing left.
+                    if self.buf[offset.min(self.buf.len())..].iter().all(|&b| b == 0) {
+                        break;
+                    }
                 }
                 Err(DecodeError::CheckEvents) | Err(DecodeError::NotEnoughOutputBuffers(_)) => {
                     self.collect()?;

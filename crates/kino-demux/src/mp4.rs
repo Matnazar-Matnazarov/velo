@@ -27,7 +27,9 @@ fn us(t: i64, timescale: u64) -> Micros {
 
 /// AudioSpecificConfig for AAC from the fields re_mp4 exposes.
 fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
-    let object_type = profile.max(1);
+    // HE-AAC (SBR, 5) and HE-AACv2 (PS, 29) carry an AAC-LC core; the
+    // first frequency index is the core rate. The decoder plays the core.
+    let object_type = if matches!(profile, 5 | 29) { 2 } else { profile.max(1) };
     vec![
         (object_type << 3) | (freq_index >> 1),
         ((freq_index & 1) << 7) | (chan_conf << 3),
