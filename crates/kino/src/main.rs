@@ -17,6 +17,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use clock::Clock;
@@ -577,6 +578,7 @@ impl ApplicationHandler<Wake> for Player {
         let attrs = Window::default_attributes()
             .with_title(format!("{name} — kino"))
             .with_decorations(false)
+            .with_name("kino", "kino")
             .with_transparent(false)
             .with_inner_size(LogicalSize::new(w, h))
             .with_min_inner_size(LogicalSize::new(240.0, 135.0));

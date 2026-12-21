@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=kino
+GenericName=Video Player
+Comment=Fast, light video player
+Exec=kino %f
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;audio/x-matroska;
+StartupWMClass=kino
