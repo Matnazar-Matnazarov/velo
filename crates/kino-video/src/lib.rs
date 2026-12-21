@@ -33,6 +33,7 @@ pub fn open(stream: &StreamInfo, mode: Mode) -> Result<Box<dyn VideoDecoder>> {
 fn cpu(stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
     match stream.codec {
         Codec::H264 => Ok(Box::new(sw::h264::H264Cpu::new(stream)?)),
+        Codec::Av1 => Ok(Box::new(sw::av1::Av1Cpu::new(stream)?)),
         c => Err(Error::Unsupported(format!("no CPU decoder for {c} yet"))),
     }
 }

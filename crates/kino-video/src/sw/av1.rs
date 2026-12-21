@@ -1,0 +1,209 @@
+//! AV1 on the CPU with rav1d (the Rust port of dav1d), multi-threaded.
+
+use std::ptr::NonNull;
+
+use kino_core::{ColorSpace, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame};
+use rav1d::Dav1dResult;
+use rav1d::include::dav1d::data::Dav1dData;
+use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
+use rav1d::include::dav1d::headers::DAV1D_PIXEL_LAYOUT_I420;
+use rav1d::include::dav1d::picture::Dav1dPicture;
+use rav1d::src::lib::{
+    dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_flush, dav1d_get_picture,
+    dav1d_open, dav1d_picture_unref, dav1d_send_data,
+};
+
+const EAGAIN: i32 = -11;
+
+pub struct Av1Cpu {
+    ctx: Option<Dav1dContext>,
+    /// Sequence header OBUs from av1C, fed before the first packet.
+    config: Vec<u8>,
+    need_config: bool,
+    wait_key: bool,
+    out: std::collections::VecDeque<VideoFrame>,
+    color: ColorSpace,
+}
+
+// SAFETY: the context is only used through `&mut self`; rav1d's own worker
+// threads synchronise internally.
+unsafe impl Send for Av1Cpu {}
+
+fn ok(r: Dav1dResult) -> std::result::Result<(), i32> {
+    if r.0 >= 0 { Ok(()) } else { Err(r.0) }
+}
+
+impl Av1Cpu {
+    pub fn new(stream: &StreamInfo) -> Result<Self> {
+        let mut s = std::mem::MaybeUninit::<Dav1dSettings>::zeroed();
+        // SAFETY: dav1d_default_settings fills every field.
+        let mut s = unsafe {
+            dav1d_default_settings(NonNull::new(s.as_mut_ptr()).expect("not null"));
+            s.assume_init()
+        };
+        // Frame threads add latency and memory; a few are plenty for playback.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        s.n_threads = cores.min(8) as i32;
+        s.max_frame_delay = 2;
+        let mut ctx: Option<Dav1dContext> = None;
+        // SAFETY: both pointers are valid for the call.
+        ok(unsafe { dav1d_open(Some(NonNull::from(&mut ctx)), Some(NonNull::from(&mut s))) })
+            .map_err(|e| Error::Decode(format!("dav1d_open: {e}")))?;
+        // av1C: 4 header bytes, then configOBUs (usually the sequence header).
+        let config = match &stream.extradata {
+            Extradata::Av1c(r) if r.len() > 4 => r[4..].to_vec(),
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            ctx,
+            need_config: !config.is_empty(),
+            config,
+            wait_key: true,
+            out: Default::default(),
+            color: ColorSpace::Bt709,
+        })
+    }
+
+    /// Feeds one buffer, collecting pictures whenever the decoder is full.
+    fn feed(&mut self, bytes: &[u8], pts: i64) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut data = Dav1dData::default();
+        // SAFETY: dav1d_data_create allocates `len` bytes owned by `data`.
+        let dst = unsafe { dav1d_data_create(Some(NonNull::from(&mut data)), bytes.len()) };
+        if dst.is_null() {
+            return Err(Error::Decode("dav1d: out of memory".into()));
+        }
+        // SAFETY: `dst` points at `bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        data.m.timestamp = pts;
+        let mut spins = 0;
+        while data.sz > 0 {
+            // SAFETY: ctx is open; data is valid.
+            match ok(unsafe { dav1d_send_data(self.ctx.clone(), Some(NonNull::from(&mut data))) }) {
+                Ok(()) => {}
+                Err(EAGAIN) => {
+                    // Full: take pictures out, then retry the rest of the data.
+                    self.collect()?;
+                    spins += 1;
+                    if spins > 1000 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: releases the buffer we created.
+                    unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
+                    return Err(Error::Decode(format!("dav1d_send_data: {e}")));
+                }
+            }
+        }
+        // SAFETY: as above (no-op when fully consumed).
+        unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
+        self.collect()
+    }
+
+    fn collect(&mut self) -> Result<()> {
+        loop {
+            let mut pic = Dav1dPicture::default();
+            // SAFETY: ctx is open; pic is a valid out-pointer.
+            match ok(unsafe { dav1d_get_picture(self.ctx.clone(), Some(NonNull::from(&mut pic))) }) {
+                Ok(()) => {
+                    let f = self.convert(&pic);
+                    // SAFETY: pic was filled by dav1d_get_picture.
+                    unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
+                    if let Some(f) = f {
+                        self.out.push_back(f);
+                    }
+                }
+                Err(EAGAIN) => return Ok(()),
+                Err(e) => return Err(Error::Decode(format!("dav1d_get_picture: {e}"))),
+            }
+        }
+    }
+
+    fn convert(&self, pic: &Dav1dPicture) -> Option<VideoFrame> {
+        if pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 {
+            log::warn!("AV1 layout {} not supported yet", pic.p.layout);
+            return None;
+        }
+        let (w, h) = (pic.p.w as usize, pic.p.h as usize);
+        let hbd = pic.p.bpc > 8;
+        let bps = if hbd { 2 } else { 1 };
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut planes: [Vec<u8>; 3] = Default::default();
+        for (i, plane) in planes.iter_mut().enumerate() {
+            let ptr = pic.data[i]?.as_ptr() as *const u8;
+            let stride = pic.stride[(i > 0) as usize] as usize;
+            let (pw, ph) = if i == 0 { (w, h) } else { (cw, ch) };
+            let row = pw * bps;
+            plane.reserve_exact(row * ph);
+            for y in 0..ph {
+                // SAFETY: rav1d guarantees `ph` rows of `stride` bytes per plane.
+                let src = unsafe { std::slice::from_raw_parts(ptr.add(y * stride), row) };
+                plane.extend_from_slice(src);
+            }
+        }
+        Some(VideoFrame {
+            pts: pic.m.timestamp,
+            width: w as u32,
+            height: h as u32,
+            format: if hbd { PixelFormat::I420P10 } else { PixelFormat::I420 },
+            color: self.color,
+            full_range: false,
+            strides: [w * bps, cw * bps, cw * bps],
+            planes,
+            gpu: None,
+        })
+    }
+}
+
+impl Drop for Av1Cpu {
+    fn drop(&mut self) {
+        // SAFETY: closes the context opened in `new`.
+        unsafe { dav1d_close(Some(NonNull::from(&mut self.ctx))) };
+    }
+}
+
+impl VideoDecoder for Av1Cpu {
+    fn name(&self) -> &'static str {
+        "av1/rav1d"
+    }
+
+    fn send(&mut self, p: &Packet) -> Result<()> {
+        if self.wait_key {
+            if !p.keyframe {
+                return Ok(());
+            }
+            self.wait_key = false;
+        }
+        if self.need_config {
+            self.need_config = false;
+            let config = std::mem::take(&mut self.config);
+            let r = self.feed(&config, p.pts);
+            self.config = config;
+            r?;
+        }
+        if let Err(e) = self.feed(&p.data, p.pts) {
+            self.reset();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Option<VideoFrame> {
+        self.out.pop_front()
+    }
+
+    fn drain(&mut self) {
+        let _ = self.collect();
+    }
+
+    fn reset(&mut self) {
+        // SAFETY: ctx is open.
+        unsafe { dav1d_flush(self.ctx.clone().expect("open")) };
+        self.out.clear();
+        self.wait_key = true;
+        self.need_config = !self.config.is_empty();
+    }
+}
