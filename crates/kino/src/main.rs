@@ -1,6 +1,7 @@
 //! kino — a pure-Rust video player.
 
 mod clock;
+mod mpris;
 mod osd;
 mod pipeline;
 mod settings;
@@ -40,7 +41,11 @@ struct Press {
     at: (f32, f32),
 }
 
-struct Wake;
+/// Wakes the UI: the decoder has frames, or a media-key/D-Bus command came in.
+enum Wake {
+    Frames,
+    Mpris(mpris::Cmd),
+}
 
 struct Player {
     path: PathBuf,
@@ -82,6 +87,9 @@ struct Player {
     seek_cost: Option<f64>,
     /// Decode distance (keyframe to target) of the pending seek.
     seek_distance: Micros,
+    mpris: Option<mpris::Mpris>,
+    mpris_at: Instant,
+    url: String,
     /// Frames shown / skipped as late since the last report (KINO_STATS=1).
     stats: Option<(u32, u32, Instant)>,
 }
@@ -111,6 +119,9 @@ impl Player {
         self.seek_target = Some(to);
         self.ended = false;
         self.clock.reset_to(to);
+        if let Some(m) = &self.mpris {
+            m.seeked(to);
+        }
     }
 
     /// Takes what the decoder has produced and decides what to show.
@@ -552,7 +563,7 @@ impl ApplicationHandler<Wake> for Player {
             }
         };
         let started = Pipeline::start(self.path.clone(), self.mode, open_audio, move || {
-            let _ = proxy.send_event(Wake);
+            let _ = proxy.send_event(Wake::Frames);
         });
         if let Some(o) = audio_out {
             self.clock.attach_audio(o);
@@ -624,11 +635,27 @@ impl ApplicationHandler<Wake> for Player {
                 return;
             }
         }
+        let proxy = self.proxy.clone();
+        self.url = std::fs::canonicalize(&self.path).map(|p| format!("file://{}", p.display())).unwrap_or_default();
+        let initial = mpris::State {
+            title: name.clone(),
+            url: self.url.clone(),
+            length: pipeline.info.duration.unwrap_or(0),
+            volume: self.settings.volume as f64,
+            ..Default::default()
+        };
+        self.mpris = mpris::Mpris::start(move |c| drop(proxy.send_event(Wake::Mpris(c))), initial);
         self.window = Some(window);
         self.pipeline = Some(pipeline);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Wake) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, w: Wake) {
+        if let Wake::Mpris(cmd) = w {
+            self.on_mpris(event_loop, cmd);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
         self.schedule(event_loop);
     }
 
@@ -698,8 +725,66 @@ impl ApplicationHandler<Wake> for Player {
 }
 
 impl Player {
+    fn on_mpris(&mut self, event_loop: &ActiveEventLoop, cmd: mpris::Cmd) {
+        use mpris::Cmd;
+        match cmd {
+            Cmd::PlayPause => self.toggle_pause(),
+            Cmd::Play if self.clock.paused() || self.ended => self.toggle_pause(),
+            Cmd::Pause if !self.clock.paused() => self.toggle_pause(),
+            Cmd::Play | Cmd::Pause => {}
+            Cmd::Stop => {
+                self.clock.pause();
+                self.seek_to(0);
+            }
+            Cmd::Seek(d) => {
+                let t = self.shown_pts;
+                self.seek_to(t + d);
+                self.osd.poke();
+            }
+            Cmd::SetPosition(t) => {
+                self.seek_to(t);
+                self.osd.poke();
+            }
+            Cmd::Volume(v) => {
+                self.clock.set_volume(v.clamp(0.0, 1.5) as f32);
+            }
+            Cmd::Raise => {
+                if let Some(w) = &self.window {
+                    w.focus_window();
+                }
+            }
+            Cmd::Quit => event_loop.exit(),
+        }
+        self.publish(true);
+    }
+
+    /// Sends state to MPRIS: at once when `now`, else at most twice a second.
+    fn publish(&mut self, now: bool) {
+        if self.mpris.is_none() || (!now && self.mpris_at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.mpris_at = Instant::now();
+        let s = mpris::State {
+            playing: !self.clock.paused() && !self.ended,
+            stopped: false,
+            position: self.shown_pts,
+            length: self.duration().unwrap_or(0),
+            volume: if self.clock.muted() { 0.0 } else { self.clock.volume() as f64 },
+            title: self.title.clone(),
+            url: self.url.clone(),
+        };
+        if let Some(m) = &mut self.mpris {
+            m.update(s);
+        }
+    }
+
     fn schedule(&mut self, event_loop: &ActiveEventLoop) {
+        let paused_before = self.clock.paused() || self.ended;
+        let seeking_before = self.seek_target.is_some();
         let video = self.pump();
+        // Publish at once when play state flips or a seek has landed.
+        let landed = seeking_before && self.seek_target.is_none();
+        self.publish(landed || paused_before != (self.clock.paused() || self.ended));
         let Some(window) = self.window.clone() else { return };
         let paused = self.clock.paused() || self.ended;
         let (redraw, ui) = self.osd.tick(paused, Instant::now());
@@ -825,6 +910,9 @@ fn main() {
         seek_started: None,
         rapid_seek: false,
         previewed: false,
+        mpris: None,
+        mpris_at: Instant::now(),
+        url: String::new(),
         stats: std::env::var_os("KINO_STATS").map(|_| (0, 0, Instant::now())),
     };
     if let Err(e) = event_loop.run_app(&mut player) {

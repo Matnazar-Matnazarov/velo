@@ -6,6 +6,8 @@ license.workspace = true
 description = "Pure-Rust video player"
 
 [dependencies]
+pollster = "0.4"
+zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
 kino-core.workspace = true
 kino-demux.workspace = true
 kino-video = { path = "../kino-video" }
