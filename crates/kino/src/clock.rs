@@ -22,6 +22,7 @@ pub struct Clock {
     last_audio: Option<Micros>,
     volume: f32,
     muted: bool,
+    speed: f64,
 }
 
 impl Clock {
@@ -34,17 +35,23 @@ impl Clock {
             last_audio: None,
             volume: 1.0,
             muted: false,
+            speed: 1.0,
         }
     }
 
     pub fn attach_audio(&mut self, a: AudioOutput) {
         a.set_paused(self.paused);
+        a.set_speed(self.speed);
         self.audio = Some(a);
         self.apply_volume();
     }
 
     fn system_now(&self) -> Micros {
-        if self.paused { self.base } else { self.base + self.anchor.elapsed().as_micros() as Micros }
+        if self.paused {
+            self.base
+        } else {
+            self.base + (self.anchor.elapsed().as_micros() as f64 * self.speed) as Micros
+        }
     }
 
     pub fn now(&mut self) -> Micros {
@@ -106,8 +113,22 @@ impl Clock {
 
     /// Wall-clock instant at which the media reaches `pos` (if playing).
     pub fn instant_of(&mut self, pos: Micros) -> Instant {
-        let ahead = (pos - self.now()).max(0) as u64;
+        let ahead = ((pos - self.now()).max(0) as f64 / self.speed) as u64;
         Instant::now() + Duration::from_micros(ahead)
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Changes the speed; the caller seeks to `now()` so audio refills.
+    pub fn set_speed(&mut self, speed: f64) {
+        let now = self.system_now();
+        self.speed = speed;
+        self.set(now);
+        if let Some(a) = &self.audio {
+            a.set_speed(speed);
+        }
     }
 
     pub fn change_volume(&mut self, delta: f32) -> f32 {

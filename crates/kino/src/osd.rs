@@ -77,6 +77,8 @@ pub struct View<'a> {
     pub settings: &'a Settings,
     /// Subtitle text to show now.
     pub caption: Option<&'a str>,
+    /// Playback speed (1.0 = normal).
+    pub speed: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +169,13 @@ fn panel_layout((w, h): (f32, f32)) -> PanelLayout {
         })
         .collect();
     PanelLayout { panel, rows: rects }
+}
+
+/// "1.5×", "0.75×", "2×".
+pub fn format_speed(s: f64) -> String {
+    let t = format!("{s:.2}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    format!("{t}\u{00d7}")
 }
 
 pub fn format_time(t: Micros) -> String {
@@ -414,7 +423,15 @@ impl Osd {
         let base = l.row_y + 5.0;
         let x = l.time_x;
         let pw = p.text(x, base, &pos, 13.0, white(0.96 * a));
-        p.text(x + pw, base, &format!("  /  {dur}"), 13.0, white(0.55 * a));
+        let dw = p.text(x + pw, base, &format!("  /  {dur}"), 13.0, white(0.55 * a));
+        if (v.speed - 1.0).abs() > 1e-3 {
+            // Accent pill so a changed speed is never missed.
+            let label = format_speed(v.speed);
+            let tw = p.measure(&label, 12.0);
+            let r = Rect::new(x + pw + dw + 10.0, base - 12.0, tw + 12.0, 17.0);
+            p.rect(r, 8.5, accent(0.9 * a));
+            p.text(r.x + 6.0, base, &label, 12.0, white(a));
+        }
 
         fullscreen_icon(p, l.fullscreen, v.fullscreen, fg);
         gear_icon(p, l.gear, fg);
@@ -584,6 +601,9 @@ mod tests {
 
     #[test]
     fn times() {
+        assert_eq!(format_speed(1.5), "1.5\u{00d7}");
+        assert_eq!(format_speed(0.75), "0.75\u{00d7}");
+        assert_eq!(format_speed(2.0), "2\u{00d7}");
         assert_eq!(format_time(0), "0:00");
         assert_eq!(format_time(65_500_000), "1:05");
         assert_eq!(format_time(3_725_000_000), "1:02:05");

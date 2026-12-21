@@ -28,6 +28,7 @@ pub enum Cmd {
     /// Absolute position, microseconds.
     SetPosition(Micros),
     Volume(f64),
+    Rate(f64),
     Raise,
     Quit,
     Next,
@@ -41,13 +42,14 @@ pub struct State {
     pub position: Micros,
     pub length: Micros,
     pub volume: f64,
+    pub rate: f64,
     pub title: String,
     pub url: String,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { playing: false, stopped: true, position: 0, length: 0, volume: 1.0, title: String::new(), url: String::new() }
+        Self { playing: false, stopped: true, position: 0, length: 0, volume: 1.0, rate: 1.0, title: String::new(), url: String::new() }
     }
 }
 
@@ -188,15 +190,19 @@ impl Player {
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        1.0
+        self.get().rate
+    }
+    #[zbus(property)]
+    fn set_rate(&mut self, r: f64) {
+        (self.send)(Cmd::Rate(r))
     }
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
-        1.0
+        0.25
     }
     #[zbus(property)]
     fn maximum_rate(&self) -> f64 {
-        1.0
+        3.0
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
@@ -265,6 +271,9 @@ impl Mpris {
         }
         if (s.volume - self.sent.volume).abs() > 1e-6 {
             changed.insert("Volume", Value::from(s.volume));
+        }
+        if (s.rate - self.sent.rate).abs() > 1e-6 {
+            changed.insert("Rate", Value::from(s.rate));
         }
         if s.title != self.sent.title || s.length != self.sent.length || s.url != self.sent.url {
             changed.insert("Metadata", Value::from(s.metadata()));

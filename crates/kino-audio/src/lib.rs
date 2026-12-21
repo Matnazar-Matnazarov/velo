@@ -3,6 +3,7 @@
 
 mod decode;
 mod output;
+pub mod stretch;
 
 pub use decode::AudioDecoder;
 pub use output::{AudioOutput, AudioSink, Push};

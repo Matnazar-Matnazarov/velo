@@ -30,6 +30,8 @@ use settings::{LONG_STEPS, SHORT_STEPS, SeekMode, Settings, VOLUME_STEPS};
 
 /// A seek may take this long before Auto mode lands on a keyframe instead.
 const SEEK_BUDGET_MS: f64 = 350.0;
+/// Speeds that [ and ] step through.
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 const SCRUB_EVERY: Duration = Duration::from_millis(90);
 /// Pointer travel (logical px) that turns a press on the video into a window move.
@@ -268,7 +270,9 @@ impl Player {
         self.pipeline = None;
         let muted = self.clock.muted();
         let volume = if self.window.is_some() { self.clock.volume() } else { self.settings.volume };
+        let speed = self.clock.speed();
         self.clock = Clock::new();
+        self.clock.set_speed(speed);
 
         let proxy = self.proxy.clone();
         let mut audio_out = None;
@@ -426,6 +430,31 @@ impl Player {
         self.osd.poke();
     }
 
+    fn set_speed(&mut self, speed: f64) {
+        let pos = self.shown_pts;
+        self.clock.set_speed(speed);
+        // Buffered sound was stretched for the old speed: refill from here.
+        if self.pipeline.is_some() {
+            self.seek_to(pos);
+        }
+        self.osd.flash(Flash::Text(format!("Tezlik {}", osd::format_speed(speed))));
+        self.osd.poke();
+    }
+
+    fn step_speed(&mut self, dir: i32) {
+        let cur = self.clock.speed();
+        let next = if dir > 0 {
+            SPEEDS.iter().copied().find(|&s| s > cur + 1e-3).unwrap_or(cur)
+        } else {
+            SPEEDS.iter().rev().copied().find(|&s| s < cur - 1e-3).unwrap_or(cur)
+        };
+        if (next - cur).abs() > 1e-3 {
+            self.set_speed(next);
+        } else {
+            self.osd.flash(Flash::Text(format!("Tezlik {}", osd::format_speed(cur))));
+        }
+    }
+
     fn seek_short(&self) -> Micros {
         self.settings.seek_short as Micros * 1_000_000
     }
@@ -546,6 +575,9 @@ impl Player {
                     self.step_playlist(-1);
                 }
                 "k" | "K" => self.toggle_pause(),
+                "]" | "}" => self.step_speed(1),
+                "[" | "{" => self.step_speed(-1),
+                "\\" | "|" => self.set_speed(1.0),
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     // 0..9 jump to 0 %..90 %.
                     if let Some(total) = self.duration() {
@@ -678,6 +710,7 @@ impl Player {
             title: &self.title,
             subtitle: &self.subtitle,
             settings: &self.settings,
+            speed: self.clock.speed(),
             caption: if self.subs_on { self.subs.as_ref().and_then(|s| s.at(self.shown_pts)) } else { None },
         };
         self.osd.paint(&mut self.painter, &view);
@@ -882,6 +915,9 @@ impl Player {
             Cmd::Volume(v) => {
                 self.clock.set_volume(v.clamp(0.0, 1.5) as f32);
             }
+            // MPRIS: a rate of 0 means pause.
+            Cmd::Rate(r) if r <= 0.0 => self.clock.pause(),
+            Cmd::Rate(r) => self.set_speed(r.clamp(0.25, 3.0)),
             Cmd::Raise => {
                 if let Some(w) = &self.window {
                     w.focus_window();
@@ -910,6 +946,7 @@ impl Player {
             position: self.shown_pts,
             length: self.duration().unwrap_or(0),
             volume: if self.clock.muted() { 0.0 } else { self.clock.volume() as f64 },
+            rate: self.clock.speed(),
             title: self.title.clone(),
             url: self.url.clone(),
         };

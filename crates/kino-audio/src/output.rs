@@ -13,6 +13,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use kino_core::{Error, Micros, Result};
 
+use crate::stretch::Stretch;
+
 /// Device-side buffer: enough to ride out scheduling hiccups, small enough
 /// that a seek or pause is heard at once.
 const BUFFER: Duration = Duration::from_millis(500);
@@ -32,6 +34,8 @@ struct ClockSample {
     at: Instant,
     /// Media time at which buffered audio runs out; the clock never passes it.
     limit: Micros,
+    /// Playback speed: media time per wall-clock time.
+    speed: f64,
 }
 
 struct Shared {
@@ -44,11 +48,19 @@ struct Shared {
     paused: AtomicBool,
     interrupted: AtomicBool,
     clock: Mutex<Option<ClockSample>>,
+    /// Playback speed as f32 bits.
+    speed: AtomicU32,
+    stretch: Mutex<Stretch>,
 }
 
 impl Shared {
+    fn speed(&self) -> f64 {
+        f32::from_bits(self.speed.load(Ordering::Relaxed)) as f64
+    }
+
+    /// Media time covered by `frames` device frames at the current speed.
     fn frames_to_us(&self, frames: usize) -> Micros {
-        (frames as i64) * 1_000_000 / self.rate as i64
+        ((frames as f64) * 1_000_000.0 * self.speed() / self.rate as f64) as Micros
     }
 
     fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], playback_delay: Duration) {
@@ -81,7 +93,7 @@ impl Shared {
             && frames > 0
         {
             *self.clock.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(ClockSample { pos, at: Instant::now() + playback_delay, limit: end + remaining });
+                Some(ClockSample { pos, at: Instant::now() + playback_delay, limit: end + remaining, speed: self.speed() });
         }
     }
 }
@@ -101,7 +113,10 @@ impl AudioSink {
     /// starting at media time `pts`, blocking while the buffer is full.
     pub fn push(&self, samples: &[f32], src_channels: usize, src_rate: u32, pts: Micros) -> Push {
         let s = &self.0;
-        let converted = convert(samples, src_channels.max(1), s.channels, src_rate, s.rate);
+        let mut converted = convert(samples, src_channels.max(1), s.channels, src_rate, s.rate);
+        if (s.speed() - 1.0).abs() > 1e-3 {
+            converted = s.stretch.lock().unwrap_or_else(|e| e.into_inner()).process(&converted);
+        }
         let mut data = converted.as_slice();
         let mut ring = s.ring.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = ring.epoch;
@@ -132,6 +147,7 @@ impl AudioSink {
         ring.head_pts = None;
         ring.epoch += 1;
         drop(ring);
+        s.stretch.lock().unwrap_or_else(|e| e.into_inner()).reset();
         *s.clock.lock().unwrap_or_else(|e| e.into_inner()) = None;
         s.space.notify_all();
     }
@@ -172,6 +188,8 @@ impl AudioOutput {
                 paused: AtomicBool::new(true),
                 interrupted: AtomicBool::new(false),
                 clock: Mutex::new(None),
+                speed: AtomicU32::new(1.0f32.to_bits()),
+                stretch: Mutex::new(Stretch::new(r, channels as usize)),
             });
             let stream = match fmt {
                 cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared.clone()),
@@ -218,6 +236,13 @@ impl AudioOutput {
         }
     }
 
+    /// Sets the playback speed. Buffered audio keeps its old timing, so the
+    /// caller should seek to the current position afterwards.
+    pub fn set_speed(&self, speed: f64) {
+        self.shared.speed.store((speed as f32).to_bits(), Ordering::Relaxed);
+        self.shared.stretch.lock().unwrap_or_else(|e| e.into_inner()).set_speed(speed);
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.shared.volume.store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
@@ -236,9 +261,9 @@ impl AudioOutput {
 fn position_of(c: &ClockSample) -> Micros {
     let now = Instant::now();
     let pos = if now >= c.at {
-        c.pos + (now - c.at).as_micros() as Micros
+        c.pos + ((now - c.at).as_micros() as f64 * c.speed) as Micros
     } else {
-        c.pos - (c.at - now).as_micros() as Micros
+        c.pos - ((c.at - now).as_micros() as f64 * c.speed) as Micros
     };
     pos.min(c.limit)
 }
@@ -323,7 +348,7 @@ mod tests {
 
     #[test]
     fn clock_never_passes_buffered_audio() {
-        let c = ClockSample { pos: 1_000_000, at: Instant::now() - Duration::from_secs(5), limit: 1_200_000 };
+        let c = ClockSample { pos: 1_000_000, at: Instant::now() - Duration::from_secs(5), limit: 1_200_000, speed: 1.0 };
         assert_eq!(position_of(&c), 1_200_000);
     }
 }
