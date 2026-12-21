@@ -1,0 +1,600 @@
+//! GPU presentation: uploads planar YUV, converts to RGB in a shader and
+//! letterboxes it into the window.
+//!
+//! Colour conversion happens on the GPU, so the CPU only copies the planes
+//! once into textures. Nothing is drawn unless asked: the caller redraws on a
+//! new frame or a resize, never on a timer.
+
+pub mod ui;
+
+use std::borrow::Cow;
+
+use velo_core::{ColorSpace, PixelFormat, VideoFrame};
+
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("no suitable GPU adapter: {0}")]
+    Adapter(String),
+    #[error("device: {0}")]
+    Device(String),
+    #[error("surface: {0}")]
+    Surface(String),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    /// Rows of the YCbCr -> RGB matrix (xyz used).
+    rows: [[f32; 4]; 3],
+    /// Added to (Y, Cb, Cr) before the matrix.
+    offset: [f32; 4],
+    /// Quad scale in clip space (letterbox); zw unused.
+    scale: [f32; 4],
+}
+
+type Matrix = ([[f32; 4]; 3], [f32; 4]);
+
+/// YCbCr -> RGB matrix and offset for a colour space and range, for samples
+/// normalised to 0..1 by the texture (`unorm_max` = largest texel value
+/// divided by the largest sample value, e.g. 65535/1023 for 10-bit in 16-bit).
+fn yuv_matrix(color: ColorSpace, full_range: bool, unorm_max: f32) -> Matrix {
+    let (kr, kb) = match color {
+        ColorSpace::Bt601 => (0.299, 0.114),
+        ColorSpace::Bt709 => (0.2126, 0.0722),
+        ColorSpace::Bt2020 => (0.2627, 0.0593),
+    };
+    let kg = 1.0 - kr - kb;
+    let (ys, cs, yo) = if full_range { (1.0, 1.0, 0.0) } else { (255.0 / 219.0, 255.0 / 224.0, -16.0 / 255.0) };
+    let rows = [
+        [ys, 0.0, 2.0 * (1.0 - kr) * cs, 0.0],
+        [ys, -2.0 * kb * (1.0 - kb) / kg * cs, -2.0 * kr * (1.0 - kr) / kg * cs, 0.0],
+        [ys, 2.0 * (1.0 - kb) * cs, 0.0, 0.0],
+    ];
+    let offset = [yo, -128.0 / 255.0, -128.0 / 255.0, 0.0];
+    // Rescale input first: (s * k + o) = k * (s + o / k).
+    let k = unorm_max;
+    (rows.map(|r| r.map(|c| c * k)), offset.map(|o| o / k))
+}
+
+const SHADER: &str = r#"
+struct U { rows: array<vec4<f32>, 3>, offset: vec4<f32>, scale: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var ty: texture_2d<f32>;
+@group(0) @binding(2) var tu: texture_2d<f32>;
+@group(0) @binding(3) var tv: texture_2d<f32>;
+@group(0) @binding(4) var samp: sampler;
+
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> V {
+    let p = vec2<f32>(f32(i & 1u), f32(i >> 1u));
+    var o: V;
+    o.pos = vec4<f32>((p * 2.0 - 1.0) * u.scale.xy, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+
+@fragment
+fn fs(i: V) -> @location(0) vec4<f32> {
+    let y = textureSample(ty, samp, i.uv).r;
+    let c = textureSample(tu, samp, i.uv).rg;
+    let v = textureSample(tv, samp, i.uv).r;
+    // scale.z = 1: semi-planar (U and V interleaved in one texture).
+    let uv = select(vec2<f32>(c.r, v), c, u.scale.z > 0.5);
+    let yuv = vec3<f32>(y, uv) + u.offset.xyz;
+    let rgb = vec3<f32>(dot(u.rows[0].xyz, yuv), dot(u.rows[1].xyz, yuv), dot(u.rows[2].xyz, yuv));
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+struct Planes {
+    size: (u32, u32),
+    format: PixelFormat,
+    /// Imported from a DMA-BUF: not writable, replaced every frame.
+    imported: bool,
+    textures: [wgpu::Texture; 3],
+    bind: wgpu::BindGroup,
+}
+
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniforms: wgpu::Buffer,
+    planes: Option<Planes>,
+    matrix: Matrix,
+    semi_planar: bool,
+    video_size: (u32, u32),
+    adapter_name: String,
+    has_r16: bool,
+    ui: ui::UiPipeline,
+    /// 1x1 stand-in for the unused third plane of semi-planar frames.
+    dummy: wgpu::Texture,
+}
+
+impl Renderer {
+    /// `display` is the windowing system's display connection (needed by
+    /// the GL backend on Wayland); `target` is the window.
+    pub fn new<D, T>(display: D, target: T, width: u32, height: u32) -> Result<Self, RenderError>
+    where
+        D: wgpu::wgt::WgpuHasDisplayHandle + Clone,
+        T: Into<wgpu::SurfaceTarget<'static>> + Clone,
+    {
+        // Vulkan first, GL only as a fallback: bringing up both at once loads
+        // every GL driver on the system (Mesa's LLVM, vendor EGL) for nothing,
+        // which costs ~150 MB of memory. WGPU_BACKEND still overrides this.
+        let user_choice = std::env::var_os("WGPU_BACKEND").is_some();
+        let order: &[wgpu::Backends] =
+            if user_choice { &[wgpu::Backends::all()] } else { &[wgpu::Backends::VULKAN, wgpu::Backends::GL] };
+        let mut last_err = String::from("no backend");
+        let mut found = None;
+        for &backends in order {
+            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone()));
+            if !user_choice {
+                desc.backends = backends;
+            }
+            let instance = wgpu::Instance::new(desc);
+            let surface = match instance.create_surface(target.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })) {
+                Ok(a) => {
+                    found = Some((surface, a));
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let (surface, adapter) = found.ok_or(RenderError::Adapter(last_err))?;
+        let info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let has_r16 = adapter.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("velo"),
+            required_features: if has_r16 { wgpu::Features::TEXTURE_FORMAT_16BIT_NORM } else { wgpu::Features::empty() },
+            required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .map_err(|e| RenderError::Device(e.to_string()))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        // Video samples are already gamma-encoded: an sRGB surface would encode them twice.
+        let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
+        let mut config = surface
+            .get_default_config(&adapter, width.max(1), height.max(1))
+            .ok_or_else(|| RenderError::Surface("surface not supported by adapter".into()))?;
+        config.format = format;
+        // Mailbox never blocks: with FIFO, Mesa's Wayland driver waits for a
+        // frame callback that a hidden window never gets, freezing the caller.
+        // On Wayland the compositor still shows whole frames only, so no tearing.
+        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("yuv"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("yuv"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("yuv"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("yuv"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("yuv"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuv"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let ui = ui::UiPipeline::new(&device, config.format);
+        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy plane"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Ok(Self {
+            ui,
+            dummy,
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            layout,
+            sampler,
+            uniforms,
+            planes: None,
+            matrix: yuv_matrix(ColorSpace::Bt709, false, 1.0),
+            semi_planar: false,
+            video_size: (0, 0),
+            adapter_name,
+            has_r16,
+        })
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Whether 10-bit frames can be shown at full precision.
+    pub fn supports_10bit(&self) -> bool {
+        self.has_r16
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn ensure_planes(&mut self, f: &VideoFrame) {
+        if let Some(p) = &self.planes
+            && p.size == (f.width, f.height)
+            && p.format == f.format
+            && !p.imported
+        {
+            return;
+        }
+        use wgpu::TextureFormat as T;
+        let (luma, chroma) = match f.format {
+            PixelFormat::I420 => (T::R8Unorm, T::R8Unorm),
+            PixelFormat::I420P10 => (T::R16Unorm, T::R16Unorm),
+            PixelFormat::Nv12 => (T::R8Unorm, T::Rg8Unorm),
+            PixelFormat::P010 => (T::R16Unorm, T::Rg16Unorm),
+        };
+        let make = |w: u32, h: u32, tex_format: wgpu::TextureFormat| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("plane"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: tex_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
+        let textures = if f.format.semi_planar() {
+            // The third binding is unused; a 1x1 texture keeps the layout fixed.
+            [make(f.width, f.height, luma), make(cw, ch, chroma), make(1, 1, T::R8Unorm)]
+        } else {
+            [make(f.width, f.height, luma), make(cw, ch, chroma), make(cw, ch, chroma)]
+        };
+        let views: Vec<_> = textures.iter().map(|t| t.create_view(&Default::default())).collect();
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: false, textures, bind });
+    }
+
+    /// Whether frames can be shown straight from GPU memory (DMA-BUF).
+    pub fn supports_dmabuf(&self) -> bool {
+        // SAFETY: only reads the list of enabled extensions.
+        let Some(dev) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else { return false };
+        let ext = dev.enabled_device_extensions();
+        let has = |n: &str| ext.iter().any(|e| e.to_str() == Ok(n));
+        has("VK_EXT_external_memory_dma_buf") && has("VK_EXT_image_drm_format_modifier") && has("VK_KHR_external_memory_fd")
+    }
+
+    fn import_plane(
+        &self,
+        p: &velo_core::DmaBufPlane,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, String> {
+        let fd = p.fd.try_clone().map_err(|e| format!("dup: {e}"))?;
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: Some("dmabuf plane"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::wgt::TextureUses::RESOURCE,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            texture_binding_view_dimension: None,
+            view_formats: vec![],
+        };
+        // SAFETY: the fd is a DMA-BUF exported by the VA driver for a picture
+        // of this size; offset, pitch and modifier come from the same export.
+        let raw = unsafe {
+            let dev = self.device.as_hal::<wgpu::hal::api::Vulkan>().ok_or("not Vulkan")?;
+            dev.texture_from_dmabuf_fd(fd, &hal_desc, p.modifier, p.pitch, p.offset)
+                .map_err(|e| format!("import: {e}"))?
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("dmabuf plane"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        };
+        // SAFETY: `raw` was created from `desc`; its contents are already
+        // valid (decoded), so wgpu must not clear it.
+        Ok(unsafe {
+            self.device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                raw,
+                &desc,
+                wgpu::wgt::TextureUses::UNINITIALIZED,
+                true,
+            )
+        })
+    }
+
+    fn upload_dmabuf(&mut self, f: &VideoFrame, d: &velo_core::DmaBuf) -> Result<(), String> {
+        use wgpu::TextureFormat as T;
+        if d.planes.len() < 2 {
+            return Err("DMA-BUF frame without two planes".into());
+        }
+        let (luma, chroma) = match f.format {
+            PixelFormat::P010 if self.has_r16 => (T::R16Unorm, T::Rg16Unorm),
+            PixelFormat::Nv12 => (T::R8Unorm, T::Rg8Unorm),
+            other => return Err(format!("{other:?} cannot be shown from a DMA-BUF")),
+        };
+        let y = self.import_plane(&d.planes[0], f.width, f.height, luma)?;
+        let uv = self.import_plane(&d.planes[1], f.width.div_ceil(2), f.height.div_ceil(2), chroma)?;
+        let dummy = self.dummy.clone();
+        let views = [y.create_view(&Default::default()), uv.create_view(&Default::default()), dummy.create_view(&Default::default())];
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv dmabuf"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: true, textures: [y, uv, dummy], bind });
+        Ok(())
+    }
+
+    /// Uploads a frame; it is shown by the next [`Renderer::draw`].
+    pub fn upload(&mut self, f: &VideoFrame) {
+        if let Some(d) = &f.gpu {
+            if let Err(e) = self.upload_dmabuf(f, d) {
+                // Later frames come through the CPU instead.
+                log::warn!("zero-copy disabled: {e}");
+                velo_core::ZERO_COPY.store(false, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            self.matrix = yuv_matrix(f.color, f.full_range, 1.0);
+            self.semi_planar = true;
+            self.video_size = (f.width, f.height);
+            self.write_uniforms();
+            return;
+        }
+        if matches!(f.format, PixelFormat::I420P10 | PixelFormat::P010) && !self.has_r16 {
+            log::warn!("10-bit frame dropped: GPU lacks 16-bit normalised textures");
+            return;
+        }
+        self.ensure_planes(f);
+        let planes = self.planes.as_ref().expect("planes just created");
+        let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
+        let dims = [(f.width, f.height), (cw, ch), (cw, ch)];
+        let planes_used = if f.format.semi_planar() { 2 } else { 3 };
+        for (i, (w, h)) in dims.into_iter().enumerate().take(planes_used) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &planes.textures[i],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &f.planes[i],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(f.strides[i] as u32), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        // I420P10 keeps 10-bit values in the low bits of 16-bit texels; P010
+        // keeps them in the high bits, which unorm sampling already scales.
+        let k = if f.format == PixelFormat::I420P10 { 65535.0 / 1023.0 } else { 1.0 };
+        self.matrix = yuv_matrix(f.color, f.full_range, k);
+        self.semi_planar = f.format.semi_planar();
+        self.video_size = (f.width, f.height);
+        self.write_uniforms();
+    }
+
+    fn write_uniforms(&self) {
+        let (vw, vh) = (self.video_size.0.max(1) as f32, self.video_size.1.max(1) as f32);
+        let (sw, sh) = (self.config.width as f32, self.config.height as f32);
+        let (va, sa) = (vw / vh, sw / sh);
+        let mode = if self.semi_planar { 1.0 } else { 0.0 };
+        let scale = if va > sa { [1.0, sa / va, mode, 0.0] } else { [va / sa, 1.0, mode, 0.0] };
+        let (rows, offset) = self.matrix;
+        self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { rows, offset, scale }));
+    }
+
+    /// Draws the current frame (or black) with `overlay` on top. `pre_present`
+    /// runs just before the frame is handed to the compositor (winit uses it
+    /// to throttle redraws). Returns false if the surface was not ready; the
+    /// caller should redraw later.
+    pub fn draw(&mut self, overlay: &mut ui::Painter, pre_present: impl FnOnce()) -> bool {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        if self.planes.is_some() {
+            // The window may have been resized since the last upload.
+            self.write_uniforms();
+        }
+        let view = frame.texture.create_view(&Default::default());
+        self.ui.prepare(&self.device, &self.queue, overlay, (self.config.width, self.config.height));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("video"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            if let Some(p) = &self.planes {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &p.bind, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            self.ui.draw(&mut pass, overlay);
+        }
+        self.queue.submit([enc.finish()]);
+        pre_present();
+        self.queue.present(frame);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(m: &Matrix, y: f32, u: f32, v: f32) -> [f32; 3] {
+        let s = [y + m.1[0], u + m.1[1], v + m.1[2]];
+        m.0.map(|r| r[0] * s[0] + r[1] * s[1] + r[2] * s[2])
+    }
+
+    #[test]
+    fn limited_range_white_and_black() {
+        let m = yuv_matrix(ColorSpace::Bt709, false, 1.0);
+        let white = apply(&m, 235.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0);
+        let black = apply(&m, 16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0);
+        for c in white {
+            assert!((c - 1.0).abs() < 1e-4);
+        }
+        for c in black {
+            assert!(c.abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn bt709_pure_red() {
+        // 8-bit limited-range BT.709 red: Y=63, Cb=102, Cr=240.
+        let m = yuv_matrix(ColorSpace::Bt709, false, 1.0);
+        let [r, g, b] = apply(&m, 63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0);
+        assert!((r - 1.0).abs() < 0.01 && g.abs() < 0.01 && b.abs() < 0.01, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn ten_bit_scaling_matches_eight_bit() {
+        let m8 = yuv_matrix(ColorSpace::Bt709, false, 1.0);
+        let m10 = yuv_matrix(ColorSpace::Bt709, false, 65535.0 / 1023.0);
+        let s = |v: f32| v * 4.0 / 65535.0; // 8-bit code -> 10-bit code -> 16-bit unorm
+        let a = apply(&m8, 180.0 / 255.0, 90.0 / 255.0, 200.0 / 255.0);
+        let b = apply(&m10, s(180.0), s(90.0), s(200.0));
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < 0.01, "{a:?} {b:?}");
+        }
+    }
+}

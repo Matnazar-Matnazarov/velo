@@ -1,0 +1,18 @@
+[package]
+name = "velo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust video player"
+
+[dependencies]
+pollster = "0.4"
+zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
+velo-core.workspace = true
+velo-demux.workspace = true
+velo-video = { path = "../velo-video" }
+velo-render = { path = "../velo-render" }
+velo-audio = { path = "../velo-audio" }
+log.workspace = true
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle", "x11", "rwh_06"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }

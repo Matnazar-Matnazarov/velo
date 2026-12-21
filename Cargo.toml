@@ -6,13 +6,13 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/Matnazar-Matnazarov/kino"
+repository = "https://github.com/Matnazar-Matnazarov/velo"
 rust-version = "1.90"
 
 [workspace.dependencies]
-kino-core = { path = "crates/kino-core" }
-kino-demux = { path = "crates/kino-demux" }
-kino-audio = { path = "crates/kino-audio" }
+velo-core = { path = "crates/velo-core" }
+velo-demux = { path = "crates/velo-demux" }
+velo-audio = { path = "crates/velo-audio" }
 thiserror = "2"
 log = "0.4"
 

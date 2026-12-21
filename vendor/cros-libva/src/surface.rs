@@ -351,7 +351,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
         self.export_prime_layers(true)
     }
 
-    /// kino: like `export_prime`, but `composed = false` exports one layer
+    /// velo: like `export_prime`, but `composed = false` exports one layer
     /// per plane (Y as R8, UV as GR88), which single-plane importers need.
     pub fn export_prime_layers(&self, composed: bool) -> Result<DrmPrimeSurfaceDescriptor, VaError> {
         let layers_flag = if composed {

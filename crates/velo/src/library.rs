@@ -1,0 +1,168 @@
+//! Where the user is: last positions to resume from, and the neighbouring
+//! videos in the same folder (the implicit playlist).
+
+use std::path::{Path, PathBuf};
+
+use velo_core::Micros;
+
+const MAX_ENTRIES: usize = 300;
+const VIDEO_EXT: [&str; 7] = ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v"];
+
+fn state_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("velo").join("positions"))
+}
+
+/// Saved playback positions, newest first: `micros<TAB>path` per line.
+#[derive(Default)]
+pub struct Positions {
+    entries: Vec<(Micros, PathBuf)>,
+}
+
+impl Positions {
+    pub fn load() -> Self {
+        let text = state_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Self {
+        let entries = text
+            .lines()
+            .filter_map(|l| {
+                let (t, p) = l.split_once('\t')?;
+                Some((t.parse().ok()?, PathBuf::from(p)))
+            })
+            .take(MAX_ENTRIES)
+            .collect();
+        Self { entries }
+    }
+
+    pub fn get(&self, path: &Path) -> Option<Micros> {
+        self.entries.iter().find(|(_, p)| p == path).map(|&(t, _)| t)
+    }
+
+    /// Remembers `pos` for `path`, or forgets it when there is nothing worth
+    /// resuming (short videos, the very start, the last seconds).
+    pub fn set(&mut self, path: &Path, pos: Micros, duration: Option<Micros>) {
+        self.entries.retain(|(_, p)| p != path);
+        let worth = match duration {
+            Some(d) => d >= 120_000_000 && pos >= 15_000_000 && pos <= d - 20_000_000,
+            None => pos >= 15_000_000,
+        };
+        if worth {
+            self.entries.insert(0, (pos, path.to_path_buf()));
+            self.entries.truncate(MAX_ENTRIES);
+        }
+    }
+
+    fn to_text(&self) -> String {
+        self.entries
+            .iter()
+            .filter(|(_, p)| !p.to_string_lossy().contains('\n'))
+            .map(|(t, p)| format!("{t}\t{}\n", p.display()))
+            .collect()
+    }
+
+    pub fn save(&self) {
+        let Some(file) = state_file() else { return };
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = file.with_extension("tmp");
+            std::fs::write(&tmp, self.to_text())?;
+            std::fs::rename(&tmp, &file)
+        };
+        if let Err(e) = write() {
+            log::warn!("positions not saved: {e}");
+        }
+    }
+}
+
+pub fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Orders names the way people expect: "2" before "10".
+fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
+    let mut out = Vec::new();
+    let mut digits = String::new();
+    let mut text = String::new();
+    for c in s.chars().chain(std::iter::once('\0')) {
+        if c.is_ascii_digit() {
+            if !text.is_empty() {
+                out.push((1, 0, std::mem::take(&mut text).to_lowercase()));
+            }
+            digits.push(c);
+        } else {
+            if !digits.is_empty() {
+                out.push((0, digits.parse().unwrap_or(u64::MAX), String::new()));
+                digits.clear();
+            }
+            if c != '\0' {
+                text.push(c);
+            }
+        }
+    }
+    if !text.is_empty() {
+        out.push((1, 0, text.to_lowercase()));
+    }
+    out
+}
+
+/// The videos in `file`'s folder, in natural name order.
+pub fn folder(file: &Path) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else { return vec![file.to_path_buf()] };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| is_video(p) && p.is_file())
+                .filter(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by_cached_key(|p| natural_key(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    v
+}
+
+/// Index of `file` in `list` (compared after canonicalising).
+pub fn index_of(list: &[PathBuf], file: &Path) -> Option<usize> {
+    let want = std::fs::canonicalize(file).ok()?;
+    list.iter().position(|p| std::fs::canonicalize(p).ok().as_deref() == Some(want.as_path()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["ep10.mp4", "ep2.mp4", "Ep1.mp4", "b.mkv"];
+        v.sort_by_cached_key(|s| natural_key(s));
+        assert_eq!(v, ["b.mkv", "Ep1.mp4", "ep2.mp4", "ep10.mp4"]);
+    }
+
+    #[test]
+    fn positions_keep_only_useful_entries() {
+        let mut p = Positions::default();
+        let d = Some(600_000_000);
+        p.set(Path::new("/a.mp4"), 90_000_000, d);
+        p.set(Path::new("/b.mp4"), 5_000_000, d); // too early
+        p.set(Path::new("/c.mp4"), 590_000_000, d); // near the end
+        p.set(Path::new("/d.mp4"), 50_000_000, Some(60_000_000)); // short clip
+        assert_eq!(p.get(Path::new("/a.mp4")), Some(90_000_000));
+        assert_eq!(p.get(Path::new("/b.mp4")), None);
+        assert_eq!(p.get(Path::new("/c.mp4")), None);
+        assert_eq!(p.get(Path::new("/d.mp4")), None);
+        let again = Positions::parse(&p.to_text());
+        assert_eq!(again.get(Path::new("/a.mp4")), Some(90_000_000));
+        // Watching to the end forgets the entry.
+        p.set(Path::new("/a.mp4"), 599_000_000, d);
+        assert_eq!(p.get(Path::new("/a.mp4")), None);
+    }
+}

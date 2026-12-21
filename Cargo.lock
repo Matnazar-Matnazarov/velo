@@ -1058,82 +1058,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
-name = "kino"
-version = "0.1.0"
-dependencies = [
- "env_logger",
- "kino-audio",
- "kino-core",
- "kino-demux",
- "kino-render",
- "kino-video",
- "log",
- "pollster",
- "winit",
- "zbus",
-]
-
-[[package]]
-name = "kino-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "kino-core",
- "kino-demux",
- "log",
- "symphonia-bundle-flac",
- "symphonia-bundle-mp3",
- "symphonia-codec-aac",
- "symphonia-codec-pcm",
- "symphonia-codec-vorbis",
- "symphonia-core",
- "symphonia-opus",
-]
-
-[[package]]
-name = "kino-core"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "kino-demux"
-version = "0.1.0"
-dependencies = [
- "kino-core",
- "log",
- "matroska-demuxer",
- "re_mp4",
-]
-
-[[package]]
-name = "kino-render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "fontdue",
- "kino-core",
- "log",
- "pollster",
- "thiserror 2.0.21",
- "wgpu",
-]
-
-[[package]]
-name = "kino-video"
-version = "0.1.0"
-dependencies = [
- "cros-codecs",
- "kino-core",
- "kino-demux",
- "log",
- "rav1d",
- "rusty_h264-common",
- "rusty_h264-decoder",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2723,6 +2647,82 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "velo"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "pollster",
+ "velo-audio",
+ "velo-core",
+ "velo-demux",
+ "velo-render",
+ "velo-video",
+ "winit",
+ "zbus",
+]
+
+[[package]]
+name = "velo-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "log",
+ "symphonia-bundle-flac",
+ "symphonia-bundle-mp3",
+ "symphonia-codec-aac",
+ "symphonia-codec-pcm",
+ "symphonia-codec-vorbis",
+ "symphonia-core",
+ "symphonia-opus",
+ "velo-core",
+ "velo-demux",
+]
+
+[[package]]
+name = "velo-core"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "velo-demux"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "matroska-demuxer",
+ "re_mp4",
+ "velo-core",
+]
+
+[[package]]
+name = "velo-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "fontdue",
+ "log",
+ "pollster",
+ "thiserror 2.0.21",
+ "velo-core",
+ "wgpu",
+]
+
+[[package]]
+name = "velo-video"
+version = "0.1.0"
+dependencies = [
+ "cros-codecs",
+ "log",
+ "rav1d",
+ "rusty_h264-common",
+ "rusty_h264-decoder",
+ "velo-core",
+ "velo-demux",
 ]
 
 [[package]]

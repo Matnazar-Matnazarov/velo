@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=velo
+GenericName=Video Player
+Comment=Fast, light video player
+Exec=velo %f
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;audio/x-matroska;
+StartupWMClass=velo

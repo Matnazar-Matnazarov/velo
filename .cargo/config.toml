@@ -1,6 +1,6 @@
 # /home is nearly full; keep build artifacts on the root partition.
 [build]
-target-dir = "/var/tmp/kino-target"
+target-dir = "/var/tmp/velo-target"
 
 [profile.release]
 lto = "thin"

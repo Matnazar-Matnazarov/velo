@@ -180,7 +180,7 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
         }
     }
 
-    // kino: public so decoded pictures can be read back with vaGetImage.
+    // velo: public so decoded pictures can be read back with vaGetImage.
     pub fn surface(&self) -> &Surface<<V as VideoFrame>::MemDescriptor> {
         self.state.surface()
     }
@@ -247,7 +247,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
         self.stream_info.coded_resolution = stream_params.coded_size().clone();
         self.stream_info.min_num_frames = stream_params.min_num_surfaces();
 
-        // kino: use the stream's real RT format so 10-bit streams decode;
+        // velo: use the stream's real RT format so 10-bit streams decode;
         // 10-bit 4:2:0 is reported as I010 and allocated as P010 surfaces.
         let rt_format = stream_params.rt_format().unwrap_or(libva::VA_RT_FORMAT_YUV420);
         self.stream_info.format = match rt_format {

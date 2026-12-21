@@ -1,8 +1,8 @@
 #!/bin/sh
 # Generates the 5 s, 720p test clips used by the test suites (1 s GOP, B-frames).
-# ffmpeg is only a test-time dependency; kino itself never uses it.
+# ffmpeg is only a test-time dependency; velo itself never uses it.
 set -eu
-d=${1:-/var/tmp/kino-fixtures}
+d=${1:-/var/tmp/velo-fixtures}
 mkdir -p "$d"
 src="-hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=30:duration=5 -f lavfi -i sine=frequency=440:duration=5"
 ffmpeg $src -c:v libx264 -profile:v high -pix_fmt yuv420p -g 30 -bf 2 -c:a aac "$d/h264_high.mp4"

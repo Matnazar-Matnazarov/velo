@@ -545,7 +545,7 @@ impl GbmDevice {
                     },
                 )
             };
-            // kino: desktop Mesa GBM does not know the ChromeOS video usage
+            // velo: desktop Mesa GBM does not know the ChromeOS video usage
             // flags; fall back to a linear buffer, which VA-API drivers import
             // for decoding and which maps to the CPU without detiling.
             let bo = if bo.is_null() {
