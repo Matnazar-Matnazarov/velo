@@ -51,6 +51,10 @@ struct Shared {
     /// Playback speed as f32 bits.
     speed: AtomicU32,
     stretch: Mutex<Stretch>,
+    /// Samples asked for by the last device callback.
+    last_request: AtomicU32,
+    /// Trace-level meter: (since, frames asked, frames with sound).
+    meter: Mutex<(Instant, usize, usize)>,
 }
 
 impl Shared {
@@ -64,6 +68,10 @@ impl Shared {
     }
 
     fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], playback_delay: Duration) {
+        let n = out.len() as u32;
+        if self.last_request.swap(n, Ordering::Relaxed) != n {
+            log::debug!("audio callback: {} frames, delay {:?}", n as usize / self.channels, playback_delay);
+        }
         let vol = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let paused = self.paused.load(Ordering::Relaxed);
         let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,6 +88,15 @@ impl Shared {
             *o = T::from_sample(0.0f32);
         }
         let frames = taken / self.channels;
+        if log::log_enabled!(log::Level::Trace) {
+            let mut m = self.meter.lock().unwrap_or_else(|e| e.into_inner());
+            m.1 += out.len() / self.channels;
+            m.2 += frames;
+            if m.0.elapsed() >= Duration::from_secs(1) {
+                log::trace!("device pulled {} frames/s, {} with sound, ring {} frames", m.1, m.2, ring.samples.len() / self.channels);
+                *m = (Instant::now(), 0, 0);
+            }
+        }
         if let Some(p) = ring.head_pts.as_mut() {
             *p += self.frames_to_us(frames);
         }
@@ -139,6 +156,20 @@ impl AudioSink {
         Push::Done
     }
 
+    /// Free room in the buffer, in device frames.
+    pub fn room_frames(&self) -> usize {
+        let s = &self.0;
+        let ring = s.ring.lock().unwrap_or_else(|e| e.into_inner());
+        s.capacity.saturating_sub(ring.samples.len()) / s.channels
+    }
+
+    /// Device frames that `frames` source frames at `rate` Hz will take.
+    pub fn frames_needed(&self, frames: usize, rate: u32) -> usize {
+        let s = &self.0;
+        let speed = s.speed().max(0.25);
+        ((frames as f64 * s.rate as f64 / rate.max(1) as f64) / speed).ceil() as usize + 64
+    }
+
     /// Empties the buffer (seek). The next push sets the media time again.
     pub fn clear(&self) {
         let s = &self.0;
@@ -177,7 +208,7 @@ impl AudioOutput {
         let channels = def.channels().clamp(1, 2);
         let fmt = def.sample_format();
         let try_rate = |r: u32| -> Result<(cpal::Stream, Arc<Shared>)> {
-            let config = cpal::StreamConfig { channels, sample_rate: r, buffer_size: cpal::BufferSize::Default };
+            let config = cpal::StreamConfig { channels, sample_rate: r, buffer_size: cpal::BufferSize::Fixed(r / 20) };
             let shared = Arc::new(Shared {
                 ring: Mutex::new(Ring { samples: VecDeque::new(), head_pts: None, epoch: 0 }),
                 space: Condvar::new(),
@@ -190,6 +221,8 @@ impl AudioOutput {
                 clock: Mutex::new(None),
                 speed: AtomicU32::new(1.0f32.to_bits()),
                 stretch: Mutex::new(Stretch::new(r, channels as usize)),
+                last_request: AtomicU32::new(0),
+                meter: Mutex::new((Instant::now(), 0, 0)),
             });
             let stream = match fmt {
                 cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared.clone()),

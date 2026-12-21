@@ -23,7 +23,14 @@ pub struct Clock {
     volume: f32,
     muted: bool,
     speed: f64,
+    /// After a seek: stand still until the new sound is actually heard
+    /// (devices such as Bluetooth play it 100-300 ms later). Without this
+    /// the picture runs ahead and is then pulled back, repeating a moment.
+    hold_since: Option<Instant>,
 }
+
+/// Longest wait for sound after a seek before the clock runs anyway.
+const HOLD_MAX: Duration = Duration::from_millis(600);
 
 impl Clock {
     pub fn new() -> Self {
@@ -36,6 +43,7 @@ impl Clock {
             volume: 1.0,
             muted: false,
             speed: 1.0,
+            hold_since: None,
         }
     }
 
@@ -55,16 +63,37 @@ impl Clock {
     }
 
     pub fn now(&mut self) -> Micros {
-        let sys = self.system_now();
         if self.paused {
-            return sys;
+            return self.system_now();
         }
+        if let Some(since) = self.hold_since {
+            let heard = self.audio.as_ref().and_then(AudioOutput::position);
+            match heard {
+                Some(a) if a >= self.base => {
+                    self.hold_since = None;
+                    self.last_audio = Some(a);
+                    self.set(a);
+                    return a;
+                }
+                _ if self.audio.is_some() && since.elapsed() < HOLD_MAX => {
+                    // Keep the anchor fresh so no time accrues while holding.
+                    self.anchor = Instant::now();
+                    return self.base;
+                }
+                _ => {
+                    self.hold_since = None;
+                    self.anchor = Instant::now();
+                }
+            }
+        }
+        let sys = self.system_now();
         if let Some(a) = self.audio.as_ref().and_then(AudioOutput::position)
             && self.last_audio != Some(a)
         {
             // Audio is advancing: it is the reference.
             self.last_audio = Some(a);
             if (a - sys).abs() > MAX_DRIFT {
+                log::trace!("clock moved {} ms to audio", (a - sys) / 1000);
                 self.set(a);
                 return a;
             }
@@ -81,6 +110,9 @@ impl Clock {
     pub fn reset_to(&mut self, pos: Micros) {
         self.set(pos);
         self.last_audio = None;
+        if self.audio.is_some() {
+            self.hold_since = Some(Instant::now());
+        }
     }
 
     pub fn paused(&self) -> bool {
@@ -93,6 +125,8 @@ impl Clock {
             self.paused = false;
             if let Some(a) = &self.audio {
                 a.set_paused(false);
+                // Sound comes back after the device latency: wait for it here too.
+                self.hold_since = Some(Instant::now());
             }
         }
     }

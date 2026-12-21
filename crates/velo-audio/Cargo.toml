@@ -14,7 +14,7 @@ symphonia-bundle-flac = "0.6"
 symphonia-bundle-mp3 = "0.6"
 symphonia-codec-pcm = "0.6"
 symphonia-opus = "0.1"
-cpal = "0.18"
+cpal = { version = "0.18", features = ["pulseaudio"] }
 
 [dev-dependencies]
 velo-demux.workspace = true

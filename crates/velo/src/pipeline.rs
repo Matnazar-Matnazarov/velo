@@ -11,12 +11,15 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use velo_audio::{AudioDecoder, AudioSink, Push};
+use velo_audio::{AudioDecoder, AudioSink};
 use velo_core::{Micros, StreamInfo, StreamKind, VideoFrame};
 
 /// Frames decoded ahead of the clock. Small on purpose: memory stays low and
 /// a seek never has to wait for a long queue to empty.
 const AHEAD: usize = 4;
+/// Compressed video read ahead while the frame queue is full, so sound keeps
+/// flowing to devices that buffer a lot (Bluetooth holds 100-300 ms).
+const BACKLOG: Micros = 2_000_000;
 
 pub enum Command {
     Seek(Micros),
@@ -109,6 +112,16 @@ impl Pipeline {
                 };
                 let mut generation = 0u64;
                 let mut ended = false;
+                // Demuxing reached the end of the file.
+                let mut eof = false;
+                // Compressed video waiting for room in the frame queue, and
+                // decoded pictures waiting to be handed over.
+                let mut packets: std::collections::VecDeque<velo_core::Packet> = Default::default();
+                let mut decoded: std::collections::VecDeque<VideoFrame> = Default::default();
+                // Decoded sound waiting for room in the device buffer: pushing
+                // never blocks, so pictures keep being decoded meanwhile.
+                let mut sound: Option<(Vec<f32>, usize, u32, Micros)> = None;
+                let mut seek_at: Option<std::time::Instant> = None;
                 // Media time the user asked for; earlier audio is cut so sound
                 // starts exactly where the picture does.
                 let mut audio_from: Micros = Micros::MIN;
@@ -147,11 +160,91 @@ impl Pipeline {
                                 audio_from = to;
                                 skip_until = to - 100_000;
                                 ended = false;
+                                eof = false;
+                                packets.clear();
+                                decoded.clear();
+                                sound = None;
+                                seek_at = Some(std::time::Instant::now());
                                 if let Err(e) = demux.seek(to) {
                                     log::warn!("seek failed: {e}");
                                 }
                             }
                         }
+                    }
+
+                    // Hand finished pictures over without blocking: while the
+                    // frame queue is full, demuxing (and so sound) carries on.
+                    while let Some(frame) = decoded.pop_front() {
+                        match out_tx.try_send(Output::Frame { generation, frame }) {
+                            Ok(()) => {
+                                if let Some(t) = seek_at.take() {
+                                    log::debug!("decode: first frame after seek sent in {} ms", t.elapsed().as_millis());
+                                }
+                                wake()
+                            }
+                            Err(mpsc::TrySendError::Full(Output::Frame { frame, .. })) => {
+                                decoded.push_front(frame);
+                                break;
+                            }
+                            Err(_) => break 'run,
+                        }
+                    }
+                    let queue_full = !decoded.is_empty();
+                    if !queue_full && let Some(p) = packets.pop_front() {
+                        if let Err(e) = decoder.send(&p) {
+                            // The decoder has reset itself and waits for the next keyframe.
+                            log::warn!("{e}");
+                        }
+                        decoded.extend(std::iter::from_fn(|| decoder.receive()));
+                        continue;
+                    }
+                    let backlog = match (packets.front(), packets.back()) {
+                        (Some(f), Some(l)) => l.pts - f.pts >= BACKLOG || packets.len() >= 1024,
+                        _ => false,
+                    };
+                    if eof || backlog {
+                        if queue_full {
+                            // Nothing else to do: wait for room (or a seek, which drains the queue).
+                            let frame = decoded.pop_front().expect("queue_full");
+                            if !send(&out_tx, Output::Frame { generation, frame }) {
+                                break 'run;
+                            }
+                            continue;
+                        }
+                        if eof && packets.is_empty() {
+                            decoder.drain();
+                            decoded.extend(std::iter::from_fn(|| decoder.receive()));
+                            if decoded.is_empty() {
+                                ended = true;
+                                if !send(&out_tx, Output::End { generation }) {
+                                    break 'run;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some((samples, ch, rate, pts)) = sound.take() {
+                        let a = audio.as_ref().expect("sound implies audio");
+                        if a.sink.room_frames() >= a.sink.frames_needed(samples.len() / ch.max(1), rate) {
+                            let _ = a.sink.push(&samples, ch, rate, pts);
+                        } else {
+                            sound = Some((samples, ch, rate, pts));
+                            if queue_full {
+                                // Both outputs are full: sleep in the frame queue (no CPU
+                                // while paused) until the picture side takes a frame.
+                                let frame = decoded.pop_front().expect("queue_full");
+                                if !send(&out_tx, Output::Frame { generation, frame }) {
+                                    break 'run;
+                                }
+                            } else if packets.is_empty() {
+                                // Waiting for the device to take some sound.
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            continue;
+                        }
+                    }
+                    if eof {
+                        continue;
                     }
 
                     match demux.read_packet() {
@@ -161,42 +254,23 @@ impl Pipeline {
                             if p.pts < skip_until && decoder.disposable(&p) {
                                 continue;
                             }
-                            if let Err(e) = decoder.send(&p) {
-                                // The decoder has reset itself and waits for the next keyframe.
-                                log::warn!("{e}");
-                            }
+                            packets.push_back(p);
                         }
                         Ok(Some(p)) => {
-                            if let Some(a) = audio.as_mut().filter(|a| a.stream == p.stream) {
-                                if let Some((samples, pts, ch, rate)) = a.decoder.decode(&p) {
-                                    let (samples, pts) = trim_before(samples, pts, ch, rate, audio_from);
-                                    if !samples.is_empty()
-                                        && let Push::Interrupted = a.sink.push(samples, ch, rate, pts)
-                                    {
-                                        // A seek or stop is waiting; handle it now.
-                                        continue;
-                                    }
+                            if let Some(a) = audio.as_mut().filter(|a| a.stream == p.stream)
+                                && let Some((samples, pts, ch, rate)) = a.decoder.decode(&p)
+                            {
+                                let (samples, pts) = trim_before(samples, pts, ch, rate, audio_from);
+                                if !samples.is_empty() {
+                                    sound = Some((samples.to_vec(), ch, rate, pts));
                                 }
                             }
-                            continue;
                         }
-                        Ok(None) => {
-                            decoder.drain();
-                            ended = true;
-                        }
+                        Ok(None) => eof = true,
                         Err(e) => {
                             send(&out_tx, Output::Error(e.to_string()));
-                            decoder.drain();
-                            ended = true;
+                            eof = true;
                         }
-                    }
-                    while let Some(frame) = decoder.receive() {
-                        if !send(&out_tx, Output::Frame { generation, frame }) {
-                            break 'run;
-                        }
-                    }
-                    if ended && !send(&out_tx, Output::End { generation }) {
-                        break 'run;
                     }
                 }
             })
