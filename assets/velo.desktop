@@ -1,11 +1,20 @@
 [Desktop Entry]
 Type=Application
-Name=velo
+Name=Velo
 GenericName=Video Player
+GenericName[uz]=Video pleyer
 Comment=Fast, light video player
-Exec=velo %f
-Icon=video-x-generic
+Comment[uz]=Tez va yengil video pleyer
+Exec=velo %F
+Icon=velo
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;audio/x-matroska;
+Keywords=video;player;movie;film;kino;mp4;mkv;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;video/x-msvideo;audio/x-matroska;
 StartupWMClass=velo
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[uz]=Yangi oyna
+Exec=velo

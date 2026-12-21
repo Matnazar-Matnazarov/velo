@@ -9,11 +9,62 @@ const MAX_ENTRIES: usize = 300;
 const VIDEO_EXT: [&str; 7] = ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v"];
 
 fn state_file() -> Option<PathBuf> {
+    state_path("positions")
+}
+
+fn state_path(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("velo").join("positions"))
+    Some(base.join("velo").join(name))
+}
+
+fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, file)
+}
+
+/// Recently opened videos, newest first, one path per line.
+#[derive(Default)]
+pub struct Recent {
+    paths: Vec<PathBuf>,
+}
+
+impl Recent {
+    const KEEP: usize = 30;
+
+    pub fn load() -> Self {
+        let text = state_path("recent").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        Self { paths: text.lines().filter(|l| !l.is_empty()).map(PathBuf::from).take(Self::KEEP).collect() }
+    }
+
+    /// Moves `path` to the front and saves.
+    pub fn touch(&mut self, path: &Path) {
+        self.paths.retain(|p| p != path);
+        self.paths.insert(0, path.to_path_buf());
+        self.paths.truncate(Self::KEEP);
+        let text: String = self
+            .paths
+            .iter()
+            .filter(|p| !p.to_string_lossy().contains('\n'))
+            .map(|p| format!("{}\n", p.display()))
+            .collect();
+        if let Some(f) = state_path("recent")
+            && let Err(e) = write_atomic(&f, &text)
+        {
+            log::warn!("recent list not saved: {e}");
+        }
+    }
+
+    /// Up to `n` entries whose files still exist.
+    pub fn existing(&self, n: usize) -> Vec<PathBuf> {
+        self.paths.iter().filter(|p| p.is_file()).take(n).cloned().collect()
+    }
 }
 
 /// Saved playback positions, newest first: `micros<TAB>path` per line.
@@ -68,15 +119,7 @@ impl Positions {
 
     pub fn save(&self) {
         let Some(file) = state_file() else { return };
-        let write = || -> std::io::Result<()> {
-            if let Some(dir) = file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = file.with_extension("tmp");
-            std::fs::write(&tmp, self.to_text())?;
-            std::fs::rename(&tmp, &file)
-        };
-        if let Err(e) = write() {
+        if let Err(e) = write_atomic(&file, &self.to_text()) {
             log::warn!("positions not saved: {e}");
         }
     }

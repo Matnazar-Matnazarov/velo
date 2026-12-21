@@ -8,6 +8,7 @@ description = "Pure-Rust video player"
 [dependencies]
 pollster = "0.4"
 zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
+futures-util = { version = "0.3", default-features = false }
 velo-core.workspace = true
 velo-demux.workspace = true
 velo-video = { path = "../velo-video" }

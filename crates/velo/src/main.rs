@@ -7,6 +7,8 @@ mod osd;
 mod pipeline;
 mod settings;
 mod subs;
+mod portal;
+mod welcome;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,6 +51,8 @@ struct Press {
 enum Wake {
     Frames,
     Mpris(mpris::Cmd),
+    /// Files picked in the "open" dialog; `true` = each in a new window.
+    Opened(Vec<PathBuf>, bool),
 }
 
 struct Player {
@@ -95,6 +99,9 @@ struct Player {
     mpris_at: Instant,
     url: String,
     positions: library::Positions,
+    recent: library::Recent,
+    /// Start screen, while no video is open.
+    welcome: Option<welcome::Welcome>,
     /// Videos in the current file's folder, and where we are in it.
     playlist: Vec<PathBuf>,
     playlist_at: Option<usize>,
@@ -332,11 +339,88 @@ impl Player {
             w.set_title(&format!("{name} \u{2014} velo"));
         }
         self.pipeline = Some(pipeline);
+        self.welcome = None;
+        self.recent.touch(&self.path);
         if self.window.is_some() {
             self.resume_position();
             self.publish(true);
         }
         Ok(())
+    }
+
+    /// Opens `path` here; on failure shows the start screen with the reason.
+    fn open_here(&mut self, path: PathBuf) {
+        self.remember_position();
+        if let Err(e) = self.start_file(path.clone()) {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            log::warn!("{}: {e}", path.display());
+            self.show_welcome(Some(format!("{name} ochilmadi: {e}")));
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn show_welcome(&mut self, error: Option<String>) {
+        self.pipeline = None;
+        self.title.clear();
+        self.subtitle.clear();
+        let recent = self
+            .recent
+            .existing(6)
+            .into_iter()
+            .map(|path| welcome::Entry { resume: self.positions.get(&path), path })
+            .collect();
+        self.welcome = Some(welcome::Welcome { recent, error, ..Default::default() });
+        if let Some(w) = &self.window {
+            w.set_title("Velo");
+            w.set_cursor_visible(true);
+        }
+    }
+
+    /// Shows the system file chooser; the answer arrives as `Wake::Opened`.
+    fn pick_files(&mut self, new_windows: bool) {
+        if let Some(w) = &mut self.welcome {
+            if w.picking {
+                return;
+            }
+            w.picking = true;
+        }
+        let proxy = self.proxy.clone();
+        portal::pick_videos(move |files| drop(proxy.send_event(Wake::Opened(files, new_windows))));
+    }
+
+    fn on_opened(&mut self, files: Vec<PathBuf>, new_windows: bool) {
+        if let Some(w) = &mut self.welcome {
+            w.picking = false;
+        }
+        let (subs, videos): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt")));
+        if let Some(sub) = subs.first()
+            && self.pipeline.is_some()
+        {
+            self.load_subtitles(sub);
+        }
+        let mut videos = videos.into_iter();
+        let here = if new_windows && self.pipeline.is_some() { None } else { videos.next() };
+        for extra in videos {
+            spawn_window(Some(&extra));
+        }
+        if let Some(p) = here {
+            self.open_here(p);
+        }
+    }
+
+    fn load_subtitles(&mut self, path: &std::path::Path) {
+        match subs::Subtitles::load(path) {
+            Some(s) => {
+                self.osd.flash(Flash::Text(format!("Subtitr: {}", s.name)));
+                self.subs = Some(s);
+                self.subs_on = true;
+            }
+            None => self.osd.flash(Flash::Text("Subtitr o\u{2018}qilmadi".into())),
+        }
     }
 
     fn remember_position(&mut self) {
@@ -529,6 +613,38 @@ impl Player {
     }
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
+        let ctrl = self.modifiers.control_key();
+        if let Key::Character(c) = key
+            && ctrl
+        {
+            match c.to_lowercase().as_str() {
+                "o" => self.pick_files(self.modifiers.shift_key()),
+                "n" => spawn_window(None),
+                "w" | "q" => event_loop.exit(),
+                _ => {}
+            }
+            return;
+        }
+        if self.welcome.is_some() {
+            match key {
+                Key::Named(NamedKey::Escape) if self.window().fullscreen().is_some() => {
+                    self.window().set_fullscreen(None)
+                }
+                Key::Named(NamedKey::Escape) => event_loop.exit(),
+                Key::Named(NamedKey::Enter) => {
+                    let first = self.welcome.as_ref().and_then(|w| w.recent.first()).map(|e| e.path.clone());
+                    match first {
+                        Some(p) => self.open_here(p),
+                        None => self.pick_files(false),
+                    }
+                }
+                Key::Character(c) if c.as_str() == "o" || c.as_str() == "O" => self.pick_files(false),
+                Key::Character(c) if c.as_str() == "q" || c.as_str() == "Q" => event_loop.exit(),
+                Key::Character(c) if c.as_str() == "f" || c.as_str() == "F" => self.toggle_fullscreen(),
+                _ => {}
+            }
+            return;
+        }
         match key {
             Key::Named(NamedKey::Space) => self.toggle_pause(),
             Key::Named(NamedKey::ArrowRight) if self.modifiers.shift_key() => self.seek_by(self.seek_long()),
@@ -596,6 +712,20 @@ impl Player {
 
     fn on_pointer_move(&mut self, x: f32, y: f32) {
         self.osd.pointer = Some((x, y));
+        if self.welcome.is_some() {
+            let size = self.logical_size();
+            let edge = self.edge_at((x, y));
+            let w = self.welcome.as_mut().expect("checked");
+            let hit = w.hit(x, y, size);
+            w.hover = Some(hit);
+            let icon = match (edge, hit) {
+                (Some(d), _) => CursorIcon::from(d),
+                (None, welcome::Hit::Open | welcome::Hit::Recent(_) | welcome::Hit::Close) => CursorIcon::Pointer,
+                _ => CursorIcon::Default,
+            };
+            self.window().set_cursor(icon);
+            return;
+        }
         self.osd.poke();
         if self.osd.scrubbing {
             self.scrub(x, false);
@@ -629,6 +759,22 @@ impl Player {
         let Some((x, y)) = self.osd.pointer else { return };
         if let Some(d) = self.edge_at((x, y)) {
             let _ = self.window().drag_resize_window(d);
+            return;
+        }
+        if let Some(w) = &self.welcome {
+            match w.hit(x, y, self.logical_size()) {
+                welcome::Hit::Open => self.pick_files(false),
+                welcome::Hit::Recent(i) => {
+                    let path = w.recent.get(i).map(|e| e.path.clone());
+                    if let Some(p) = path {
+                        self.open_here(p);
+                    }
+                }
+                welcome::Hit::Close => event_loop.exit(),
+                welcome::Hit::Background | welcome::Hit::None => {
+                    let _ = self.window().drag_window();
+                }
+            }
             return;
         }
         let hit = self.osd.hit(x, y);
@@ -699,6 +845,10 @@ impl Player {
         let (size, fullscreen) = (self.logical_size(), window.fullscreen().is_some());
         self.painter.clear();
         self.painter.scale = window.scale_factor() as f32;
+        if let Some(w) = &self.welcome {
+            w.paint(&mut self.painter, size);
+            return;
+        }
         let view = View {
             size,
             position: self.shown_pts,
@@ -723,23 +873,27 @@ impl ApplicationHandler<Wake> for Player {
             return;
         }
         let path = self.path.clone();
-        if let Err(e) = self.start_file(path.clone()) {
+        let mut failed = None;
+        if !path.as_os_str().is_empty()
+            && let Err(e) = self.start_file(path.clone())
+        {
             eprintln!("velo: {}: {e}", path.display());
-            event_loop.exit();
-            return;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            failed = Some(format!("{name} ochilmadi: {e}"));
         }
-        let pipeline = self.pipeline.take().expect("just started");
-        let (vw, vh) = (pipeline.info.video.width.max(320), pipeline.info.video.height.max(180));
         // Fit the video into 80 % of the screen, keeping its aspect ratio.
-        let (mut w, mut h) = (vw as f64, vh as f64);
+        let (mut w, mut h) = match &self.pipeline {
+            Some(p) => (p.info.video.width.max(320) as f64, p.info.video.height.max(180) as f64),
+            None => (960.0, 600.0),
+        };
         if let Some(m) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) {
             let s = m.size().to_logical::<f64>(m.scale_factor());
             let k = (s.width * 0.8 / w).min(s.height * 0.8 / h).min(1.0);
             (w, h) = (w * k, h * k);
         }
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = if self.pipeline.is_some() { format!("{} \u{2014} velo", self.title) } else { "Velo".into() };
         let attrs = Window::default_attributes()
-            .with_title(format!("{name} — velo"))
+            .with_title(title)
             .with_decorations(false)
             .with_name("velo", "velo")
             .with_transparent(false)
@@ -756,22 +910,24 @@ impl ApplicationHandler<Wake> for Player {
         let size = window.inner_size();
         match Renderer::new(event_loop.owned_display_handle(), window.clone(), size.width, size.height) {
             Ok(r) => {
-                let audio = pipeline
-                    .info
-                    .audio
-                    .as_ref()
-                    .map(|a| format!("{} {} Hz {} ch", a.codec, a.sample_rate, a.channels))
-                    .unwrap_or_else(|| "no audio".into());
-                log::info!(
-                    "{}: {}x{} {} via {}, {}, GPU {}",
-                    name,
-                    pipeline.info.video.width,
-                    pipeline.info.video.height,
-                    pipeline.info.video.codec,
-                    pipeline.info.decoder,
-                    audio,
-                    r.adapter_name()
-                );
+                if let Some(p) = &self.pipeline {
+                    let audio = p
+                        .info
+                        .audio
+                        .as_ref()
+                        .map(|a| format!("{} {} Hz {} ch", a.codec, a.sample_rate, a.channels))
+                        .unwrap_or_else(|| "no audio".into());
+                    log::info!(
+                        "{}: {}x{} {} via {}, {}, GPU {}",
+                        self.title,
+                        p.info.video.width,
+                        p.info.video.height,
+                        p.info.video.codec,
+                        p.info.decoder,
+                        audio,
+                        r.adapter_name()
+                    );
+                }
                 if r.supports_dmabuf() && std::env::var_os("VELO_NO_ZERO_COPY").is_none() {
                     velo_core::ZERO_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -785,24 +941,36 @@ impl ApplicationHandler<Wake> for Player {
         }
         let proxy = self.proxy.clone();
         let initial = mpris::State {
-            title: name.clone(),
+            title: self.title.clone(),
             url: self.url.clone(),
-            length: pipeline.info.duration.unwrap_or(0),
+            length: self.pipeline.as_ref().and_then(|p| p.info.duration).unwrap_or(0),
             volume: self.settings.volume as f64,
             ..Default::default()
         };
         self.mpris = mpris::Mpris::start(move |c| drop(proxy.send_event(Wake::Mpris(c))), initial);
         self.window = Some(window);
-        self.pipeline = Some(pipeline);
-        self.resume_position();
+        if self.pipeline.is_some() {
+            self.resume_position();
+        } else {
+            self.show_welcome(failed);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, w: Wake) {
-        if let Wake::Mpris(cmd) = w {
-            self.on_mpris(event_loop, cmd);
-            if let Some(w) = &self.window {
-                w.request_redraw();
+        match w {
+            Wake::Mpris(cmd) => {
+                self.on_mpris(event_loop, cmd);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
+            Wake::Opened(files, new_windows) => {
+                self.on_opened(files, new_windows);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            Wake::Frames => {}
         }
         self.schedule(event_loop);
     }
@@ -821,22 +989,10 @@ impl ApplicationHandler<Wake> for Player {
             WindowEvent::DroppedFile(path)
                 if path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt")) =>
             {
-                match subs::Subtitles::load(&path) {
-                    Some(s) => {
-                        self.osd.flash(Flash::Text(format!("Subtitr: {}", s.name)));
-                        self.subs = Some(s);
-                        self.subs_on = true;
-                    }
-                    None => self.osd.flash(Flash::Text("Subtitr o\u{2018}qilmadi".into())),
-                }
+                self.load_subtitles(&path);
                 self.window().request_redraw();
             }
-            WindowEvent::DroppedFile(path) => {
-                if let Err(e) = self.start_file(path) {
-                    self.osd.flash(Flash::Text(format!("Ochilmadi: {e}")));
-                }
-                self.window().request_redraw();
-            }
+            WindowEvent::DroppedFile(path) => self.open_here(path),
             WindowEvent::RedrawRequested => {
                 self.paint_overlay();
                 let window = self.window.clone().expect("window exists");
@@ -991,8 +1147,22 @@ impl Player {
     }
 }
 
+/// Starts another Velo window (a separate process, so windows never stall
+/// each other), optionally opening `file`.
+fn spawn_window(file: Option<&std::path::Path>) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("velo"));
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(f) = file {
+        cmd.arg(f);
+    }
+    if let Err(e) = cmd.stdin(std::process::Stdio::null()).spawn() {
+        log::warn!("new window: {e}");
+    }
+}
+
 fn usage() -> ! {
-    eprintln!("usage: velo [--cpu | --gpu] <file>");
+    eprintln!("usage: velo [--cpu | --gpu] [file...]");
+    eprintln!("Without a file Velo shows its start screen; extra files open in their own windows.");
     eprintln!("keys: space/k pause, ←/→ 5 s, j/l 10 s, ↑/↓ or wheel volume, m mute, 0-9 jump, f or double-click fullscreen, q quit");
     std::process::exit(2);
 }
@@ -1036,24 +1206,29 @@ fn bench(path: PathBuf, mode: velo_video::Mode, seconds: f64) {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("velo=info,warn,cros_codecs=off")).init();
     let mut mode = velo_video::Mode::Auto;
-    let mut path = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut bench_secs = None;
     for a in std::env::args_os().skip(1) {
         match a.to_str() {
             Some("--bench") => bench_secs = Some(10.0),
-            Some(n) if bench_secs.is_some() && path.is_some() && n.parse::<f64>().is_ok() => {
+            Some(n) if bench_secs.is_some() && !paths.is_empty() && n.parse::<f64>().is_ok() => {
                 bench_secs = n.parse().ok()
             }
             Some("--cpu") => mode = velo_video::Mode::Cpu,
             Some("--gpu") => mode = velo_video::Mode::Gpu,
             Some("-h" | "--help") => usage(),
-            _ => path = Some(PathBuf::from(a)),
+            _ => paths.push(PathBuf::from(a)),
         }
     }
-    let Some(path) = path else { usage() };
     if let Some(s) = bench_secs {
+        let Some(path) = paths.into_iter().next() else { usage() };
         bench(path, mode, s);
         return;
+    }
+    let mut paths = paths.into_iter();
+    let path = paths.next().unwrap_or_default();
+    for extra in paths {
+        spawn_window(Some(&extra));
     }
 
     let event_loop = match EventLoop::<Wake>::with_user_event().build() {
@@ -1098,6 +1273,8 @@ fn main() {
         mpris_at: Instant::now(),
         url: String::new(),
         positions: library::Positions::load(),
+        recent: library::Recent::load(),
+        welcome: None,
         playlist: Vec::new(),
         playlist_at: None,
         subs: None,
