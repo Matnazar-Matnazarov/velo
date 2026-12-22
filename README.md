@@ -45,3 +45,12 @@ cargo test --release --workspace
 ```
 
 Tests use short clips made by `scripts/make-fixtures.sh` (needs ffmpeg, test-time only).
+
+Longer checks:
+
+```sh
+# every video in a folder: start, seek around, play to the end
+VELO_CHECK_DIR=~/Videos cargo test --release -p velo check_library -- --ignored --nocapture
+# more damaged-file cases (default 30 per format)
+VELO_DAMAGE_SEEDS=100 cargo test --release -p velo never_crash_or_hang
+```

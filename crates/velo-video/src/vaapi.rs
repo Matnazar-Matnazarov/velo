@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use cros_codecs::backend::vaapi::decoder::VaapiBackend;
 use cros_codecs::decoder::stateless::h264::H264;
@@ -16,7 +17,7 @@ use cros_codecs::decoder::stateless::vp8::Vp8;
 use cros_codecs::decoder::stateless::vp9::Vp9;
 use cros_codecs::decoder::stateless::{DecodeError, StatelessDecoder, StatelessVideoDecoder};
 use cros_codecs::decoder::{DecodedHandle, DecoderEvent};
-use cros_codecs::libva::{self, Display, Image, Surface};
+use cros_codecs::libva::{self, Display, Image, Surface, SurfacePool};
 use cros_codecs::video_frame::{ReadMapping, VideoFrame as CrosFrame, WriteMapping};
 use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
 use velo_core::{
@@ -33,6 +34,7 @@ pub struct VaFrame {
     resolution: Resolution,
     /// 10-bit 4:2:0 (P010) instead of NV12.
     ten_bit: bool,
+    pool: Arc<SurfacePool>,
 }
 
 impl CrosFrame for VaFrame {
@@ -67,17 +69,16 @@ impl CrosFrame for VaFrame {
     }
 
     fn to_native_handle(&self, display: &Rc<Display>) -> Result<Self::NativeHandle, String> {
-        let mut s = display
-            .create_surfaces(
+        display
+            .pooled_surface(
+                &self.pool,
                 if self.ten_bit { libva::VA_RT_FORMAT_YUV420_10 } else { libva::VA_RT_FORMAT_YUV420 },
-                Some(if self.ten_bit { libva::VA_FOURCC_P010 } else { libva::VA_FOURCC_NV12 }),
+                if self.ten_bit { libva::VA_FOURCC_P010 } else { libva::VA_FOURCC_NV12 },
                 self.resolution.width,
                 self.resolution.height,
-                Some(libva::UsageHint::USAGE_HINT_DECODER),
-                vec![()],
+                libva::UsageHint::USAGE_HINT_DECODER,
             )
-            .map_err(|e| format!("vaCreateSurfaces: {e}"))?;
-        s.pop().ok_or_else(|| "no surface".into())
+            .map_err(|e| format!("vaCreateSurfaces: {e}"))
     }
 }
 
@@ -91,6 +92,7 @@ const TS_BIAS: i64 = 1 << 40;
 pub struct Vaapi {
     codec: Codec,
     display: Rc<Display>,
+    pool: Arc<SurfacePool>,
     /// NV12 / P010 image formats of the driver, for `vaGetImage`.
     nv12: libva::VAImageFormat,
     p010: Option<libva::VAImageFormat>,
@@ -175,6 +177,7 @@ impl Vaapi {
         Ok(Self {
             codec: stream.codec,
             display,
+            pool: Arc::default(),
             nv12,
             p010,
             dec,
@@ -217,7 +220,7 @@ impl Vaapi {
             full_range: false,
             strides: [0; 3],
             planes: [Vec::new(), Vec::new(), Vec::new()],
-            gpu: Some(std::sync::Arc::new(DmaBuf { planes })),
+            gpu: Some(Arc::new(DmaBuf { planes, lease: surface.lease() })),
         })
     }
 
@@ -308,7 +311,9 @@ impl Vaapi {
                 offset += 1;
             }
             let info = self.dec.stream_info().map(|i| (i.coded_resolution.clone(), i.format == DecodedFormat::I010));
-            let mut alloc = || info.clone().map(|(resolution, ten_bit)| VaFrame { resolution, ten_bit });
+            let pool = &self.pool;
+            let mut alloc =
+                || info.clone().map(|(resolution, ten_bit)| VaFrame { resolution, ten_bit, pool: pool.clone() });
             match self.dec.decode(ts, &self.buf[offset..], &mut alloc) {
                 Ok(n) => {
                     offset += n;

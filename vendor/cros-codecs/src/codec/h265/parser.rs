@@ -2602,8 +2602,11 @@ impl Parser {
                     } else {
                         // Equation 7-42
                         let factor = if size_id == 3 { 3 } else { 1 };
-                        let ref_matrix_id =
-                            matrix_id as u32 - scaling_list_pred_matrix_id_delta * factor;
+                        // velo: a damaged stream can point before the first matrix.
+                        let ref_matrix_id = scaling_list_pred_matrix_id_delta
+                            .checked_mul(factor)
+                            .and_then(|d| (matrix_id as u32).checked_sub(d))
+                            .ok_or_else(|| "Invalid scaling_list_pred_matrix_id_delta".to_string())?;
                         if size_id == 0 {
                             sl.scaling_list_4x4[matrix_id as usize] =
                                 sl.scaling_list_4x4[ref_matrix_id as usize];

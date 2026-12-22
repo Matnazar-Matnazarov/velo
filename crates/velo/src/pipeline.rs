@@ -12,7 +12,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use velo_audio::{AudioDecoder, AudioSink};
-use velo_core::{Micros, StreamInfo, StreamKind, VideoFrame};
+use velo_core::{Micros, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
+use velo_video::Mode;
 
 /// Frames decoded ahead of the clock. Small on purpose: memory stays low and
 /// a seek never has to wait for a long queue to empty.
@@ -20,6 +21,11 @@ const AHEAD: usize = 4;
 /// Compressed video read ahead while the frame queue is full, so sound keeps
 /// flowing to devices that buffer a lot (Bluetooth holds 100-300 ms).
 const BACKLOG: Micros = 2_000_000;
+/// Decode errors in a row, with no picture between them, before the decoder is
+/// given up on. One damaged spot in a file costs one.
+const GIVE_UP_AFTER: u32 = 3;
+
+type OpenDecoder = fn(&StreamInfo, Mode) -> velo_core::Result<Box<dyn VideoDecoder>>;
 
 pub enum Command {
     Seek(Micros),
@@ -29,6 +35,8 @@ pub enum Command {
 pub enum Output {
     Frame { generation: u64, frame: VideoFrame },
     End { generation: u64 },
+    /// The first decoder failed and another one took over.
+    Decoder(&'static str),
     Error(String),
 }
 
@@ -62,7 +70,17 @@ impl Pipeline {
     /// there is something to show.
     pub fn start(
         path: PathBuf,
-        mode: velo_video::Mode,
+        mode: Mode,
+        open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start_with(path, mode, velo_video::open, open_audio, wake)
+    }
+
+    fn start_with(
+        path: PathBuf,
+        mode: Mode,
+        open: OpenDecoder,
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
@@ -100,7 +118,7 @@ impl Pipeline {
             .name("velo-decode".into())
             .spawn(move || {
                 let video = video_for_thread;
-                let mut decoder = match velo_video::open(&video, mode) {
+                let mut decoder = match open(&video, mode) {
                     Ok(d) => {
                         let _ = ready_tx.send(Ok(d.name()));
                         d
@@ -126,12 +144,20 @@ impl Pipeline {
                 // starts exactly where the picture does.
                 let mut audio_from: Micros = Micros::MIN;
                 let mut skip_until: Micros = Micros::MIN;
+                // Decode errors since the last picture, the latest one, and
+                // whether this file has produced any picture at all.
+                let mut failures = 0u32;
+                let mut last_error = String::new();
+                let mut pictured = false;
+                // Where playback is, to resume there with another decoder.
+                let mut position: Micros = 0;
+                let mut mode = mode;
                 let send = |tx: &SyncSender<Output>, o: Output| {
                     let ok = tx.send(o).is_ok();
                     wake();
                     ok
                 };
-                'run: loop {
+                let mut run = || 'run: loop {
                     // Commands first, so a seek never waits behind decoding.
                     loop {
                         let cmd = if ended {
@@ -158,6 +184,8 @@ impl Pipeline {
                                     a.sink.clear();
                                 }
                                 audio_from = to;
+                                position = to;
+                                failures = 0;
                                 skip_until = to - 100_000;
                                 ended = false;
                                 eof = false;
@@ -175,6 +203,7 @@ impl Pipeline {
                     // Hand finished pictures over without blocking: while the
                     // frame queue is full, demuxing (and so sound) carries on.
                     while let Some(frame) = decoded.pop_front() {
+                        position = position.max(frame.pts);
                         match out_tx.try_send(Output::Frame { generation, frame }) {
                             Ok(()) => {
                                 if let Some(t) = seek_at.take() {
@@ -194,8 +223,44 @@ impl Pipeline {
                         if let Err(e) = decoder.send(&p) {
                             // The decoder has reset itself and waits for the next keyframe.
                             log::warn!("{e}");
+                            failures += 1;
+                            last_error = e.to_string();
                         }
+                        let before = decoded.len();
                         decoded.extend(std::iter::from_fn(|| decoder.receive()));
+                        if decoded.len() > before {
+                            failures = 0;
+                            pictured = true;
+                        }
+                        // The GPU cannot decode this stream after all: the CPU
+                        // takes over from the same place.
+                        if failures >= GIVE_UP_AFTER && mode == Mode::Auto {
+                            mode = Mode::Cpu;
+                            failures = 0;
+                            match open(&video, mode) {
+                                Ok(d) => {
+                                    log::warn!("switching to {}", d.name());
+                                    decoder = d;
+                                    if !send(&out_tx, Output::Decoder(decoder.name())) {
+                                        break 'run;
+                                    }
+                                    if let Some(a) = &mut audio {
+                                        a.decoder.reset();
+                                        a.sink.clear();
+                                    }
+                                    audio_from = position;
+                                    skip_until = position - 100_000;
+                                    packets.clear();
+                                    decoded.clear();
+                                    sound = None;
+                                    eof = false;
+                                    if let Err(e) = demux.seek(position) {
+                                        log::warn!("seek failed: {e}");
+                                    }
+                                }
+                                Err(e) => log::warn!("{e}"),
+                            }
+                        }
                         continue;
                     }
                     let backlog = match (packets.front(), packets.back()) {
@@ -213,9 +278,18 @@ impl Pipeline {
                         }
                         if eof && packets.is_empty() {
                             decoder.drain();
+                            let before = decoded.len();
                             decoded.extend(std::iter::from_fn(|| decoder.receive()));
+                            pictured |= decoded.len() > before;
                             if decoded.is_empty() {
                                 ended = true;
+                                pictured |= failures == 0 && position > 0;
+                                if !pictured && !last_error.is_empty() {
+                                    let e = std::mem::take(&mut last_error);
+                                    if !send(&out_tx, Output::Error(e)) {
+                                        break 'run;
+                                    }
+                                }
                                 if !send(&out_tx, Output::End { generation }) {
                                     break 'run;
                                 }
@@ -272,6 +346,13 @@ impl Pipeline {
                             eof = true;
                         }
                     }
+                };
+                // A bug or a damaged file must not leave a frozen picture with no
+                // explanation: report the crash and end.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut run)).is_err() {
+                    let _ = out_tx.send(Output::Error("the decoder crashed on this file".into()));
+                    let _ = out_tx.send(Output::End { generation });
+                    wake();
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -361,6 +442,89 @@ mod tests {
 }
 
 #[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use velo_core::{Error, Packet};
+
+    const CLIP: &str = "/var/tmp/velo-fixtures/h264_high.mp4";
+
+    /// A decoder that rejects every packet.
+    struct Broken;
+
+    impl VideoDecoder for Broken {
+        fn name(&self) -> &'static str {
+            "broken"
+        }
+        fn send(&mut self, _: &Packet) -> velo_core::Result<()> {
+            Err(Error::Decode("broken".into()))
+        }
+        fn receive(&mut self) -> Option<VideoFrame> {
+            None
+        }
+        fn drain(&mut self) {}
+        fn reset(&mut self) {}
+    }
+
+    /// Frames, new decoder names and errors until the end.
+    fn run(open: OpenDecoder) -> Option<(usize, Vec<&'static str>, Vec<String>)> {
+        if !std::path::Path::new(CLIP).exists() {
+            eprintln!("skip: fixture missing");
+            return None;
+        }
+        let p = Pipeline::start_with(CLIP.into(), Mode::Auto, open, |_| None, || {}).unwrap();
+        let (mut frames, mut decoders, mut errors) = (0, Vec::new(), Vec::new());
+        loop {
+            match p.frames.recv_timeout(Duration::from_secs(10)).expect("pipeline stalled") {
+                Output::Frame { .. } => frames += 1,
+                Output::Decoder(d) => decoders.push(d),
+                Output::Error(e) => errors.push(e),
+                Output::End { .. } => return Some((frames, decoders, errors)),
+            }
+        }
+    }
+
+    #[test]
+    fn falls_back_to_the_cpu_when_the_first_decoder_fails() {
+        let open: OpenDecoder = |s, mode| match mode {
+            Mode::Cpu => velo_video::open(s, mode),
+            _ => Ok(Box::new(Broken)),
+        };
+        let Some((frames, decoders, errors)) = run(open) else { return };
+        assert_eq!(frames, 150);
+        assert_eq!(decoders, ["h264/cpu"]);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn reports_a_video_no_decoder_can_show() {
+        let Some((frames, _, errors)) = run(|_, _| Ok(Box::new(Broken))) else { return };
+        assert_eq!(frames, 0);
+        assert_eq!(errors, ["decoder: broken"]);
+    }
+
+    #[test]
+    fn a_crashing_decoder_is_reported_not_left_hanging() {
+        struct Crash;
+        impl VideoDecoder for Crash {
+            fn name(&self) -> &'static str {
+                "crash"
+            }
+            fn send(&mut self, _: &Packet) -> velo_core::Result<()> {
+                panic!("boom")
+            }
+            fn receive(&mut self) -> Option<VideoFrame> {
+                None
+            }
+            fn drain(&mut self) {}
+            fn reset(&mut self) {}
+        }
+        let Some((frames, _, errors)) = run(|_, _| Ok(Box::new(Crash))) else { return };
+        assert_eq!(frames, 0);
+        assert_eq!(errors.len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod trim_tests {
     use super::trim_before;
 
@@ -373,5 +537,194 @@ mod trim_tests {
         assert_eq!(rest[0], 6.0);
         let (all, _) = trim_before(&s, 5000, 2, 1000, 3000);
         assert_eq!(all.len(), 20);
+    }
+}
+
+/// Opens every video under `$VELO_CHECK_DIR` the way the player does, seeks
+/// around and runs to the end. Run with:
+/// `VELO_CHECK_DIR=~/Videos cargo test --release -p velo check_library -- --ignored --nocapture`
+#[cfg(test)]
+mod library_check {
+    use super::*;
+    use std::sync::Mutex;
+
+    static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct Collect;
+
+    impl log::Log for Collect {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= log::Level::Warn
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                WARNINGS.lock().unwrap().push(r.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn videos(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                videos(&p, out);
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| ["mp4", "mkv", "webm", "mov", "m4v"].contains(&e.to_ascii_lowercase().as_str()))
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Up to `want` frames of `generation`; `true` if the end came first.
+    fn take(p: &Pipeline, generation: u64, want: usize) -> Result<(usize, bool), String> {
+        let mut n = 0;
+        while n < want {
+            match p.frames.recv_timeout(Duration::from_secs(20)).map_err(|e| format!("stalled: {e}"))? {
+                Output::Frame { generation: g, .. } if g == generation => n += 1,
+                Output::End { generation: g } if g == generation => return Ok((n, true)),
+                Output::Error(e) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok((n, false))
+    }
+
+    fn check(path: PathBuf) -> Result<(), String> {
+        let p = Pipeline::start(path, velo_video::Mode::Auto, |_| None, || {})?;
+        if take(&p, 0, 60)?.0 == 0 {
+            return Err("no picture at the start".into());
+        }
+        let Some(d) = p.info.duration else { return Err("no duration".into()) };
+        for (i, at) in [d / 4, d / 2, d / 4 * 3].into_iter().enumerate() {
+            p.seek(at);
+            if take(&p, i as u64 + 1, 30)?.0 == 0 {
+                return Err(format!("no picture after seeking to {} s", at / 1_000_000));
+            }
+        }
+        p.seek(d - 2_000_000);
+        match take(&p, 4, 100_000)? {
+            (0, _) => Err("no picture near the end".into()),
+            (_, true) => Ok(()),
+            _ => Err("end never reached".into()),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs VELO_CHECK_DIR"]
+    fn check_library() {
+        let Some(dir) = std::env::var_os("VELO_CHECK_DIR") else { return };
+        let _ = log::set_logger(&Collect);
+        log::set_max_level(log::LevelFilter::Warn);
+        let mut files = Vec::new();
+        videos(dir.as_ref(), &mut files);
+        files.sort();
+        let mut bad = 0;
+        for f in &files {
+            WARNINGS.lock().unwrap().clear();
+            let r = std::panic::catch_unwind(|| check(f.clone())).unwrap_or_else(|_| Err("panic".into()));
+            let w = std::mem::take(&mut *WARNINGS.lock().unwrap());
+            if r.is_err() || !w.is_empty() {
+                bad += 1;
+                println!("BAD {}: {r:?}; {} warnings, first: {:?}", f.display(), w.len(), w.first());
+            }
+        }
+        println!("{} files, {bad} with problems", files.len());
+        assert_eq!(bad, 0);
+    }
+}
+
+/// Damaged files (cut off, or with bytes overwritten) must end or be refused:
+/// no crash, no hang, no runaway memory.
+#[cfg(test)]
+mod damaged_files {
+    use super::*;
+
+    /// Small deterministic generator, so a failure can be reproduced by seed.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+    }
+
+    fn damage(original: &[u8], seed: u64) -> Vec<u8> {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut d = original.to_vec();
+        match seed % 3 {
+            // Cut off, as an unfinished download is.
+            0 => d.truncate(rng.below(d.len())),
+            // Garbage inside the media data.
+            1 => {
+                for _ in 0..50 {
+                    let at = rng.below(d.len());
+                    d[at] = rng.below(256) as u8;
+                }
+            }
+            // Garbage in the headers and the index (both ends of the file).
+            _ => {
+                for _ in 0..8 {
+                    let span = d.len().min(8192);
+                    let at = if rng.below(2) == 0 { rng.below(span) } else { d.len() - 1 - rng.below(span) };
+                    d[at] = rng.below(256) as u8;
+                }
+            }
+        }
+        d
+    }
+
+    /// Plays to the end, seeking once on the way.
+    fn play(path: PathBuf) -> Result<(), String> {
+        let Ok(p) = Pipeline::start(path, Mode::Auto, |_| None, || {}) else { return Ok(()) };
+        let mut generation = 0;
+        let mut frames = 0;
+        loop {
+            match p.frames.recv_timeout(Duration::from_secs(10)).map_err(|e| format!("hung or died: {e}"))? {
+                Output::Frame { generation: g, .. } if g == generation => {
+                    frames += 1;
+                    if frames == 20 && generation == 0 {
+                        p.seek(3_000_000);
+                        generation = 1;
+                    }
+                    if frames > 2000 {
+                        return Err("endless frames".into());
+                    }
+                }
+                Output::End { .. } => return Ok(()),
+                Output::Error(e) if e.contains("crashed") => return Err(e),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn never_crash_or_hang() {
+        let mut bad = Vec::new();
+        for name in ["h264_high.mp4", "h264_high.mkv", "h264_base.mp4", "hevc.mp4", "hevc10.mkv", "vp9.webm", "av1.mkv"] {
+            let Ok(original) = std::fs::read(format!("/var/tmp/velo-fixtures/{name}")) else {
+                eprintln!("skip {name}: fixture missing");
+                continue;
+            };
+            let dir = std::env::temp_dir().join(format!("velo-damaged-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            let seeds: u64 = std::env::var("VELO_DAMAGE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+            for seed in 0..seeds {
+                std::fs::write(&path, damage(&original, seed)).unwrap();
+                let file = path.clone();
+                let r = std::panic::catch_unwind(|| play(file)).unwrap_or_else(|_| Err("panic while opening".into()));
+                if let Err(e) = r {
+                    bad.push(format!("{name} seed {seed}: {e}"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
     }
 }

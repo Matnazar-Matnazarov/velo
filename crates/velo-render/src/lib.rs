@@ -107,6 +107,8 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     planes: Option<Planes>,
+    /// Decoder pictures on screen now or still being drawn by the GPU.
+    held: std::collections::VecDeque<std::sync::Arc<velo_core::DmaBuf>>,
     matrix: Matrix,
     semi_planar: bool,
     video_size: (u32, u32),
@@ -290,6 +292,7 @@ impl Renderer {
             sampler,
             uniforms,
             planes: None,
+            held: Default::default(),
             matrix: yuv_matrix(ColorSpace::Bt709, false, 1.0),
             semi_planar: false,
             video_size: (0, 0),
@@ -458,6 +461,11 @@ impl Renderer {
     /// Uploads a frame; it is shown by the next [`Renderer::draw`].
     pub fn upload(&mut self, f: &VideoFrame) {
         if let Some(d) = &f.gpu {
+            // The shown one, and two before it for draws still in flight.
+            self.held.push_back(d.clone());
+            while self.held.len() > 3 {
+                self.held.pop_front();
+            }
             if let Err(e) = self.upload_dmabuf(f, d) {
                 // Later frames come through the CPU instead.
                 log::warn!("zero-copy disabled: {e}");

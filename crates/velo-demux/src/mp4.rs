@@ -7,14 +7,48 @@ use std::os::unix::fs::FileExt;
 use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 use re_mp4::{Mp4, StsdBoxContent, TrackKind};
 
+/// What is kept per sample. A film several hours long has millions of them, so
+/// this holds only what playback needs (re_mp4's own record is twice as big).
+#[derive(Clone, Copy)]
+struct Sample {
+    offset: u64,
+    /// Decode time in track ticks.
+    dts: i64,
+    size: u32,
+    /// Composition time minus decode time.
+    cts_offset: i32,
+    duration: u32,
+    sync: bool,
+}
+
+impl Sample {
+    fn pts(&self) -> i64 {
+        self.dts + self.cts_offset as i64
+    }
+}
+
+impl From<&re_mp4::Sample> for Sample {
+    fn from(s: &re_mp4::Sample) -> Self {
+        Self {
+            offset: s.offset,
+            dts: s.decode_timestamp,
+            size: s.size.try_into().unwrap_or(u32::MAX),
+            cts_offset: (s.composition_timestamp - s.decode_timestamp).try_into().unwrap_or(0),
+            duration: s.duration.try_into().unwrap_or(0),
+            sync: s.is_sync,
+        }
+    }
+}
+
 struct TrackState {
-    samples: Vec<re_mp4::Sample>,
+    samples: Vec<Sample>,
     timescale: u64,
     cursor: usize,
 }
 
 pub struct Mp4Demuxer {
     file: File,
+    size: u64,
     streams: Vec<StreamInfo>,
     tracks: Vec<TrackState>,
     duration: Option<Micros>,
@@ -171,10 +205,10 @@ impl Mp4Demuxer {
                 language: (lang != "und" && !lang.is_empty()).then_some(lang),
                 default: true,
             });
-            tracks.push(TrackState { samples: track.samples.clone(), timescale: track.timescale, cursor: 0 });
+            tracks.push(TrackState { samples: track.samples.iter().map(Sample::from).collect(), timescale: track.timescale, cursor: 0 });
         }
 
-        Ok(Self { file, streams, tracks, duration, video })
+        Ok(Self { file, size, streams, tracks, duration, video })
     }
 
     fn next_track(&self) -> Option<usize> {
@@ -182,7 +216,7 @@ impl Mp4Demuxer {
         self.tracks
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| t.samples.get(t.cursor).map(|s| (i, us(s.decode_timestamp, t.timescale))))
+            .filter_map(|(i, t)| t.samples.get(t.cursor).map(|s| (i, us(s.dts, t.timescale))))
             .min_by_key(|&(_, dts)| dts)
             .map(|(i, _)| i)
     }
@@ -202,14 +236,18 @@ impl Demuxer for Mp4Demuxer {
         let t = &mut self.tracks[i];
         let s = t.samples[t.cursor];
         t.cursor += 1;
+        // A damaged index can claim any size: check before allocating.
+        if s.offset.saturating_add(s.size as u64) > self.size {
+            return Err(Error::Malformed("mp4: sample past the end of the file".into()));
+        }
         let mut data = vec![0u8; s.size as usize];
         self.file.read_exact_at(&mut data, s.offset)?;
         Ok(Some(Packet {
             stream: i,
-            pts: us(s.composition_timestamp, t.timescale),
-            dts: us(s.decode_timestamp, t.timescale),
+            pts: us(s.pts(), t.timescale),
+            dts: us(s.dts, t.timescale),
             duration: us(s.duration as i64, t.timescale),
-            keyframe: s.is_sync,
+            keyframe: s.sync,
             data,
         }))
     }
@@ -218,7 +256,7 @@ impl Demuxer for Mp4Demuxer {
         let Some(v) = self.video else { return Vec::new() };
         let t = &self.tracks[v];
         let mut k: Vec<Micros> =
-            t.samples.iter().filter(|s| s.is_sync).map(|s| us(s.composition_timestamp, t.timescale)).collect();
+            t.samples.iter().filter(|s| s.sync).map(|s| us(s.pts(), t.timescale)).collect();
         k.sort_unstable();
         k
     }
@@ -233,10 +271,10 @@ impl Demuxer for Mp4Demuxer {
                 let idx = t
                     .samples
                     .iter()
-                    .rposition(|s| s.is_sync && us(s.composition_timestamp, ts) <= to)
+                    .rposition(|s| s.sync && us(s.pts(), ts) <= to)
                     .unwrap_or(0);
                 t.cursor = idx;
-                t.samples.get(idx).map_or(0, |s| us(s.decode_timestamp, ts))
+                t.samples.get(idx).map_or(0, |s| us(s.dts, ts))
             }
             None => to,
         };
@@ -245,13 +283,13 @@ impl Demuxer for Mp4Demuxer {
                 continue;
             }
             let ts = t.timescale;
-            t.cursor = t.samples.partition_point(|s| us(s.decode_timestamp, ts) < start);
+            t.cursor = t.samples.partition_point(|s| us(s.dts, ts) < start);
         }
         Ok(self
             .video
             .and_then(|v| {
                 let t = &self.tracks[v];
-                t.samples.get(t.cursor).map(|s| us(s.composition_timestamp, t.timescale))
+                t.samples.get(t.cursor).map(|s| us(s.pts(), t.timescale))
             })
             .unwrap_or(start))
     }

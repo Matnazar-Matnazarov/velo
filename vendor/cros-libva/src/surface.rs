@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::any::Any;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
@@ -121,7 +123,83 @@ pub struct SurfaceDecodeMBError {
 }
 
 /// An owned VA surface that is tied to a particular `Display`.
+/// velo: surfaces waiting to be decoded into again. Creating and destroying one
+/// per picture costs more than decoding it at 4K.
+#[derive(Debug, Default)]
+pub struct SurfacePool {
+    idle: Mutex<Vec<Idle>>,
+}
+
+#[derive(Debug)]
+struct Idle {
+    id: bindings::VASurfaceID,
+    key: (u32, u32, u32),
+    /// Shared with whoever still reads the picture; free when this is the only one.
+    lease: Arc<()>,
+}
+
+/// More than a decoder and a renderer ever hold at once.
+const MAX_IDLE: usize = 32;
+
+/// How a pooled surface finds its way back.
+struct Pooled {
+    pool: Arc<SurfacePool>,
+    key: (u32, u32, u32),
+    lease: Arc<()>,
+}
+
+impl Display {
+    /// velo: a surface from `pool`, created only if none is free. It goes back
+    /// to the pool when dropped.
+    pub fn pooled_surface(
+        self: &Rc<Self>,
+        pool: &Arc<SurfacePool>,
+        rt_format: u32,
+        va_fourcc: u32,
+        width: u32,
+        height: u32,
+        usage_hint: UsageHint,
+    ) -> Result<Surface<()>, VaError> {
+        let key = (rt_format, width, height);
+        let found = {
+            let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            // The picture size changed: the old surfaces are of no more use.
+            let mut i = 0;
+            while i < idle.len() {
+                if idle[i].key != key && Arc::strong_count(&idle[i].lease) == 1 {
+                    let mut id = idle.swap_remove(i).id;
+                    // Safe because the pool owned this surface and nothing reads it.
+                    unsafe { bindings::vaDestroySurfaces(self.handle(), &mut id, 1) };
+                } else {
+                    i += 1;
+                }
+            }
+            // Oldest first, so a surface rests as long as possible before reuse.
+            idle.iter()
+                .position(|s| s.key == key && Arc::strong_count(&s.lease) == 1)
+                .map(|i| idle.remove(i))
+        };
+        let mut surface = match &found {
+            Some(s) => Surface { display: Rc::clone(self), id: s.id, descriptor: (), width, height, pooled: None },
+            None => Surface::new(
+                Rc::clone(self),
+                rt_format,
+                Some(va_fourcc),
+                width,
+                height,
+                Some(usage_hint),
+                vec![()],
+            )?
+            .remove(0),
+        };
+        let lease = found.map_or_else(|| Arc::new(()), |s| s.lease);
+        surface.pooled = Some(Pooled { pool: Arc::clone(pool), key, lease });
+        Ok(surface)
+    }
+}
+
 pub struct Surface<D: SurfaceMemoryDescriptor> {
+    pooled: Option<Pooled>,
     display: Rc<Display>,
     id: bindings::VASurfaceID,
     descriptor: D,
@@ -239,6 +317,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
                 )
             }) {
                 Ok(()) => surfaces.push(Self {
+                    pooled: None,
                     display: Rc::clone(&display),
                     id: surface_id,
                     descriptor,
@@ -250,6 +329,11 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
         }
 
         Ok(surfaces)
+    }
+
+    /// velo: held by a reader of a pooled surface to keep it from being reused.
+    pub fn lease(&self) -> Option<Arc<()>> {
+        self.pooled.as_ref().map(|p| Arc::clone(&p.lease))
     }
 
     pub(crate) fn display(&self) -> &Rc<Display> {
@@ -432,6 +516,13 @@ impl<D: SurfaceMemoryDescriptor> AsMut<D> for Surface<D> {
 
 impl<D: SurfaceMemoryDescriptor> Drop for Surface<D> {
     fn drop(&mut self) {
+        if let Some(p) = self.pooled.take() {
+            let mut idle = p.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < MAX_IDLE {
+                idle.push(Idle { id: self.id, key: p.key, lease: p.lease });
+                return;
+            }
+        }
         // Safe because `self` represents a valid VASurface.
         unsafe { bindings::vaDestroySurfaces(self.display.handle(), &mut self.id, 1) };
     }

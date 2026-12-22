@@ -131,6 +131,8 @@ pub struct DmaBufPlane {
 #[derive(Debug)]
 pub struct DmaBuf {
     pub planes: Vec<DmaBufPlane>,
+    /// While this lives, the decoder does not draw into the memory again.
+    pub lease: Option<std::sync::Arc<()>>,
 }
 
 /// A decoded picture, in CPU memory or (with `gpu`) in GPU memory.

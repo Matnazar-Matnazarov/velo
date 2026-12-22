@@ -174,10 +174,25 @@ impl Player {
                         break;
                     }
                     Ok(Output::End { .. }) => continue,
+                    Ok(Output::Decoder(_)) => {
+                        self.subtitle = self.subtitle.replace("GPU", "CPU");
+                        continue;
+                    }
                     Ok(Output::Error(e)) => {
                         log::error!("{e}");
-                        self.error = Some(e);
-                        continue;
+                        if self.started {
+                            // Playing already: say so and carry on.
+                            self.osd.flash(Flash::Text(format!("Xato: {e}")));
+                            self.window().request_redraw();
+                            continue;
+                        }
+                        // Nothing to show: go back to the start screen and explain.
+                        let name = self.title.clone();
+                        self.show_welcome(Some(format!("{name} ochilmadi: {e}")));
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return None;
                     }
                     Err(_) => break,
                 }
@@ -1192,6 +1207,7 @@ fn bench(path: PathBuf, mode: velo_video::Mode, seconds: f64) {
             }
             Ok(Output::End { .. }) => break,
             Ok(Output::Error(e)) => println!("error: {e}"),
+            Ok(Output::Decoder(d)) => println!("switched to {d}"),
             Err(_) => {
                 println!("stalled");
                 break;
