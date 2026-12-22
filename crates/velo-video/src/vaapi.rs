@@ -300,6 +300,13 @@ impl Vaapi {
         let mut offset = 0;
         let mut stalls = 0;
         while offset < self.buf.len() {
+            // Zero bytes may pad a NAL unit (`trailing_zero_8bits`, common in
+            // `avcC` parameter sets). cros-codecs skips them to find the next
+            // start code but does not count them as consumed, so skip them
+            // here or every later offset falls short.
+            while self.buf[offset..].starts_with(&[0, 0, 0, 0]) {
+                offset += 1;
+            }
             let info = self.dec.stream_info().map(|i| (i.coded_resolution.clone(), i.format == DecodedFormat::I010));
             let mut alloc = || info.clone().map(|(resolution, ten_bit)| VaFrame { resolution, ten_bit });
             match self.dec.decode(ts, &self.buf[offset..], &mut alloc) {

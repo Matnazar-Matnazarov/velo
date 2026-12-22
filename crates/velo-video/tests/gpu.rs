@@ -70,3 +70,48 @@ fn hevc() { check("hevc.mp4") }
 fn vp9() { check("vp9.webm") }
 #[test]
 fn h264_mkv() { check("h264_high.mkv") }
+
+/// Some muxers store a PPS with a trailing zero byte in `avcC`. It must not
+/// cost any pictures.
+#[test]
+fn h264_with_zero_padded_pps() {
+    let path = Path::new("/var/tmp/velo-fixtures/h264_high.mp4");
+    if !path.exists() {
+        eprintln!("skip: fixture missing");
+        return;
+    }
+    let mut d = velo_demux::open(path).unwrap();
+    let mut s = d.streams().iter().find(|s| s.kind == StreamKind::Video).unwrap().clone();
+    let velo_core::Extradata::Avcc(rec) = &mut s.extradata else { panic!("no avcC") };
+    pad_pps(rec);
+    let mut dec = match velo_video::open(&s, Mode::Gpu) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skip: {e}");
+            return;
+        }
+    };
+    let mut frames = 0;
+    while let Some(p) = d.read_packet().unwrap() {
+        if p.stream == s.index {
+            dec.send(&p).unwrap();
+            frames += std::iter::from_fn(|| dec.receive()).count();
+        }
+    }
+    dec.drain();
+    frames += std::iter::from_fn(|| dec.receive()).count();
+    assert_eq!(frames, 150);
+}
+
+/// Appends one zero byte to the first PPS of an `avcC` record.
+fn pad_pps(rec: &mut Vec<u8>) {
+    let len = |rec: &[u8], at: usize| u16::from_be_bytes([rec[at], rec[at + 1]]) as usize;
+    let mut at = 6;
+    for _ in 0..rec[5] & 0x1f {
+        at += 2 + len(rec, at);
+    }
+    at += 1; // PPS count
+    let n = len(rec, at);
+    rec[at..at + 2].copy_from_slice(&(n as u16 + 1).to_be_bytes());
+    rec.insert(at + 2 + n, 0);
+}
