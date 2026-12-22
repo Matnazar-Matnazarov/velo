@@ -20,3 +20,10 @@ log = "0.4"
 [patch.crates-io]
 cros-libva = { path = "vendor/cros-libva" }
 cros-codecs = { path = "vendor/cros-codecs" }
+
+# Smaller and faster: the decoders cross many crate boundaries. Panics still
+# unwind, which the decode thread relies on to report a crash.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

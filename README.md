@@ -39,6 +39,9 @@ See [the design](docs/design/2026-12-21-velo-design.md).
 
 ## Build and test
 
+Building needs `nasm`: the AV1 decoder (rav1d) uses hand-written assembly,
+without which it is several times slower.
+
 ```sh
 cargo build --release
 cargo test --release --workspace

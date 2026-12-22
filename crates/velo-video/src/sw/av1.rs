@@ -41,10 +41,13 @@ impl Av1Cpu {
             dav1d_default_settings(NonNull::new(s.as_mut_ptr()).expect("not null"));
             s.assume_init()
         };
-        // Frame threads add latency and memory; a few are plenty for playback.
+        // One thread per physical core is as fast as one per logical core here
+        // and burns less CPU; small machines use everything they have.
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        s.n_threads = cores.min(8) as i32;
-        s.max_frame_delay = 2;
+        s.n_threads = (cores / 2).clamp(cores.min(4), 8) as i32;
+        // Pictures decoded in parallel cost memory, so only sizes above 1080p,
+        // which need the speed, get more of them.
+        s.max_frame_delay = if stream.width as u64 * stream.height as u64 > 1920 * 1088 { 4 } else { 2 };
         let mut ctx: Option<Dav1dContext> = None;
         // SAFETY: both pointers are valid for the call.
         ok(unsafe { dav1d_open(Some(NonNull::from(&mut ctx)), Some(NonNull::from(&mut s))) })
