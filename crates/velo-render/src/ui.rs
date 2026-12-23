@@ -251,15 +251,15 @@ impl Painter {
         if self.measure(s, size) <= max_w {
             return self.text(x, y, s, size, color);
         }
-        let mut chars: Vec<char> = s.chars().collect();
-        while !chars.is_empty() {
-            chars.pop();
-            let t: String = chars.iter().collect::<String>() + "…";
-            if self.measure(&t, size) <= max_w {
-                return self.text(x, y, &t, size, color);
-            }
+        // The longest beginning that fits, found by halving.
+        let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+        let cut = |n: usize| format!("{}…", s[..ends[n]].trim_end());
+        let (mut fits, mut too_long) = (0, ends.len());
+        while too_long - fits > 1 {
+            let mid = (fits + too_long) / 2;
+            if self.measure(&cut(mid), size) <= max_w { fits = mid } else { too_long = mid }
         }
-        0.0
+        if fits == 0 { 0.0 } else { self.text(x, y, &cut(fits), size, color) }
     }
 }
 

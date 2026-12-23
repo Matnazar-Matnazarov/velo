@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::BufReader;
 
-use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
+use velo_core::{Chapter, Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 use matroska_demuxer::{Frame, MatroskaFile, TrackType};
 
 pub struct MkvDemuxer {
@@ -33,6 +33,9 @@ fn codec_of(id: &str) -> Codec {
         "A_MPEG/L3" => Codec::Mp3,
         id if id.starts_with("A_AAC") => Codec::Aac,
         id if id.starts_with("A_PCM") => Codec::Pcm,
+        "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::SubRip,
+        "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Codec::Ass,
+        "S_TEXT/WEBVTT" => Codec::WebVtt,
         _ => Codec::Unknown,
     }
 }
@@ -72,6 +75,10 @@ impl MkvDemuxer {
                 .video()
                 .map(|v| (v.pixel_width().get() as u32, v.pixel_height().get() as u32))
                 .unwrap_or_default();
+            let pixel_aspect = t
+                .video()
+                .and_then(|v| Some((v.display_width()?.get() as f64, v.display_height()?.get() as f64)))
+                .map_or(1.0, |d| velo_core::pixel_aspect((width, height), d));
             let (sample_rate, channels) = t
                 .audio()
                 .map(|a| (a.sampling_frequency() as u32, a.channels().get() as u16))
@@ -89,7 +96,10 @@ impl MkvDemuxer {
                 sample_rate,
                 channels,
                 language: t.language().map(str::to_owned),
+                title: t.name().map(str::to_owned),
                 default: t.flag_default(),
+                rotation: 0,
+                pixel_aspect,
             });
             track_map.push((t.track_number().get(), index));
         }
@@ -148,6 +158,22 @@ impl Demuxer for MkvDemuxer {
 
     fn duration(&self) -> Option<Micros> {
         self.duration
+    }
+
+    fn chapters(&self) -> Vec<Chapter> {
+        // Editions are alternative chapter lists; the first is the main one.
+        let atoms = self.file.chapters().and_then(|e| e.first()).map_or(&[][..], |e| e.chapter_atoms());
+        let mut v: Vec<Chapter> = atoms
+            .iter()
+            .map(|a| Chapter {
+                // Chapter times are nanoseconds whatever the timestamp scale.
+                start: (a.time_start() / 1000) as Micros,
+                title: a.displays().first().map(|d| d.string().trim().to_owned()).unwrap_or_default(),
+            })
+            .collect();
+        v.sort_by_key(|c| c.start);
+        v.dedup_by_key(|c| c.start);
+        v
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {

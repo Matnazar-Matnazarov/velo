@@ -59,6 +59,18 @@ fn us(t: i64, timescale: u64) -> Micros {
     (t as i128 * 1_000_000 / timescale.max(1) as i128) as Micros
 }
 
+/// Clockwise turn asked for by a track matrix (`a`, `b` are its first row).
+/// Phones record sideways and rely on this. Only right angles are used.
+fn rotation(a: i32, b: i32) -> u16 {
+    if a.unsigned_abs() >= b.unsigned_abs() {
+        if a < 0 { 180 } else { 0 }
+    } else if b > 0 {
+        90
+    } else {
+        270
+    }
+}
+
 /// AudioSpecificConfig for AAC from the fields re_mp4 exposes.
 fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
     // HE-AAC (SBR, 5) and HE-AACv2 (PS, 29) carry an AAC-LC core; the
@@ -151,6 +163,7 @@ impl Mp4Demuxer {
                 (_, StsdBoxContent::Unknown(f)) if f.value == *b"Opus" => {
                     (StreamKind::Audio, Codec::Opus)
                 }
+                (_, StsdBoxContent::Tx3g(_)) => (StreamKind::Subtitle, Codec::MovText),
                 (Some(TrackKind::Video), _) => (StreamKind::Video, Codec::Unknown),
                 (Some(TrackKind::Audio), _) => (StreamKind::Audio, Codec::Unknown),
                 _ => continue,
@@ -192,18 +205,40 @@ impl Mp4Demuxer {
             }
             let d = us(track.duration as i64, track.timescale);
             duration = Some(duration.map_or(d, |x| x.max(d)));
+            // The sample entry has the picture size; the track header only says
+            // how large to show it.
+            let coded = match content {
+                StsdBoxContent::Avc1(c) => (c.width, c.height),
+                StsdBoxContent::Hev1(c) | StsdBoxContent::Hvc1(c) => (c.width, c.height),
+                StsdBoxContent::Vp08(c) => (c.width, c.height),
+                StsdBoxContent::Vp09(c) => (c.width, c.height),
+                StsdBoxContent::Av01(c) => (c.width, c.height),
+                _ => (0, 0),
+            };
+            let coded = if coded.0 == 0 || coded.1 == 0 { (track.width, track.height) } else { coded };
+            let coded = (coded.0 as u32, coded.1 as u32);
+            let (rotation, pixel_aspect) = if kind == StreamKind::Video {
+                let m = &trak.tkhd.matrix;
+                let shown = (trak.tkhd.width.value() as f64, trak.tkhd.height.value() as f64);
+                (rotation(m.a, m.b), velo_core::pixel_aspect(coded, shown))
+            } else {
+                (0, 1.0)
+            };
             let lang = trak.mdia.mdhd.language.clone();
             streams.push(StreamInfo {
                 index,
                 kind,
                 codec,
                 extradata,
-                width: track.width as u32,
-                height: track.height as u32,
+                width: coded.0,
+                height: coded.1,
                 sample_rate,
                 channels,
                 language: (lang != "und" && !lang.is_empty()).then_some(lang),
+                title: None,
                 default: true,
+                rotation,
+                pixel_aspect,
             });
             tracks.push(TrackState { samples: track.samples.iter().map(Sample::from).collect(), timescale: track.timescale, cursor: 0 });
         }
@@ -292,5 +327,20 @@ impl Demuxer for Mp4Demuxer {
                 t.samples.get(t.cursor).map(|s| us(s.pts(), t.timescale))
             })
             .unwrap_or(start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rotation;
+
+    #[test]
+    fn matrix_to_rotation() {
+        let one = 1 << 16;
+        assert_eq!(rotation(one, 0), 0);
+        assert_eq!(rotation(0, one), 90);
+        assert_eq!(rotation(-one, 0), 180);
+        assert_eq!(rotation(0, -one), 270);
+        assert_eq!(rotation(0, 0), 0);
     }
 }

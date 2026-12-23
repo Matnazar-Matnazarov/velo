@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use velo_core::Micros;
+
+use crate::playlist::Repeat;
 use zbus::object_server::SignalEmitter;
 use zbus::{ObjectPath, OwnedVariant as OwnedValue, Variant as Value};
 use zbus::{connection, interface};
@@ -17,7 +19,7 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const TRACK: &str = "/org/velo/track/0";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     PlayPause,
     Play,
@@ -33,6 +35,9 @@ pub enum Cmd {
     Quit,
     Next,
     Previous,
+    Repeat(Repeat),
+    Shuffle(bool),
+    Open(std::path::PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,11 +50,13 @@ pub struct State {
     pub rate: f64,
     pub title: String,
     pub url: String,
+    pub repeat: Repeat,
+    pub shuffle: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { playing: false, stopped: true, position: 0, length: 0, volume: 1.0, rate: 1.0, title: String::new(), url: String::new() }
+        Self { playing: false, stopped: true, position: 0, length: 0, volume: 1.0, rate: 1.0, title: String::new(), url: String::new(), repeat: Repeat::Next, shuffle: false }
     }
 }
 
@@ -61,6 +68,15 @@ impl State {
             "Playing"
         } else {
             "Paused"
+        }
+    }
+
+    /// MPRIS has no word for "one video, then stop": it shows as no loop.
+    fn loop_status(&self) -> &'static str {
+        match self.repeat {
+            Repeat::Next | Repeat::Stop => "None",
+            Repeat::One => "Track",
+            Repeat::All => "Playlist",
         }
     }
 
@@ -166,7 +182,32 @@ impl Player {
             (self.send)(Cmd::SetPosition(position))
         }
     }
-    fn open_uri(&self, _uri: &str) {}
+    fn open_uri(&self, uri: &str) {
+        if let Some(p) = crate::portal::file_path(uri) {
+            (self.send)(Cmd::Open(p))
+        }
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> &str {
+        self.get().loop_status()
+    }
+    #[zbus(property)]
+    fn set_loop_status(&mut self, s: &str) {
+        (self.send)(Cmd::Repeat(match s {
+            "Track" => Repeat::One,
+            "Playlist" => Repeat::All,
+            _ => Repeat::Next,
+        }))
+    }
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        self.get().shuffle
+    }
+    #[zbus(property)]
+    fn set_shuffle(&mut self, on: bool) {
+        (self.send)(Cmd::Shuffle(on))
+    }
 
     #[zbus(property)]
     fn playback_status(&self) -> String {
@@ -274,6 +315,12 @@ impl Mpris {
         }
         if (s.rate - self.sent.rate).abs() > 1e-6 {
             changed.insert("Rate", Value::from(s.rate));
+        }
+        if s.loop_status() != self.sent.loop_status() {
+            changed.insert("LoopStatus", Value::from(s.loop_status()));
+        }
+        if s.shuffle != self.sent.shuffle {
+            changed.insert("Shuffle", Value::from(s.shuffle));
         }
         if s.title != self.sent.title || s.length != self.sent.length || s.url != self.sent.url {
             changed.insert("Metadata", Value::from(s.metadata()));

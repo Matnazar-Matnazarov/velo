@@ -21,7 +21,20 @@ pub enum Codec {
     Flac,
     Mp3,
     Pcm,
+    /// Text subtitles.
+    SubRip,
+    Ass,
+    WebVtt,
+    /// Timed text in MP4 (tx3g).
+    MovText,
     Unknown,
+}
+
+impl Codec {
+    /// Subtitles whose packets are text this player can show.
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::SubRip | Self::Ass | Self::WebVtt | Self::MovText)
+    }
 }
 
 impl fmt::Display for Codec {
@@ -65,7 +78,39 @@ pub struct StreamInfo {
     pub sample_rate: u32,
     pub channels: u16,
     pub language: Option<String>,
+    /// Name given to the track by whoever made the file.
+    pub title: Option<String>,
     pub default: bool,
+    /// Degrees to turn the picture clockwise for display: 0, 90, 180 or 270.
+    pub rotation: u16,
+    /// Displayed width of a pixel divided by its height (1.0 = square).
+    pub pixel_aspect: f32,
+}
+
+impl StreamInfo {
+    /// Picture size as it should look: pixel shape and rotation applied.
+    pub fn display_size(&self) -> (f64, f64) {
+        let (w, h) = (self.width as f64 * self.pixel_aspect as f64, self.height as f64);
+        if self.rotation % 180 == 90 { (h, w) } else { (w, h) }
+    }
+}
+
+/// A named point in the media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub start: Micros,
+    pub title: String,
+}
+
+/// Pixel shape from the coded size and the intended display size. Tiny
+/// deviations are rounding in the file, not a real difference.
+pub fn pixel_aspect(coded: (u32, u32), display: (f64, f64)) -> f32 {
+    let (w, h) = (coded.0 as f64, coded.1 as f64);
+    if w <= 0.0 || h <= 0.0 || display.0 <= 0.0 || display.1 <= 0.0 {
+        return 1.0;
+    }
+    let a = (display.0 / display.1) / (w / h);
+    if (a - 1.0).abs() < 0.01 || !(0.2..=5.0).contains(&a) { 1.0 } else { a as f32 }
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +236,10 @@ pub trait Demuxer: Send {
     fn keyframes(&self) -> Vec<Micros> {
         Vec::new()
     }
+    /// Chapters in time order (empty when the container has none).
+    fn chapters(&self) -> Vec<Chapter> {
+        Vec::new()
+    }
 }
 
 /// Turns compressed video packets into frames, in presentation order.
@@ -214,5 +263,20 @@ pub trait VideoDecoder {
     /// can be skipped when its picture would not be shown anyway (seeking).
     fn disposable(&self, _packet: &Packet) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_shape() {
+        // PAL DVD shown at 16:9.
+        assert!((pixel_aspect((720, 576), (1024.0, 576.0)) - 1.4222).abs() < 1e-3);
+        assert_eq!(pixel_aspect((1920, 1080), (1920.0, 1080.0)), 1.0);
+        assert_eq!(pixel_aspect((1920, 1088), (1920.0, 1080.0)), 1.0);
+        assert_eq!(pixel_aspect((0, 0), (1.0, 1.0)), 1.0);
+        assert_eq!(pixel_aspect((100, 100), (90_000.0, 1.0)), 1.0);
     }
 }

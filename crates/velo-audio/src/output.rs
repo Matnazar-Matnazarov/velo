@@ -280,6 +280,12 @@ impl AudioOutput {
         self.shared.volume.store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 
+    /// Media time at which the sound queued so far ends.
+    pub fn queued_until(&self) -> Option<Micros> {
+        let ring = self.shared.ring.lock().unwrap_or_else(|e| e.into_inner());
+        ring.head_pts.map(|p| p + self.shared.frames_to_us(ring.samples.len() / self.shared.channels))
+    }
+
     /// Media time now reaching the speakers, once sound has started.
     pub fn position(&self) -> Option<Micros> {
         let c = *self.shared.clock.lock().unwrap_or_else(|e| e.into_inner());

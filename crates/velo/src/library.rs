@@ -175,6 +175,11 @@ pub fn folder(file: &Path) -> Vec<PathBuf> {
 
 /// Index of `file` in `list` (compared after canonicalising).
 pub fn index_of(list: &[PathBuf], file: &Path) -> Option<usize> {
+    // Nearly always the very same path; canonicalising touches the disk once
+    // per entry, which is slow for large folders on network drives.
+    if let Some(i) = list.iter().position(|p| p == file) {
+        return Some(i);
+    }
     let want = std::fs::canonicalize(file).ok()?;
     list.iter().position(|p| std::fs::canonicalize(p).ok().as_deref() == Some(want.as_path()))
 }

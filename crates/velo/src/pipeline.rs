@@ -12,8 +12,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use velo_audio::{AudioDecoder, AudioSink};
-use velo_core::{Micros, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
+use velo_core::{Chapter, Micros, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
 use velo_video::Mode;
+
+use crate::subs::{self, Cue};
 
 /// Frames decoded ahead of the clock. Small on purpose: memory stays low and
 /// a seek never has to wait for a long queue to empty.
@@ -29,6 +31,8 @@ type OpenDecoder = fn(&StreamInfo, Mode) -> velo_core::Result<Box<dyn VideoDecod
 
 pub enum Command {
     Seek(Micros),
+    /// Take sound from another stream; followed by a seek.
+    Audio(usize, Box<AudioDecoder>),
     Stop,
 }
 
@@ -42,7 +46,12 @@ pub enum Output {
 
 pub struct MediaInfo {
     pub video: StreamInfo,
+    /// The audio stream playing at the start.
     pub audio: Option<StreamInfo>,
+    /// Every audio stream, and every subtitle stream that is text.
+    pub audio_tracks: Vec<StreamInfo>,
+    pub subtitle_tracks: Vec<StreamInfo>,
+    pub chapters: Vec<Chapter>,
     pub duration: Option<Micros>,
     pub decoder: &'static str,
     /// Video keyframe times, ascending; empty if the container has no index.
@@ -52,6 +61,9 @@ pub struct MediaInfo {
 pub struct Pipeline {
     cmd: mpsc::Sender<Command>,
     pub frames: Receiver<Output>,
+    /// Subtitles found in the file as it is read: (stream, cue). Apart from
+    /// `frames`, so they never take the place of a picture.
+    pub cues: Receiver<(usize, Cue)>,
     thread: Option<JoinHandle<()>>,
     sink: Option<AudioSink>,
     pub info: MediaInfo,
@@ -87,28 +99,34 @@ impl Pipeline {
         let mut demux = velo_demux::open(&path).map_err(|e| e.to_string())?;
         let streams = demux.streams();
         let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or("no video stream")?;
-        let audio_info = streams
-            .iter()
-            .filter(|s| s.kind == StreamKind::Audio)
-            .find(|s| s.default)
-            .or_else(|| streams.iter().find(|s| s.kind == StreamKind::Audio))
-            .cloned();
+        let audio_tracks: Vec<StreamInfo> = streams.iter().filter(|s| s.kind == StreamKind::Audio).cloned().collect();
+        let subtitle_tracks: Vec<StreamInfo> =
+            streams.iter().filter(|s| s.kind == StreamKind::Subtitle && s.codec.is_text()).cloned().collect();
+        // The default track first, then the others, until one can be decoded.
+        let mut order: Vec<&StreamInfo> = audio_tracks.iter().collect();
+        order.sort_by_key(|s| !s.default);
+        let mut audio_info = order.first().map(|&s| s.clone());
         let mut audio = None;
-        if let Some(a) = &audio_info {
+        for a in order {
             match AudioDecoder::new(a) {
                 Ok(dec) => {
+                    audio_info = Some(a.clone());
                     if let Some(sink) = open_audio(a) {
                         audio = Some(Audio { stream: a.index, decoder: dec, sink });
                     }
+                    break;
                 }
-                Err(e) => log::warn!("audio disabled: {e}"),
+                Err(e) => log::warn!("audio track skipped: {e}"),
             }
         }
+        let text_codecs: Vec<_> = subtitle_tracks.iter().map(|s| (s.index, s.codec)).collect();
         let sink = audio.as_ref().map(|a| a.sink.clone());
         let duration = demux.duration();
         let keyframes = demux.keyframes();
+        let chapters = demux.chapters();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let (cue_tx, cue_rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::sync_channel::<Output>(AHEAD);
         // GPU decoders are bound to the thread that creates them, so the
         // decoder is opened in the decode thread and reports back.
@@ -176,6 +194,14 @@ impl Pipeline {
                         };
                         match cmd {
                             Command::Stop => break 'run,
+                            Command::Audio(stream, new) => {
+                                if let Some(a) = &mut audio {
+                                    a.stream = stream;
+                                    a.decoder = *new;
+                                    a.sink.clear();
+                                }
+                                sound = None;
+                            }
                             Command::Seek(to) => {
                                 generation += 1;
                                 decoder.reset();
@@ -277,6 +303,14 @@ impl Pipeline {
                             continue;
                         }
                         if eof && packets.is_empty() {
+                            // The last sound may wait here for room; a seek or
+                            // stop interrupts it.
+                            if let Some((samples, ch, rate, pts)) = sound.take()
+                                && let Some(a) = &audio
+                            {
+                                let _ = a.sink.push(&samples, ch, rate, pts);
+                                continue;
+                            }
                             decoder.drain();
                             let before = decoded.len();
                             decoded.extend(std::iter::from_fn(|| decoder.receive()));
@@ -338,6 +372,10 @@ impl Pipeline {
                                 if !samples.is_empty() {
                                     sound = Some((samples.to_vec(), ch, rate, pts));
                                 }
+                            } else if let Some(&(_, codec)) = text_codecs.iter().find(|(i, _)| *i == p.stream)
+                                && let Some(cue) = subs::cue_from_packet(codec, &p)
+                            {
+                                let _ = cue_tx.send((p.stream, cue));
                             }
                         }
                         Ok(None) => eof = true,
@@ -357,9 +395,21 @@ impl Pipeline {
             })
             .map_err(|e| e.to_string())?;
         let decoder = ready_rx.recv().map_err(|_| "decode thread died".to_string())??;
-        let info = MediaInfo { video, audio: audio_info, duration, decoder, keyframes };
+        let info = MediaInfo { video, audio: audio_info, audio_tracks, subtitle_tracks, chapters, duration, decoder, keyframes };
 
-        Ok(Self { cmd: cmd_tx, frames: out_rx, thread: Some(thread), sink, info })
+        Ok(Self { cmd: cmd_tx, frames: out_rx, cues: cue_rx, thread: Some(thread), sink, info })
+    }
+
+    /// Switches the sound to `stream` (an `index` from `audio_tracks`). The
+    /// caller seeks afterwards, so both start again from the same place.
+    pub fn set_audio(&self, stream: usize) -> Result<(), String> {
+        let info = self.info.audio_tracks.iter().find(|s| s.index == stream).ok_or("no such track")?;
+        if self.sink.is_none() {
+            return Err("no audio device".into());
+        }
+        let decoder = AudioDecoder::new(info).map_err(|e| e.to_string())?;
+        let _ = self.cmd.send(Command::Audio(stream, Box::new(decoder)));
+        Ok(())
     }
 
     pub fn seek(&self, to: Micros) {
@@ -438,6 +488,34 @@ mod tests {
         let got: Vec<_> = after.iter().copied().filter(|&t| t >= 2_400_000).collect();
         assert_eq!(got, expected);
         assert!(after.len() <= 90);
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    #[test]
+    fn hands_over_subtitles_found_in_the_file() {
+        for (name, tracks) in [("tracks.mkv", 2), ("tracks.mp4", 1)] {
+            let path = PathBuf::from("/var/tmp/velo-fixtures").join(name);
+            if !path.exists() {
+                eprintln!("skip {name}: fixture missing");
+                continue;
+            }
+            let p = Pipeline::start(path, Mode::Cpu, |_| None, || {}).unwrap();
+            assert_eq!(p.info.audio_tracks.len(), 2, "{name}");
+            assert_eq!(p.info.subtitle_tracks.len(), tracks, "{name}");
+            while !matches!(p.frames.recv_timeout(Duration::from_secs(10)).expect("stalled"), Output::End { .. }) {}
+            let first = p.info.subtitle_tracks[0].index;
+            let cues: Vec<_> = p.cues.try_iter().filter(|(i, _)| *i == first).map(|(_, c)| c).collect();
+            let text: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(text, ["Salom dunyo", "Ikkinchi\nqator"], "{name}");
+            assert!((cues[0].start - 500_000).abs() < 2_000 && (cues[0].end - 2_000_000).abs() < 2_000, "{name}");
+            // Without a sound device there is nothing to switch.
+            assert!(p.set_audio(p.info.audio_tracks[1].index).is_err());
+            assert!(p.set_audio(99).is_err());
+        }
     }
 }
 
