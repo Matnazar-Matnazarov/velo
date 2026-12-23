@@ -59,11 +59,13 @@ pub struct Settings {
     pub shuffle: bool,
     /// Percent of the normal subtitle size.
     pub sub_size: u32,
+    /// Dark box behind subtitles instead of an outline.
+    pub sub_box: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100 }
+        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false }
     }
 }
 
@@ -110,6 +112,7 @@ impl Settings {
                     }
                 }
                 "shuffle" => s.shuffle = v == "yes",
+                "sub_box" => s.sub_box = v == "yes",
                 "sub_size" => s.sub_size = v.parse().ok().filter(|n| (50..=300).contains(n)).unwrap_or(s.sub_size),
                 _ => {}
             }
@@ -120,7 +123,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         format!(
             "# velo settings\nseek_short = {}\nseek_long = {}\nseek_mode = {}\nvolume_step = {}\nvolume = {:.2}\n\
-             repeat = {}\nshuffle = {}\nsub_size = {}\n",
+             repeat = {}\nshuffle = {}\nsub_size = {}\nsub_box = {}\n",
             self.seek_short,
             self.seek_long,
             self.seek_mode.key(),
@@ -128,7 +131,8 @@ impl Settings {
             self.volume,
             self.repeat.key(),
             if self.shuffle { "yes" } else { "no" },
-            self.sub_size
+            self.sub_size,
+            if self.sub_box { "yes" } else { "no" }
         )
     }
 
@@ -156,7 +160,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130 };
+        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }
 

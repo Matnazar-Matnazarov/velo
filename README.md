@@ -9,7 +9,8 @@ GPU-rendered UI. No FFmpeg, no GTK/Qt.
 - Playback speed 0.25x-3x with pitch kept, SRT/WebVTT subtitles
 - Folder playlist with repeat (off, all, one, stop at the end), shuffle and a
   list panel; files that cannot be played are passed over
-- A-B loop, frame stepping, chapters, screenshots (PNG in `Pictures/Velo`)
+- A-B loop, frame stepping, chapters, saving the current picture (camera button:
+  PNG in `Pictures/Velo` and on the clipboard)
 - Audio track choice; subtitles from files or inside MKV/MP4, with delay and size
 - Aspect ratio, zoom, rotation (phone videos turn by themselves), brightness,
   contrast, saturation
@@ -49,7 +50,7 @@ See [the design](docs/design/2026-12-21-velo-design.md).
 | Z | aspect: original, fill, stretch, 16:9, 4:3 |
 | Ctrl+wheel, Ctrl+Plus / Minus / 0 | zoom (drag to move the picture) |
 | T | rotate 90° |
-| C | screenshot |
+| C | save the current picture and copy it |
 | I | technical details |
 | F1, ? | all keys |
 | S | settings |

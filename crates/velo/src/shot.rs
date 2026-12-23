@@ -1,10 +1,18 @@
-//! Saves screenshots as PNG in `Pictures/Velo`.
+//! Saves the picture on screen as PNG in `Pictures/Velo` and copies it to the
+//! clipboard.
 
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use velo_core::Micros;
 use velo_render::Shot;
+
+pub struct Saved {
+    pub path: PathBuf,
+    /// It is on the clipboard too.
+    pub copied: bool,
+}
 
 /// The user's picture folder: `XDG_PICTURES_DIR` from `user-dirs.dirs`, else
 /// `~/Pictures`.
@@ -44,14 +52,34 @@ fn write(shot: &Shot, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Puts the image on the clipboard. The helper programs stay behind to hand it
+/// out, so it survives closing the player. `false` when none is installed.
+fn copy(png: &Path) -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let (program, args): (_, &[&str]) = if wayland {
+        ("wl-copy", &["--type", "image/png"])
+    } else {
+        ("xclip", &["-selection", "clipboard", "-t", "image/png"])
+    };
+    let Ok(file) = std::fs::File::open(png) else { return false };
+    match Command::new(program).args(args).stdin(file).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+        Ok(s) => s.success(),
+        Err(e) => {
+            log::debug!("{program}: {e}");
+            false
+        }
+    }
+}
+
 /// Encodes and writes in the background (a 4K PNG takes a while); `done` gets
 /// the file or what went wrong.
-pub fn save(shot: Shot, video: &Path, at: Micros, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
+pub fn save(shot: Shot, video: &Path, at: Micros, done: impl FnOnce(Result<Saved, String>) + Send + 'static) {
     let name = file_name(video, at);
     let spawned = std::thread::Builder::new().name("velo-shot".into()).spawn(move || {
         let r = pictures()
             .ok_or_else(|| "rasmlar papkasi topilmadi".to_string())
-            .and_then(|dir| write(&shot, &dir.join("Velo"), &name).map_err(|e| e.to_string()));
+            .and_then(|dir| write(&shot, &dir.join("Velo"), &name).map_err(|e| e.to_string()))
+            .map(|path| Saved { copied: copy(&path), path });
         done(r)
     });
     if let Err(e) = spawned {

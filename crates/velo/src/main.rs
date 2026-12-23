@@ -81,7 +81,16 @@ enum Wake {
     /// Files picked in the "open" dialog; `true` = each in a new window.
     Opened(Vec<PathBuf>, bool),
     /// A screenshot was written, or why not.
-    Shot(Result<PathBuf, String>),
+    Shot(Result<shot::Saved, String>),
+}
+
+/// `/home/me/x` as `~/x`.
+fn tilde(path: String) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path,
+    }
 }
 
 struct Player {
@@ -824,7 +833,7 @@ impl Player {
         let proxy = self.proxy.clone();
         match self.renderer.as_mut().and_then(Renderer::capture) {
             Some(s) => shot::save(s, &self.path, self.shown_pts, move |r| drop(proxy.send_event(Wake::Shot(r)))),
-            None => self.osd.flash(Flash::Text("Skrinshot olinmadi".into())),
+            None => self.osd.flash(Flash::Text("Kadrni rasmga olib bo\u{2018}lmadi".into())),
         }
     }
 
@@ -1024,6 +1033,7 @@ impl Player {
                         SUB_SIZES.iter().map(|v| v.1.into()).collect(),
                         SUB_SIZES.iter().position(|v| v.0 == s.sub_size),
                     ),
+                    row(Setting::SubBox, "Orqa fon", vec!["Fonsiz".into(), "Qora fon".into()], Some(s.sub_box as usize)),
                     row(
                         Setting::SubDelay,
                         &format!("Kechikish  G H: {:+.1} s", self.subs.delay as f64 / 1e6),
@@ -1045,6 +1055,7 @@ impl Player {
             Setting::SeekMode => self.settings.seek_mode = pick(&SeekMode::ALL, i),
             Setting::VolumeStep => self.settings.volume_step = pick(&VOLUME_STEPS, i),
             Setting::SubSize => self.settings.sub_size = pick(&SUB_SIZES, i).0,
+            Setting::SubBox => self.settings.sub_box = i == 1,
             Setting::Repeat => return self.set_repeat(pick(&Repeat::ALL, i)),
             Setting::Speed => return self.set_speed(pick(&SPEED_CHOICES, i)),
             Setting::Aspect => return self.view.aspect = pick(&ASPECTS, i).1,
@@ -1389,6 +1400,7 @@ impl Player {
             Hit::Repeat => self.set_repeat(self.settings.repeat.cycle()),
             Hit::Shuffle => self.set_shuffle(!self.settings.shuffle),
             Hit::List => self.osd.toggle_list(self.playlist.at(), self.playlist.len()),
+            Hit::Shot => self.screenshot(),
             Hit::Item(i) => {
                 if self.playlist.at() != Some(i)
                     && let Some(p) = self.playlist.items().get(i).cloned()
@@ -1469,6 +1481,7 @@ impl Player {
             chapters: self.pipeline.as_ref().map_or(&[], |p| &p.info.chapters),
             loop_ab: self.loop_ab,
             info: self.info(),
+            caption_box: self.settings.sub_box,
             caption_scale: self.settings.sub_size as f32 / 100.0,
             speed: self.clock.speed(),
             caption: self.subs.at(self.shown_pts),
@@ -1588,8 +1601,13 @@ impl ApplicationHandler<Wake> for Player {
             }
             Wake::Shot(r) => {
                 let text = match r {
-                    Ok(p) => format!("Saqlandi: {}", p.file_name().unwrap_or_default().to_string_lossy()),
-                    Err(e) => format!("Skrinshot saqlanmadi: {e}"),
+                    Ok(s) => {
+                        log::info!("screenshot: {}", s.path.display());
+                        let copied = if s.copied { " va nusxalandi" } else { "" };
+                        let dir = s.path.parent().unwrap_or(&s.path).display().to_string();
+                        format!("Kadr saqlandi{copied}: {}", tilde(dir))
+                    }
+                    Err(e) => format!("Rasm saqlanmadi: {e}"),
                 };
                 self.osd.flash(Flash::Text(text));
             }
