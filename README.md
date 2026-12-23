@@ -7,7 +7,14 @@ GPU-rendered UI. No FFmpeg, no GTK/Qt.
 - H.264, HEVC (8/10-bit), VP8, VP9 on the GPU; H.264 and AV1 (rav1d) on the CPU
 - AAC, Opus, Vorbis, FLAC, MP3; sound card is the master clock
 - Playback speed 0.25x-3x with pitch kept, SRT/WebVTT subtitles
-- Folder playlist, resume where you left off, recent videos on the start screen
+- Folder playlist with repeat (off, all, one, stop at the end), shuffle and a
+  list panel; files that cannot be played are passed over
+- A-B loop, frame stepping, chapters, screenshots (PNG in `Pictures/Velo`)
+- Audio track choice; subtitles from files or inside MKV/MP4, with delay and size
+- Aspect ratio, zoom, rotation (phone videos turn by themselves), brightness,
+  contrast, saturation
+- Resume where you left off, recent videos on the start screen
+- Keeps the screen on while playing, and only then
 - Several windows at once (each its own process), MPRIS (media keys, playerctl)
 
 See [the design](docs/design/2026-12-21-velo-design.md).
@@ -30,7 +37,21 @@ See [the design](docs/design/2026-12-21-velo-design.md).
 | [ / ] , \ | slower / faster, normal speed |
 | 0-9, Home | jump to 0-90 %, start |
 | N / P, PageDown / PageUp | next / previous video in the folder |
-| V | subtitles on / off |
+| R | repeat: next in folder, all, one, stop at the end |
+| X | shuffle |
+| Tab | list of videos |
+| B | A-B loop: set start, set end, clear |
+| , / . | previous / next frame |
+| Ctrl+← / → | previous / next chapter |
+| A | next audio track |
+| V, Shift+V | subtitles on / off, next subtitle track |
+| G / H | subtitles earlier / later |
+| Z | aspect: original, fill, stretch, 16:9, 4:3 |
+| Ctrl+wheel, Ctrl+Plus / Minus / 0 | zoom (drag to move the picture) |
+| T | rotate 90° |
+| C | screenshot |
+| I | technical details |
+| F1, ? | all keys |
 | S | settings |
 | F, double click | fullscreen |
 | Ctrl+O | open (Ctrl+Shift+O: in new windows) |

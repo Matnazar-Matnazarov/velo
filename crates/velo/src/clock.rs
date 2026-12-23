@@ -145,6 +145,11 @@ impl Clock {
         if self.paused { self.resume() } else { self.pause() }
     }
 
+    /// Media time at which the sound queued so far ends.
+    pub fn sound_ends(&self) -> Option<Micros> {
+        self.audio.as_ref().and_then(AudioOutput::queued_until)
+    }
+
     /// Wall-clock instant at which the media reaches `pos` (if playing).
     pub fn instant_of(&mut self, pos: Micros) -> Instant {
         let ahead = ((pos - self.now()).max(0) as f64 / self.speed) as u64;

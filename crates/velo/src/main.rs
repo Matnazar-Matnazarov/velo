@@ -1,22 +1,27 @@
 //! velo — a pure-Rust video player.
 
 mod clock;
+mod inhibit;
 mod library;
 mod mpris;
 mod osd;
 mod pipeline;
-mod settings;
-mod subs;
+mod playlist;
 mod portal;
+mod settings;
+mod shot;
+mod subs;
+mod tracks;
 mod welcome;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use velo_core::{Micros, VideoFrame};
-use velo_render::Renderer;
 use velo_render::ui::Painter;
+use velo_render::{Aspect, Renderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -26,14 +31,36 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use clock::Clock;
-use osd::{Flash, Hit, Osd, View};
+use osd::{Flash, Hit, Osd, Row, Setting, View};
 use pipeline::{Output, Pipeline};
-use settings::{LONG_STEPS, SHORT_STEPS, SeekMode, Settings, VOLUME_STEPS};
+use playlist::{After, Playlist, Repeat};
+use settings::{LONG_STEPS, SHORT_STEPS, SUB_SIZES, SeekMode, Settings, VOLUME_STEPS};
+use tracks::SubTracks;
 
 /// A seek may take this long before Auto mode lands on a keyframe instead.
 const SEEK_BUDGET_MS: f64 = 350.0;
 /// Speeds that [ and ] step through.
 const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+/// The ones offered in the settings panel.
+const SPEED_CHOICES: [f64; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
+const ASPECTS: [(&str, Aspect); 5] = [
+    ("Asl", Aspect::Fit),
+    ("To\u{2018}la", Aspect::Fill),
+    ("Cho\u{2018}zish", Aspect::Stretch),
+    ("16:9", Aspect::Ratio(16.0 / 9.0)),
+    ("4:3", Aspect::Ratio(4.0 / 3.0)),
+];
+/// Picture adjustments offered, in percent.
+const BRIGHTNESS: [i32; 5] = [-20, -10, 0, 10, 20];
+const CONTRAST: [i32; 5] = [80, 90, 100, 115, 130];
+const SATURATION: [i32; 5] = [0, 50, 100, 130, 160];
+/// Subtitle delay changes offered, in milliseconds; 0 resets.
+const DELAYS: [i64; 5] = [-500, -100, 0, 100, 500];
+const ZOOM: std::ops::RangeInclusive<f32> = 0.25..=8.0;
+/// Assumed length of a picture until two have been seen.
+const DEFAULT_FRAME: Micros = 40_000;
+/// Positions are saved this often, so a crash or power cut loses little.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 const SCRUB_EVERY: Duration = Duration::from_millis(90);
 /// Pointer travel (logical px) that turns a press on the video into a window move.
@@ -53,6 +80,8 @@ enum Wake {
     Mpris(mpris::Cmd),
     /// Files picked in the "open" dialog; `true` = each in a new window.
     Opened(Vec<PathBuf>, bool),
+    /// A screenshot was written, or why not.
+    Shot(Result<PathBuf, String>),
 }
 
 struct Player {
@@ -71,7 +100,6 @@ struct Player {
     started: bool,
     ended: bool,
     last_click: Option<Instant>,
-    error: Option<String>,
     osd: Osd,
     painter: Painter,
     press: Option<Press>,
@@ -102,13 +130,83 @@ struct Player {
     recent: library::Recent,
     /// Start screen, while no video is open.
     welcome: Option<welcome::Welcome>,
-    /// Videos in the current file's folder, and where we are in it.
-    playlist: Vec<PathBuf>,
-    playlist_at: Option<usize>,
-    subs: Option<subs::Subtitles>,
-    subs_on: bool,
-    /// Frames shown / skipped as late since the last report (VELO_STATS=1).
-    stats: Option<(u32, u32, Instant)>,
+    /// Videos in the current file's folder, and their names for display.
+    playlist: Playlist,
+    names: Vec<String>,
+    /// Direction and wrapping of the move through the playlist that led to
+    /// this file: if it cannot be played, the move goes on past it.
+    advancing: Option<(isize, bool)>,
+    /// Files in a row that could not be played, and what the last one said.
+    failures: usize,
+    failure: Option<String>,
+    /// The decoder gave up before the first picture.
+    broken: Option<String>,
+    subs: SubTracks,
+    /// Stream index of the audio track playing.
+    audio_track: Option<usize>,
+    /// Loop points: start, and end once it is set.
+    loop_ab: Option<(Micros, Option<Micros>)>,
+    /// Placement and tone of the picture.
+    view: velo_render::View,
+    /// Turn the file itself asks for, in quarters.
+    file_quarters: u8,
+    /// Show one more picture although playback is paused.
+    stepping: bool,
+    /// Pictures were stepped through, so sound has to catch up on resume.
+    stepped: bool,
+    /// The zoomed-in picture is being dragged.
+    panning: bool,
+    /// Length of a picture, and the last one received from the decoder.
+    frame_time: Micros,
+    last_pts: Option<Micros>,
+    /// First picture since the last seek and how many followed it, for the
+    /// frame rate of the file.
+    run: (Micros, u32),
+    /// Everything is decoded; playback is over at this media time.
+    finish_at: Option<Micros>,
+    /// Set while the UI has run out of pictures: only then does the decoder
+    /// need to wake it.
+    hungry: Arc<AtomicBool>,
+    inhibitor: inhibit::Inhibitor,
+    info_on: bool,
+    decoder: &'static str,
+    meter: Meter,
+    saved_at: Instant,
+    /// Log `meter` now and then (VELO_STATS=1).
+    log_stats: bool,
+}
+
+/// Counts pictures shown and skipped as late.
+struct Meter {
+    shown: u32,
+    late: u32,
+    since: Instant,
+    /// Pictures per second over the last full second, late ones in all.
+    fps: f64,
+    late_total: u32,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self { shown: 0, late: 0, since: Instant::now(), fps: 0.0, late_total: 0 }
+    }
+
+    fn late(&mut self) {
+        self.late += 1;
+        self.late_total += 1;
+    }
+
+    /// Counts a picture shown; true when a new second has been measured.
+    fn shown(&mut self) -> bool {
+        self.shown += 1;
+        let t = self.since.elapsed().as_secs_f64();
+        if t < 1.0 {
+            return false;
+        }
+        self.fps = self.shown as f64 / t;
+        (self.shown, self.late, self.since) = (0, 0, Instant::now());
+        true
+    }
 }
 
 impl Player {
@@ -134,6 +232,10 @@ impl Player {
         self.previewed = false;
         self.seek_distance = to - self.keyframe_before(to).unwrap_or(to);
         self.seek_target = Some(to);
+        self.last_pts = None;
+        self.finish_at = None;
+        self.stepping = false;
+        self.stepped = false;
         self.ended = false;
         self.clock.reset_to(to);
         if let Some(m) = &self.mpris {
@@ -141,61 +243,82 @@ impl Player {
         }
     }
 
+    /// The next picture of the current seek, if the decoder has one ready.
+    /// Whatever else it reports is dealt with here, so nothing is missed.
+    fn poll_frame(&mut self) -> Option<VideoFrame> {
+        loop {
+            let frames = &self.pipeline.as_ref()?.frames;
+            let out = match frames.try_recv() {
+                Ok(o) => o,
+                Err(_) => {
+                    // Ask for a wake-up, then look again: a picture may have
+                    // come in before the decoder could see the request.
+                    self.hungry.store(true, Ordering::SeqCst);
+                    frames.try_recv().ok()?
+                }
+            };
+            match out {
+                Output::Frame { generation, frame } if generation == self.generation => {
+                    if let Some(d) = self.last_pts.map(|t| frame.pts - t)
+                        && (1_000..=200_000).contains(&d)
+                    {
+                        self.frame_time = d;
+                    }
+                    self.run = if self.last_pts.is_some() { (self.run.0, self.run.1 + 1) } else { (frame.pts, 0) };
+                    self.last_pts = Some(frame.pts);
+                    return Some(frame);
+                }
+                Output::End { generation } if generation == self.generation => {
+                    // The last picture is still to be seen for its full length
+                    // and the sound in the device buffer to be heard.
+                    let now = self.clock.now();
+                    let picture = self.last_pts.map_or(now, |t| t + self.frame_time);
+                    let end = picture.max(self.clock.sound_ends().unwrap_or(picture));
+                    self.finish_at = Some(end.min(now.max(picture) + 2_000_000));
+                    return None;
+                }
+                Output::Frame { .. } | Output::End { .. } => {}
+                Output::Decoder(d) => {
+                    self.decoder = d;
+                    self.subtitle = self.subtitle.replace("GPU", "CPU");
+                }
+                Output::Error(e) => {
+                    log::error!("{e}");
+                    if !self.started {
+                        self.broken = Some(e);
+                        return None;
+                    }
+                    // Playing already: say so and carry on.
+                    self.osd.flash(Flash::Text(format!("Xato: {e}")));
+                    self.window().request_redraw();
+                }
+            }
+        }
+    }
+
     /// Takes what the decoder has produced and decides what to show.
     /// Returns when the UI should wake up next on its own.
     fn pump(&mut self) -> Option<Instant> {
-        let Some(pipeline) = &self.pipeline else { return None };
+        self.subs.collect(&self.pipeline.as_ref()?.cues);
         loop {
             if self.next.is_none() {
-                match pipeline.frames.try_recv() {
-                    Ok(Output::Frame { generation, frame }) if generation == self.generation => {
-                        if let Some(target) = self.seek_target {
-                            // Accurate seek: decode from the keyframe, show from the target.
-                            // A frame lasting past the target still counts.
-                            if frame.pts + 40_000 <= target {
-                                // While seeks come in quick succession (key held,
-                                // scrubbing) show the keyframe at once, so the
-                                // picture follows the input without waiting.
-                                if self.rapid_seek && !self.previewed {
-                                    self.previewed = true;
-                                    if let Some(r) = &mut self.renderer {
-                                        r.upload(&frame);
-                                    }
-                                    self.window().request_redraw();
-                                }
-                                continue;
-                            }
+                let Some(frame) = self.poll_frame() else { break };
+                // Accurate seek: decode from the keyframe, show from the target.
+                // A frame lasting past the target still counts.
+                if self.seek_target.is_some_and(|target| frame.pts + self.frame_time <= target) {
+                    // While seeks come in quick succession (key held,
+                    // scrubbing) show the keyframe at once, so the
+                    // picture follows the input without waiting.
+                    if self.rapid_seek && !self.previewed {
+                        self.previewed = true;
+                        if let Some(r) = &mut self.renderer {
+                            r.upload(&frame);
                         }
-                        self.next = Some(frame);
+                        self.window().request_redraw();
                     }
-                    Ok(Output::Frame { .. }) => continue,
-                    Ok(Output::End { generation }) if generation == self.generation => {
-                        self.ended = true;
-                        break;
-                    }
-                    Ok(Output::End { .. }) => continue,
-                    Ok(Output::Decoder(_)) => {
-                        self.subtitle = self.subtitle.replace("GPU", "CPU");
-                        continue;
-                    }
-                    Ok(Output::Error(e)) => {
-                        log::error!("{e}");
-                        if self.started {
-                            // Playing already: say so and carry on.
-                            self.osd.flash(Flash::Text(format!("Xato: {e}")));
-                            self.window().request_redraw();
-                            continue;
-                        }
-                        // Nothing to show: go back to the start screen and explain.
-                        let name = self.title.clone();
-                        self.show_welcome(Some(format!("{name} ochilmadi: {e}")));
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
-                        return None;
-                    }
-                    Err(_) => break,
+                    continue;
                 }
+                self.next = Some(frame);
             }
             let Some(frame) = &self.next else { break };
 
@@ -203,12 +326,13 @@ impl Player {
                 // The clock starts with the first picture, so nothing is skipped
                 // while the decoder warms up.
                 self.started = true;
+                self.failures = 0;
                 self.clock.set(frame.pts);
                 self.clock.resume();
             }
             let seeking = self.seek_target.is_some();
             let now = self.clock.now();
-            if frame.pts > now && !seeking {
+            if frame.pts > now && !seeking && !self.stepping {
                 break;
             }
             // Due (or the first frame after a seek, shown even when paused).
@@ -227,37 +351,46 @@ impl Player {
                     }
                 }
             }
+            let stepping = std::mem::take(&mut self.stepping);
+            if stepping {
+                self.clock.set(frame.pts);
+            }
             // If the following frame is due too, this one is late: skip it.
             if !seeking
-                && let Ok(Output::Frame { generation, frame: after }) = pipeline.frames.try_recv()
+                && !stepping
+                && let Some(after) = self.poll_frame()
             {
-                if generation == self.generation {
-                    self.next = Some(after);
-                    if self.next.as_ref().is_some_and(|n| n.pts <= now) {
-                        if let Some(s) = &mut self.stats {
-                            s.1 += 1;
-                        }
-                        continue;
-                    }
+                let late = after.pts <= now;
+                self.next = Some(after);
+                if late {
+                    self.meter.late();
+                    continue;
                 }
             }
             self.shown_pts = frame.pts;
-            if let Some(s) = &mut self.stats {
-                s.0 += 1;
-                if s.2.elapsed() >= Duration::from_secs(5) {
-                    log::info!("stats: {:.1} fps shown, {} late frames skipped", s.0 as f64 / s.2.elapsed().as_secs_f64(), s.1);
-                    *s = (0, 0, Instant::now());
-                }
+            let late = self.meter.late;
+            if self.meter.shown() && self.log_stats {
+                log::info!("stats: {:.1} fps shown, {late} late frames skipped", self.meter.fps);
             }
             if let Some(r) = &mut self.renderer {
                 r.upload(&frame);
             }
             self.window().request_redraw();
-            if seeking {
-                break;
-            }
+            // Go round again: the decoder wakes the UI only after it has been
+            // found empty, so never stop before the next picture is in hand.
         }
 
+        if self.next.is_none()
+            && let Some(end) = self.finish_at
+        {
+            self.stepping = false;
+            if self.seek_target.is_some() || self.clock.now() >= end {
+                self.finish_at = None;
+                self.ended = true;
+            } else if !self.clock.paused() {
+                return Some(self.clock.instant_of(end));
+            }
+        }
         if self.clock.paused() || self.ended {
             return None;
         }
@@ -279,6 +412,9 @@ impl Player {
             self.seek_to(0);
             self.clock.resume();
         } else {
+            if self.stepped {
+                self.seek_to(self.shown_pts);
+            }
             self.clock.toggle();
         }
         self.osd.flash(if self.clock.paused() { Flash::Pause } else { Flash::Play });
@@ -296,7 +432,8 @@ impl Player {
         self.clock = Clock::new();
         self.clock.set_speed(speed);
 
-        let proxy = self.proxy.clone();
+        let (proxy, hungry) = (self.proxy.clone(), self.hungry.clone());
+        hungry.store(true, Ordering::SeqCst);
         let mut audio_out = None;
         let open_audio = |a: &velo_core::StreamInfo| match velo_audio::AudioOutput::open(a.sample_rate) {
             Ok(o) => {
@@ -310,7 +447,9 @@ impl Player {
             }
         };
         let pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
-            let _ = proxy.send_event(Wake::Frames);
+            if hungry.swap(false, Ordering::SeqCst) {
+                let _ = proxy.send_event(Wake::Frames);
+            }
         })?;
         if let Some(o) = audio_out {
             self.clock.attach_audio(o);
@@ -330,19 +469,36 @@ impl Player {
         self.seek_cost = None;
         self.seek_started = None;
         self.rapid_seek = false;
-        self.error = None;
-        self.subs = subs::Subtitles::find_for(&self.path).and_then(|p| subs::Subtitles::load(&p));
-        if let Some(s) = &self.subs {
-            log::info!("subtitles: {} ({} cues)", s.name, s.len());
-        }
-        self.playlist = library::folder(&self.path);
-        self.playlist_at = library::index_of(&self.playlist, &self.path);
+        self.broken = None;
+        self.loop_ab = None;
+        self.frame_time = DEFAULT_FRAME;
+        self.last_pts = None;
+        self.finish_at = None;
+        self.stepping = false;
+        self.stepped = false;
+        self.meter = Meter::new();
+        self.saved_at = Instant::now();
+        self.decoder = pipeline.info.decoder;
+        self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
+        self.subs.open(&self.path, &pipeline.info.subtitle_tracks);
+        // Shape and tone carry over to the next file; the rest is per video.
+        self.file_quarters = (pipeline.info.video.rotation / 90) as u8;
+        self.view = velo_render::View {
+            aspect: self.view.aspect,
+            tone: self.view.tone,
+            quarters: self.file_quarters,
+            pixel_aspect: pipeline.info.video.pixel_aspect,
+            ..Default::default()
+        };
+        self.playlist.open(&self.path);
+        let file_name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.names = self.playlist.items().iter().map(file_name).collect();
 
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let v = &pipeline.info.video;
         let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
         let mut sub = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
-        if let (Some(i), n) = (self.playlist_at, self.playlist.len())
+        if let (Some(i), n) = (self.playlist.at(), self.playlist.len())
             && n > 1
         {
             sub.push_str(&format!("  \u{00b7}  {} / {n}", i + 1));
@@ -366,6 +522,8 @@ impl Player {
     /// Opens `path` here; on failure shows the start screen with the reason.
     fn open_here(&mut self, path: PathBuf) {
         self.remember_position();
+        self.advancing = None;
+        self.failures = 0;
         if let Err(e) = self.start_file(path.clone()) {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             log::warn!("{}: {e}", path.display());
@@ -378,6 +536,10 @@ impl Player {
 
     fn show_welcome(&mut self, error: Option<String>) {
         self.pipeline = None;
+        self.osd.close_panels();
+        if let Some(r) = &mut self.renderer {
+            r.forget_video();
+        }
         self.title.clear();
         self.subtitle.clear();
         let recent = self
@@ -411,7 +573,7 @@ impl Player {
         }
         let (subs, videos): (Vec<_>, Vec<_>) = files
             .into_iter()
-            .partition(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt")));
+            .partition(|p| subs::is_subtitle(p));
         if let Some(sub) = subs.first()
             && self.pipeline.is_some()
         {
@@ -428,14 +590,11 @@ impl Player {
     }
 
     fn load_subtitles(&mut self, path: &std::path::Path) {
-        match subs::Subtitles::load(path) {
-            Some(s) => {
-                self.osd.flash(Flash::Text(format!("Subtitr: {}", s.name)));
-                self.subs = Some(s);
-                self.subs_on = true;
-            }
-            None => self.osd.flash(Flash::Text("Subtitr o\u{2018}qilmadi".into())),
-        }
+        let text = match self.subs.load(path) {
+            Some(name) => format!("Subtitr: {name}"),
+            None => "Subtitr o\u{2018}qilmadi".into(),
+        };
+        self.osd.flash(Flash::Text(text));
     }
 
     fn remember_position(&mut self) {
@@ -455,21 +614,217 @@ impl Player {
         }
     }
 
-    /// Plays the next (`1`) or previous (`-1`) video of the folder.
-    fn step_playlist(&mut self, dir: isize) -> bool {
-        let (Some(i), n) = (self.playlist_at, self.playlist.len()) else { return false };
-        let j = i as isize + dir;
-        if j < 0 || j >= n as isize {
-            self.osd.flash(Flash::Text(if dir > 0 { "Oxirgi video".into() } else { "Birinchi video".into() }));
-            return false;
-        }
-        let next = self.playlist[j as usize].clone();
-        match self.start_file(next) {
-            Ok(()) => true,
-            Err(e) => {
-                self.osd.flash(Flash::Text(format!("Ochilmadi: {e}")));
-                false
+    /// Plays the next (`1`) or previous (`-1`) video, passing over files that
+    /// cannot be opened. Past the last one it wraps when `wrap` is set.
+    fn advance(&mut self, dir: isize, wrap: bool) -> bool {
+        self.remember_position();
+        while self.failures < self.playlist.len().max(1) {
+            let Some(path) = self.playlist.neighbour(dir, wrap) else {
+                if self.pipeline.is_some() {
+                    self.osd.flash(Flash::Text(if dir > 0 { "Oxirgi video".into() } else { "Birinchi video".into() }));
+                    return false;
+                }
+                break;
+            };
+            // Move even if it fails, so the next try is the one after it.
+            self.playlist.open(&path);
+            self.advancing = Some((dir, wrap));
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match self.start_file(path) {
+                Ok(()) => return true,
+                Err(e) => {
+                    log::warn!("{name}: {e}");
+                    self.failures += 1;
+                    self.failure = Some(format!("{name} ochilmadi: {e}"));
+                }
             }
+        }
+        let why = self.failure.take();
+        self.show_welcome(why);
+        false
+    }
+
+    fn step_playlist(&mut self, dir: isize) -> bool {
+        self.failures = 0;
+        let moved = self.advance(dir, self.settings.repeat == Repeat::All);
+        if moved && self.seek_target.is_none() {
+            // Unless resuming already says something.
+            self.osd.flash(Flash::Text(self.title.clone()));
+        }
+        self.osd.poke();
+        moved
+    }
+
+    /// The video has finished.
+    fn on_end(&mut self) {
+        if let Some((a, Some(_))) = self.loop_ab {
+            self.seek_to(a);
+            return;
+        }
+        match self.playlist.after_end(self.settings.repeat) {
+            After::Replay => self.seek_to(0),
+            After::Play(_) => {
+                self.advance(1, self.settings.repeat == Repeat::All);
+            }
+            After::Stop => self.osd.poke(),
+        }
+    }
+
+    /// The file opened but not one picture could be decoded.
+    fn on_broken(&mut self, e: String) {
+        let why = format!("{} ochilmadi: {e}", self.title);
+        self.failures += 1;
+        match self.advancing {
+            Some((dir, wrap)) => {
+                self.failure = Some(why);
+                self.pipeline = None;
+                self.advance(dir, wrap);
+            }
+            None => self.show_welcome(Some(why)),
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn set_repeat(&mut self, r: Repeat) {
+        self.settings.repeat = r;
+        self.settings.save();
+        self.osd.flash(Flash::Text(r.describe().into()));
+        self.osd.poke();
+    }
+
+    fn set_shuffle(&mut self, on: bool) {
+        self.settings.shuffle = on;
+        self.settings.save();
+        self.playlist.set_shuffle(on);
+        self.osd.flash(Flash::Text(if on { "Aralash ijro yoqildi".into() } else { "Aralash ijro o\u{2018}chirildi".into() }));
+        self.osd.poke();
+    }
+
+    /// Sets the loop start, then its end, then clears both.
+    fn mark_loop(&mut self) {
+        let t = self.shown_pts;
+        let (points, text) = match self.loop_ab {
+            None => (Some((t, None)), format!("A: {}", osd::format_time(t))),
+            // Too short to loop, or before A: start again from here.
+            Some((a, None)) if t < a + 200_000 => (Some((t, None)), format!("A: {}", osd::format_time(t))),
+            Some((a, None)) => {
+                (Some((a, Some(t))), format!("A-B takror: {} \u{2013} {}", osd::format_time(a), osd::format_time(t)))
+            }
+            Some(_) => (None, "A-B takror o\u{2018}chirildi".into()),
+        };
+        self.loop_ab = points;
+        self.osd.flash(Flash::Text(text));
+        self.osd.poke();
+        if let Some((a, Some(_))) = points {
+            self.seek_to(a);
+        }
+    }
+
+    /// Shows the next (`1`) or previous (`-1`) picture, paused.
+    fn step_frame(&mut self, dir: i32) {
+        self.clock.pause();
+        if dir > 0 {
+            if !self.ended {
+                self.stepping = true;
+                self.stepped = true;
+            }
+        } else if self.shown_pts > 0 {
+            // Half a picture back lands on the one before.
+            self.seek_to(self.shown_pts - self.frame_time / 2);
+            // No keyframe preview: it would flash an unrelated picture.
+            self.rapid_seek = false;
+            self.stepped = true;
+        }
+        self.osd.poke();
+    }
+
+    fn step_chapter(&mut self, dir: i32) {
+        let Some(p) = &self.pipeline else { return };
+        let chapters = &p.info.chapters;
+        let now = self.seek_target.unwrap_or(self.shown_pts);
+        let to = if dir > 0 {
+            chapters.iter().find(|c| c.start > now + 100_000)
+        } else {
+            // Like music players: first back to the start of this one.
+            chapters.iter().rev().find(|c| c.start < now - 3_000_000)
+        };
+        let text = match (to, chapters.is_empty()) {
+            (_, true) => "Boblar yo\u{2018}q".into(),
+            (None, _) if dir > 0 => "Oxirgi bob".into(),
+            (Some(c), _) if !c.title.is_empty() => c.title.clone(),
+            (c, _) => format!("Bob: {}", osd::format_time(c.map_or(0, |c| c.start))),
+        };
+        let to = to.map(|c| c.start).or((dir < 0 && !chapters.is_empty()).then_some(0));
+        self.osd.flash(Flash::Text(text));
+        self.osd.poke();
+        if let Some(t) = to {
+            self.seek_to(t);
+        }
+    }
+
+    fn set_audio_track(&mut self, stream: usize) {
+        let Some(p) = &self.pipeline else { return };
+        let text = match p.set_audio(stream) {
+            Ok(()) => {
+                let i = p.info.audio_tracks.iter().position(|s| s.index == stream).unwrap_or(0);
+                format!("Audio: {}", tracks::name(&p.info.audio_tracks[i], i))
+            }
+            Err(e) => {
+                self.osd.flash(Flash::Text(format!("Audio: {e}")));
+                return;
+            }
+        };
+        self.audio_track = Some(stream);
+        self.seek_to(self.shown_pts);
+        self.osd.flash(Flash::Text(text));
+    }
+
+    fn cycle_audio(&mut self) {
+        let Some(p) = &self.pipeline else { return };
+        let all = &p.info.audio_tracks;
+        if all.len() < 2 {
+            self.osd.flash(Flash::Text(if all.is_empty() { "Audio yo\u{2018}q".into() } else { "Bitta audio trek bor".into() }));
+            return;
+        }
+        let i = all.iter().position(|s| Some(s.index) == self.audio_track).map_or(0, |i| (i + 1) % all.len());
+        self.set_audio_track(all[i].index);
+    }
+
+    fn set_zoom(&mut self, z: f32) {
+        self.view.zoom = z.clamp(*ZOOM.start(), *ZOOM.end());
+        // Snap to the natural size when passing close to it.
+        if (self.view.zoom - 1.0).abs() < 0.02 {
+            self.view.zoom = 1.0;
+            self.view.pan = (0.0, 0.0);
+        }
+        self.osd.flash(Flash::Text(format!("Masshtab {:.0}%", self.view.zoom * 100.0)));
+    }
+
+    fn cycle_aspect(&mut self) {
+        let i = ASPECTS.iter().position(|a| a.1 == self.view.aspect).unwrap_or(0);
+        let (name, aspect) = ASPECTS[(i + 1) % ASPECTS.len()];
+        self.view.aspect = aspect;
+        self.osd.flash(Flash::Text(format!("Nisbat: {name}")));
+    }
+
+    fn rotate(&mut self) {
+        self.view.quarters = (self.view.quarters + 1) % 4;
+        let turned = (self.view.quarters + 4 - self.file_quarters) % 4;
+        self.osd.flash(Flash::Text(format!("Burish {}\u{00b0}", turned as u32 * 90)));
+    }
+
+    fn delay_subtitles(&mut self, ms: i64) {
+        self.subs.delay = if ms == 0 { 0 } else { self.subs.delay + ms * 1000 };
+        self.osd.flash(Flash::Text(format!("Subtitr kechikishi {:+.1} s", self.subs.delay as f64 / 1e6)));
+    }
+
+    fn screenshot(&mut self) {
+        let proxy = self.proxy.clone();
+        match self.renderer.as_mut().and_then(Renderer::capture) {
+            Some(s) => shot::save(s, &self.path, self.shown_pts, move |r| drop(proxy.send_event(Wake::Shot(r)))),
+            None => self.osd.flash(Flash::Text("Skrinshot olinmadi".into())),
         }
     }
 
@@ -562,16 +917,192 @@ impl Player {
         self.settings.seek_long as Micros * 1_000_000
     }
 
-    fn choose(&mut self, row: u8, i: u8) {
-        let i = i as usize;
-        let s = &mut self.settings;
+    /// Rows of the open settings tab.
+    fn rows(&self) -> Vec<Row> {
+        let secs = |s: &u32| if *s >= 60 && s % 60 == 0 { format!("{}m", s / 60) } else { format!("{s}s") };
+        let row = |id, title: &str, options: Vec<String>, selected| Row { id, title: title.into(), options, selected };
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let percent = |v: &[i32], sign: bool| {
+            v.iter().map(|n| if sign && *n != 0 { format!("{n:+}") } else { format!("{n}") }).collect::<Vec<_>>()
+        };
+        let s = &self.settings;
+        let near = |a: f32, b: i32| (a * 100.0 - b as f32).abs() < 0.5;
+        match self.osd.tab {
+            0 => vec![
+                row(
+                    Setting::Repeat,
+                    "Video tugagach  R",
+                    Repeat::ALL.iter().map(|r| r.label().into()).collect(),
+                    Repeat::ALL.iter().position(|&r| r == s.repeat),
+                ),
+                row(
+                    Setting::Speed,
+                    "Tezlik  [ ]",
+                    SPEED_CHOICES.iter().map(|&v| osd::format_speed(v)).collect(),
+                    SPEED_CHOICES.iter().position(|v| (v - self.clock.speed()).abs() < 1e-3),
+                ),
+                row(
+                    Setting::SeekShort,
+                    "Sakrash  \u{2190} \u{2192}",
+                    SHORT_STEPS.iter().map(secs).collect(),
+                    SHORT_STEPS.iter().position(|&v| v == s.seek_short),
+                ),
+                row(
+                    Setting::SeekLong,
+                    "Uzoq sakrash  Shift / J L",
+                    LONG_STEPS.iter().map(secs).collect(),
+                    LONG_STEPS.iter().position(|&v| v == s.seek_long),
+                ),
+                row(
+                    Setting::SeekMode,
+                    "Sakrash rejimi",
+                    SeekMode::ALL.iter().map(|m| m.label().into()).collect(),
+                    SeekMode::ALL.iter().position(|&m| m == s.seek_mode),
+                ),
+            ],
+            1 => {
+                let tone = self.view.tone;
+                vec![
+                    row(
+                        Setting::Aspect,
+                        "Ekranga joylash  Z",
+                        ASPECTS.iter().map(|a| a.0.into()).collect(),
+                        ASPECTS.iter().position(|a| a.1 == self.view.aspect),
+                    ),
+                    row(
+                        Setting::Rotation,
+                        "Burish  T",
+                        strings(&["0\u{00b0}", "90\u{00b0}", "180\u{00b0}", "270\u{00b0}"]),
+                        Some(((self.view.quarters + 4 - self.file_quarters) % 4) as usize),
+                    ),
+                    row(
+                        Setting::Brightness,
+                        "Yorqinlik",
+                        percent(&BRIGHTNESS, true),
+                        BRIGHTNESS.iter().position(|&v| near(tone.brightness, v)),
+                    ),
+                    row(
+                        Setting::Contrast,
+                        "Kontrast, %",
+                        percent(&CONTRAST, false),
+                        CONTRAST.iter().position(|&v| near(tone.contrast, v)),
+                    ),
+                    row(
+                        Setting::Saturation,
+                        "Rang to\u{2018}yinganligi, %",
+                        percent(&SATURATION, false),
+                        SATURATION.iter().position(|&v| near(tone.saturation, v)),
+                    ),
+                ]
+            }
+            2 => {
+                let all = self.pipeline.as_ref().map_or(&[][..], |p| &p.info.audio_tracks);
+                let mut v = vec![row(
+                    Setting::VolumeStep,
+                    "Ovoz qadami  \u{2191} \u{2193}",
+                    VOLUME_STEPS.iter().map(|v| format!("{v}%")).collect(),
+                    VOLUME_STEPS.iter().position(|&v| v == s.volume_step),
+                )];
+                if !all.is_empty() {
+                    v.push(row(
+                        Setting::AudioTrack,
+                        "Audio trek  A",
+                        all.iter().enumerate().map(|(i, t)| tracks::short_name(t, i)).collect(),
+                        all.iter().position(|t| Some(t.index) == self.audio_track),
+                    ));
+                }
+                v
+            }
+            _ => {
+                let mut names = vec!["O\u{2018}chiq".to_string()];
+                names.extend(self.subs.names());
+                vec![
+                    row(Setting::SubTrack, "Subtitr  V", names, Some(self.subs.selected().map_or(0, |i| i + 1))),
+                    row(
+                        Setting::SubSize,
+                        "Hajmi",
+                        SUB_SIZES.iter().map(|v| v.1.into()).collect(),
+                        SUB_SIZES.iter().position(|v| v.0 == s.sub_size),
+                    ),
+                    row(
+                        Setting::SubDelay,
+                        &format!("Kechikish  G H: {:+.1} s", self.subs.delay as f64 / 1e6),
+                        DELAYS.iter().map(|&d| if d == 0 { "0".into() } else { format!("{:+.1}", d as f64 / 1e3) }).collect(),
+                        (self.subs.delay == 0).then_some(2),
+                    ),
+                ]
+            }
+        }
+    }
+
+    fn choose(&mut self, row: Setting, i: u8) {
+        fn pick<T: Copy>(v: &[T], i: u8) -> T {
+            v[(i as usize).min(v.len() - 1)]
+        }
         match row {
-            0 => s.seek_short = SHORT_STEPS[i.min(SHORT_STEPS.len() - 1)],
-            1 => s.seek_long = LONG_STEPS[i.min(LONG_STEPS.len() - 1)],
-            2 => s.seek_mode = SeekMode::ALL[i.min(SeekMode::ALL.len() - 1)],
-            _ => s.volume_step = VOLUME_STEPS[i.min(VOLUME_STEPS.len() - 1)],
+            Setting::SeekShort => self.settings.seek_short = pick(&SHORT_STEPS, i),
+            Setting::SeekLong => self.settings.seek_long = pick(&LONG_STEPS, i),
+            Setting::SeekMode => self.settings.seek_mode = pick(&SeekMode::ALL, i),
+            Setting::VolumeStep => self.settings.volume_step = pick(&VOLUME_STEPS, i),
+            Setting::SubSize => self.settings.sub_size = pick(&SUB_SIZES, i).0,
+            Setting::Repeat => return self.set_repeat(pick(&Repeat::ALL, i)),
+            Setting::Speed => return self.set_speed(pick(&SPEED_CHOICES, i)),
+            Setting::Aspect => return self.view.aspect = pick(&ASPECTS, i).1,
+            Setting::Rotation => return self.view.quarters = (self.file_quarters + i) % 4,
+            Setting::Brightness => return self.view.tone.brightness = pick(&BRIGHTNESS, i) as f32 / 100.0,
+            Setting::Contrast => return self.view.tone.contrast = pick(&CONTRAST, i) as f32 / 100.0,
+            Setting::Saturation => return self.view.tone.saturation = pick(&SATURATION, i) as f32 / 100.0,
+            Setting::SubDelay => return self.delay_subtitles(pick(&DELAYS, i)),
+            Setting::SubTrack => return self.subs.select((i as usize).checked_sub(1)),
+            Setting::AudioTrack => {
+                let stream = self.pipeline.as_ref().and_then(|p| p.info.audio_tracks.get(i as usize)).map(|s| s.index);
+                if let Some(s) = stream.filter(|&s| Some(s) != self.audio_track) {
+                    self.set_audio_track(s);
+                }
+                return;
+            }
         }
         self.settings.save();
+    }
+
+    /// Technical details for the overlay (key I).
+    fn info(&self) -> Vec<String> {
+        let Some(p) = self.pipeline.as_ref().filter(|_| self.info_on) else { return Vec::new() };
+        let v = &p.info.video;
+        let zero_copy = self.decoder.contains("vaapi") && velo_core::ZERO_COPY.load(Ordering::Relaxed);
+        // Averaged: containers round times, so single steps vary.
+        let frame = match self.last_pts {
+            Some(t) if self.run.1 > 0 && t > self.run.0 => (t - self.run.0) as f64 / self.run.1 as f64,
+            _ => self.frame_time as f64,
+        };
+        let mut lines = vec![
+            format!(
+                "Video: {}\u{00d7}{} {}, {}{}",
+                v.width,
+                v.height,
+                v.codec,
+                self.decoder,
+                if zero_copy { ", zero-copy" } else { "" }
+            ),
+            format!(
+                "Kadrlar: {:.2} fps faylda, {:.1} ekranda, {} kechikkan",
+                1e6 / frame,
+                self.meter.fps,
+                self.meter.late_total
+            ),
+        ];
+        if let Some(a) = p.info.audio_tracks.iter().find(|a| Some(a.index) == self.audio_track) {
+            lines.push(format!("Audio: {} {} Hz, {} kanal", a.codec, a.sample_rate, a.channels));
+        }
+        if let Some(r) = &self.renderer {
+            lines.push(format!("GPU: {}", r.adapter_name()));
+        }
+        let ms = self.shown_pts / 1000;
+        lines.push(format!("Vaqt: {}.{:03}, tezlik {}", osd::format_time(self.shown_pts), ms % 1000, osd::format_speed(self.clock.speed())));
+        if let Some(c) = osd::chapter_at(&p.info.chapters, self.shown_pts) {
+            lines.push(format!("Bob: {}", c.title));
+        }
+        lines
     }
 
     fn volume_step(&self) -> f32 {
@@ -636,6 +1167,9 @@ impl Player {
                 "o" => self.pick_files(self.modifiers.shift_key()),
                 "n" => spawn_window(None),
                 "w" | "q" => event_loop.exit(),
+                "=" | "+" if self.pipeline.is_some() => self.set_zoom(self.view.zoom * 1.1),
+                "-" | "_" if self.pipeline.is_some() => self.set_zoom(self.view.zoom / 1.1),
+                "0" if self.pipeline.is_some() => self.set_zoom(1.0),
                 _ => {}
             }
             return;
@@ -662,6 +1196,10 @@ impl Player {
         }
         match key {
             Key::Named(NamedKey::Space) => self.toggle_pause(),
+            Key::Named(NamedKey::ArrowRight) if ctrl => self.step_chapter(1),
+            Key::Named(NamedKey::ArrowLeft) if ctrl => self.step_chapter(-1),
+            Key::Named(NamedKey::Tab) => self.osd.toggle_list(self.playlist.at(), self.playlist.len()),
+            Key::Named(NamedKey::F1) => self.osd.toggle_help(),
             Key::Named(NamedKey::ArrowRight) if self.modifiers.shift_key() => self.seek_by(self.seek_long()),
             Key::Named(NamedKey::ArrowLeft) if self.modifiers.shift_key() => self.seek_by(-self.seek_long()),
             Key::Named(NamedKey::ArrowRight) => self.seek_by(self.seek_short()),
@@ -678,7 +1216,7 @@ impl Player {
             }
             Key::Named(NamedKey::ArrowUp) => self.volume_by(self.volume_step()),
             Key::Named(NamedKey::ArrowDown) => self.volume_by(-self.volume_step()),
-            Key::Named(NamedKey::Escape) if self.osd.settings_open => self.osd.settings_open = false,
+            Key::Named(NamedKey::Escape) if self.osd.close_panels() => {}
             Key::Named(NamedKey::Escape) if self.window().fullscreen().is_some() => {
                 self.window().set_fullscreen(None)
             }
@@ -689,14 +1227,26 @@ impl Player {
                 "q" | "Q" => event_loop.exit(),
                 "l" | "L" => self.seek_by(self.seek_long()),
                 "j" | "J" => self.seek_by(-self.seek_long()),
-                "s" | "S" => self.osd.settings_open = !self.osd.settings_open,
-                "v" | "V" => {
-                    let text = if self.subs.is_none() {
-                        "Subtitr yo\u{2018}q".to_string()
-                    } else {
-                        self.subs_on = !self.subs_on;
-                        if self.subs_on { "Subtitr yoqildi".into() } else { "Subtitr o\u{2018}chirildi".into() }
-                    };
+                "s" | "S" => self.osd.toggle_settings(),
+                "?" => self.osd.toggle_help(),
+                "r" | "R" => self.set_repeat(self.settings.repeat.cycle()),
+                "x" | "X" => self.set_shuffle(!self.settings.shuffle),
+                "b" | "B" => self.mark_loop(),
+                "." | ">" => self.step_frame(1),
+                "," | "<" => self.step_frame(-1),
+                "c" | "C" => self.screenshot(),
+                "i" | "I" => self.info_on = !self.info_on,
+                "z" | "Z" => self.cycle_aspect(),
+                "t" | "T" => self.rotate(),
+                "a" | "A" => self.cycle_audio(),
+                "g" | "G" => self.delay_subtitles(-100),
+                "h" | "H" => self.delay_subtitles(100),
+                "v" => {
+                    let text = self.subs.toggle();
+                    self.osd.flash(Flash::Text(text));
+                }
+                "V" => {
+                    let text = self.subs.cycle();
                     self.osd.flash(Flash::Text(text));
                 }
                 "n" | "N" => {
@@ -751,6 +1301,23 @@ impl Player {
             self.clock.set_volume(f);
             return;
         }
+        // A zoomed-in picture is dragged around inside the window.
+        if self.view.zoom > 1.0
+            && let Some(p) = &mut self.press
+            && p.hit == Hit::Video
+        {
+            let (dx, dy) = (x - p.at.0, y - p.at.1);
+            if self.panning || (dx * dx + dy * dy).sqrt() > DRAG_SLOP {
+                self.panning = true;
+                p.at = (x, y);
+                self.last_click = None;
+                let (w, h) = self.logical_size();
+                if let Some(r) = &self.renderer {
+                    r.pan(&mut self.view, (2.0 * dx / w, -2.0 * dy / h));
+                }
+            }
+            return;
+        }
         if let Some(p) = &self.press
             && matches!(p.hit, Hit::Video | Hit::TopBar)
             && ((x - p.at.0).powi(2) + (y - p.at.1).powi(2)).sqrt() > DRAG_SLOP
@@ -764,7 +1331,7 @@ impl Player {
         self.osd.hover = self.osd.hit(x, y);
         let icon = match self.edge_at((x, y)) {
             Some(d) => CursorIcon::from(d),
-            None if matches!(self.osd.hover, Hit::Video | Hit::TopBar | Hit::None) => CursorIcon::Default,
+            None if matches!(self.osd.hover, Hit::Video | Hit::TopBar | Hit::Panel | Hit::None) => CursorIcon::Default,
             None => CursorIcon::Pointer,
         };
         self.window().set_cursor(icon);
@@ -794,9 +1361,8 @@ impl Player {
         }
         let hit = self.osd.hit(x, y);
         self.osd.poke();
-        if self.osd.settings_open && matches!(hit, Hit::Video | Hit::TopBar | Hit::None) {
+        if matches!(hit, Hit::Video | Hit::TopBar | Hit::None) && self.osd.close_panels() {
             // A click outside the open panel just closes it.
-            self.osd.settings_open = false;
             return;
         }
         match hit {
@@ -812,7 +1378,24 @@ impl Player {
             Hit::Play => self.toggle_pause(),
             Hit::Back => self.seek_by(-self.seek_short()),
             Hit::Forward => self.seek_by(self.seek_short()),
-            Hit::Gear => self.osd.settings_open = !self.osd.settings_open,
+            Hit::Gear => self.osd.toggle_settings(),
+            Hit::Tab(t) => self.osd.tab = t,
+            Hit::Previous => {
+                self.step_playlist(-1);
+            }
+            Hit::Next => {
+                self.step_playlist(1);
+            }
+            Hit::Repeat => self.set_repeat(self.settings.repeat.cycle()),
+            Hit::Shuffle => self.set_shuffle(!self.settings.shuffle),
+            Hit::List => self.osd.toggle_list(self.playlist.at(), self.playlist.len()),
+            Hit::Item(i) => {
+                if self.playlist.at() != Some(i)
+                    && let Some(p) = self.playlist.items().get(i).cloned()
+                {
+                    self.open_here(p);
+                }
+            }
             Hit::Choice(r, i) => self.choose(r, i),
             Hit::Panel => {}
             Hit::Mute => self.toggle_mute(),
@@ -845,6 +1428,10 @@ impl Player {
             }
         }
         self.osd.adjusting_volume = false;
+        if std::mem::take(&mut self.panning) {
+            self.press = None;
+            return;
+        }
         if std::mem::take(&mut self.swallow_release) {
             return;
         }
@@ -874,9 +1461,17 @@ impl Player {
             fullscreen,
             title: &self.title,
             subtitle: &self.subtitle,
-            settings: &self.settings,
+            rows: if self.osd.settings_open { self.rows() } else { Vec::new() },
+            repeat: self.settings.repeat,
+            shuffle: self.settings.shuffle,
+            list: &self.names,
+            list_at: self.playlist.at(),
+            chapters: self.pipeline.as_ref().map_or(&[], |p| &p.info.chapters),
+            loop_ab: self.loop_ab,
+            info: self.info(),
+            caption_scale: self.settings.sub_size as f32 / 100.0,
             speed: self.clock.speed(),
-            caption: if self.subs_on { self.subs.as_ref().and_then(|s| s.at(self.shown_pts)) } else { None },
+            caption: self.subs.at(self.shown_pts),
         };
         self.osd.paint(&mut self.painter, &view);
     }
@@ -898,7 +1493,10 @@ impl ApplicationHandler<Wake> for Player {
         }
         // Fit the video into 80 % of the screen, keeping its aspect ratio.
         let (mut w, mut h) = match &self.pipeline {
-            Some(p) => (p.info.video.width.max(320) as f64, p.info.video.height.max(180) as f64),
+            Some(p) => {
+                let (w, h) = p.info.video.display_size();
+                (w.max(320.0), h.max(180.0))
+            }
             None => (960.0, 600.0),
         };
         if let Some(m) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) {
@@ -960,6 +1558,8 @@ impl ApplicationHandler<Wake> for Player {
             url: self.url.clone(),
             length: self.pipeline.as_ref().and_then(|p| p.info.duration).unwrap_or(0),
             volume: self.settings.volume as f64,
+            repeat: self.settings.repeat,
+            shuffle: self.settings.shuffle,
             ..Default::default()
         };
         self.mpris = mpris::Mpris::start(move |c| drop(proxy.send_event(Wake::Mpris(c))), initial);
@@ -971,6 +1571,7 @@ impl ApplicationHandler<Wake> for Player {
         }
     }
 
+    // `about_to_wait` follows every batch of events and does the scheduling.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, w: Wake) {
         match w {
             Wake::Mpris(cmd) => {
@@ -985,9 +1586,15 @@ impl ApplicationHandler<Wake> for Player {
                     w.request_redraw();
                 }
             }
+            Wake::Shot(r) => {
+                let text = match r {
+                    Ok(p) => format!("Saqlandi: {}", p.file_name().unwrap_or_default().to_string_lossy()),
+                    Err(e) => format!("Skrinshot saqlanmadi: {e}"),
+                };
+                self.osd.flash(Flash::Text(text));
+            }
             Wake::Frames => {}
         }
-        self.schedule(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -1002,7 +1609,7 @@ impl ApplicationHandler<Wake> for Player {
             WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(path)
-                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt")) =>
+                if subs::is_subtitle(&path) =>
             {
                 self.load_subtitles(&path);
                 self.window().request_redraw();
@@ -1010,6 +1617,9 @@ impl ApplicationHandler<Wake> for Player {
             WindowEvent::DroppedFile(path) => self.open_here(path),
             WindowEvent::RedrawRequested => {
                 self.paint_overlay();
+                if let Some(r) = &mut self.renderer {
+                    r.view = self.view;
+                }
                 let window = self.window.clone().expect("window exists");
                 if let Some(r) = &mut self.renderer
                     && !r.draw(&mut self.painter, || window.pre_present_notify())
@@ -1047,14 +1657,19 @@ impl ApplicationHandler<Wake> for Player {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                if steps != 0.0 {
+                if steps != 0.0 && self.osd.over_list() {
+                    self.osd.scroll_list(if steps > 0.0 { -3 } else { 3 });
+                    self.window().request_redraw();
+                } else if steps != 0.0 && self.pipeline.is_some() && self.modifiers.control_key() {
+                    self.set_zoom(self.view.zoom * 1.1f32.powf(steps.clamp(-3.0, 3.0)));
+                    self.window().request_redraw();
+                } else if steps != 0.0 {
                     self.volume_by(self.volume_step() * steps.clamp(-3.0, 3.0));
                     self.window().request_redraw();
                 }
             }
             _ => {}
         }
-        self.schedule(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1101,6 +1716,9 @@ impl Player {
             Cmd::Previous => {
                 self.step_playlist(-1);
             }
+            Cmd::Repeat(r) => self.set_repeat(r),
+            Cmd::Shuffle(on) => self.set_shuffle(on),
+            Cmd::Open(p) => self.open_here(p),
         }
         self.publish(true);
     }
@@ -1120,6 +1738,8 @@ impl Player {
             rate: self.clock.speed(),
             title: self.title.clone(),
             url: self.url.clone(),
+            repeat: self.settings.repeat,
+            shuffle: self.settings.shuffle,
         };
         if let Some(m) = &mut self.mpris {
             m.update(s);
@@ -1130,18 +1750,44 @@ impl Player {
         let paused_before = self.clock.paused() || self.ended;
         let seeking_before = self.seek_target.is_some();
         let ended_before = self.ended;
+        let shown_before = self.shown_pts;
         let video = self.pump();
-        // At the end of a file, go on with the next one in the folder.
-        if self.ended && !ended_before && self.playlist_at.is_some_and(|i| i + 1 < self.playlist.len()) {
-            self.step_playlist(1);
+        if let Some(e) = self.broken.take() {
+            self.on_broken(e);
+            self.schedule(event_loop);
+            return;
+        }
+        // At the end go on as the repeat mode says; not while the seek bar is
+        // being dragged, which may pass the end by accident.
+        if self.ended && !ended_before && !self.osd.scrubbing {
+            self.on_end();
+            if !self.ended {
+                self.schedule(event_loop);
+                return;
+            }
+        }
+        // Playing across the end of the A-B loop (seeking past it is allowed).
+        if let Some((a, Some(b))) = self.loop_ab
+            && !seeking_before
+            && !self.clock.paused()
+            && shown_before < b
+            && self.shown_pts >= b
+        {
+            self.seek_to(a);
             self.schedule(event_loop);
             return;
         }
         // Publish at once when play state flips or a seek has landed.
-        let landed = seeking_before && self.seek_target.is_none();
+        let landed = (seeking_before && self.seek_target.is_none()) || (self.stepped && self.shown_pts != shown_before);
         self.publish(landed || paused_before != (self.clock.paused() || self.ended));
         let Some(window) = self.window.clone() else { return };
         let paused = self.clock.paused() || self.ended;
+        let playing = !paused && self.pipeline.is_some();
+        self.inhibitor.set(playing);
+        if playing && self.saved_at.elapsed() >= SAVE_EVERY {
+            self.saved_at = Instant::now();
+            self.remember_position();
+        }
         let (redraw, ui) = self.osd.tick(paused, Instant::now());
         if redraw {
             window.request_redraw();
@@ -1178,7 +1824,7 @@ fn spawn_window(file: Option<&std::path::Path>) {
 fn usage() -> ! {
     eprintln!("usage: velo [--cpu | --gpu] [file...]");
     eprintln!("Without a file Velo shows its start screen; extra files open in their own windows.");
-    eprintln!("keys: space/k pause, ←/→ 5 s, j/l 10 s, ↑/↓ or wheel volume, m mute, 0-9 jump, f or double-click fullscreen, q quit");
+    eprintln!("Press F1 in the player for the list of keys.");
     std::process::exit(2);
 }
 
@@ -1268,7 +1914,6 @@ fn main() {
         started: false,
         ended: false,
         last_click: None,
-        error: None,
         osd: Osd::new(),
         painter: Painter::new(),
         press: None,
@@ -1291,12 +1936,33 @@ fn main() {
         positions: library::Positions::load(),
         recent: library::Recent::load(),
         welcome: None,
-        playlist: Vec::new(),
-        playlist_at: None,
-        subs: None,
-        subs_on: true,
-        stats: std::env::var_os("VELO_STATS").map(|_| (0, 0, Instant::now())),
+        playlist: Playlist::default(),
+        names: Vec::new(),
+        advancing: None,
+        failures: 0,
+        failure: None,
+        broken: None,
+        subs: SubTracks::default(),
+        audio_track: None,
+        loop_ab: None,
+        view: velo_render::View::default(),
+        file_quarters: 0,
+        stepping: false,
+        stepped: false,
+        panning: false,
+        frame_time: DEFAULT_FRAME,
+        last_pts: None,
+        run: (0, 0),
+        finish_at: None,
+        hungry: Arc::default(),
+        inhibitor: inhibit::Inhibitor::new(),
+        info_on: false,
+        decoder: "",
+        meter: Meter::new(),
+        saved_at: Instant::now(),
+        log_stats: std::env::var_os("VELO_STATS").is_some(),
     };
+    player.playlist.set_shuffle(player.settings.shuffle);
     if let Err(e) = event_loop.run_app(&mut player) {
         eprintln!("velo: {e}");
         std::process::exit(1);
@@ -1307,8 +1973,5 @@ fn main() {
     if (player.clock.volume() - player.settings.volume).abs() > 0.001 {
         player.settings.volume = player.clock.volume();
         player.settings.save();
-    }
-    if player.error.is_some() {
-        std::process::exit(1);
     }
 }

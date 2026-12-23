@@ -1,8 +1,9 @@
-//! External text subtitles: SubRip (.srt) and WebVTT (.vtt).
+//! Text subtitles: SubRip (.srt) and WebVTT (.vtt) files next to the video,
+//! and the text tracks inside Matroska and MP4 files.
 
 use std::path::{Path, PathBuf};
 
-use velo_core::Micros;
+use velo_core::{Codec, Micros, Packet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
@@ -49,7 +50,51 @@ fn clean(line: &str) -> String {
     out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").trim().to_string()
 }
 
+/// Shown this long when the file does not say.
+const DEFAULT_CUE: Micros = 3_000_000;
+
+/// Text of a subtitle packet from inside a video file.
+pub fn cue_from_packet(codec: Codec, p: &Packet) -> Option<Cue> {
+    let body = match codec {
+        // Two bytes of length, the text, then styling.
+        Codec::MovText => {
+            let n = u16::from_be_bytes([*p.data.first()?, *p.data.get(1)?]) as usize;
+            p.data.get(2..2 + n)?
+        }
+        _ => &p.data,
+    };
+    let text = String::from_utf8_lossy(body);
+    let text = match codec {
+        // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Codec::Ass => text.splitn(9, ',').nth(8)?.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " "),
+        _ => text.into_owned(),
+    };
+    let lines: Vec<String> = text.trim_end_matches('\0').lines().map(clean).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let duration = if p.duration > 0 { p.duration } else { DEFAULT_CUE };
+    Some(Cue { start: p.pts, end: p.pts + duration, text: lines.join("\n") })
+}
+
+pub fn is_subtitle(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt"))
+}
+
 impl Subtitles {
+    pub fn named(name: String) -> Self {
+        Self { cues: Vec::new(), name }
+    }
+
+    /// Adds a cue read from the video. Cues come again after a seek back;
+    /// ones already known are ignored.
+    pub fn add(&mut self, cue: Cue) {
+        let i = self.cues.partition_point(|c| c.start < cue.start);
+        if !self.cues[i..].iter().take_while(|c| c.start == cue.start).any(|c| c.text == cue.text) {
+            self.cues.insert(i, cue);
+        }
+    }
+
     pub fn parse(text: &str) -> Self {
         let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
         let mut cues = Vec::new();
@@ -95,20 +140,23 @@ impl Subtitles {
 
     /// Subtitle files next to `video`: same stem, optionally with a language
     /// tag (`film.uz.srt`). Exact-stem matches come first.
-    pub fn find_for(video: &Path) -> Option<PathBuf> {
-        let dir = video.parent()?;
-        let stem = video.file_stem()?.to_string_lossy().into_owned();
-        let mut found: Vec<PathBuf> = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
-            .ok()?
+    pub fn find_for(video: &Path) -> Vec<PathBuf> {
+        let (Some(dir), Some(stem)) = (video.parent(), video.file_stem()) else { return Vec::new() };
+        let stem = stem.to_string_lossy();
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                matches!(ext.as_deref(), Some("srt" | "vtt")) && name.starts_with(&stem)
+                let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // "ep1" must not pick up "ep10.srt".
+                let rest = name.strip_prefix(stem.as_ref());
+                is_subtitle(p) && rest.is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric()))
             })
             .collect();
-        found.sort_by_key(|p| p.file_stem().map(|s| s.len()).unwrap_or(0));
-        found.into_iter().next()
+        found.sort_by_cached_key(|p| (p.as_os_str().len(), p.clone()));
+        found
     }
 
     /// Text shown at `t`, if any.
@@ -137,6 +185,48 @@ mod tests {
         assert_eq!(s.at(2_600_000), None);
         assert_eq!(s.at(3_000_000), Some("Ikkinchi\nqator"));
         assert_eq!(s.at(0), None);
+    }
+
+    fn packet(data: &[u8]) -> Packet {
+        Packet { stream: 2, pts: 1_000_000, dts: 0, duration: 2_000_000, keyframe: true, data: data.to_vec() }
+    }
+
+    #[test]
+    fn reads_cues_from_packets() {
+        let ass = cue_from_packet(Codec::Ass, &packet(b"3,0,Default,,0,0,0,,{\\i1}Salom, dunyo\\Nikki")).unwrap();
+        assert_eq!(ass.text, "Salom, dunyo\nikki");
+        assert_eq!((ass.start, ass.end), (1_000_000, 3_000_000));
+        let mov = cue_from_packet(Codec::MovText, &packet(b"\x00\x05Salom\x00\x00\x00\x0cstyl")).unwrap();
+        assert_eq!(mov.text, "Salom");
+        // Empty (MP4 marks gaps this way) and cut-off packets.
+        assert_eq!(cue_from_packet(Codec::MovText, &packet(b"\x00\x00")), None);
+        assert_eq!(cue_from_packet(Codec::MovText, &packet(b"\x00\x09Sa")), None);
+        assert_eq!(cue_from_packet(Codec::Ass, &packet(b"3,0,Default")), None);
+    }
+
+    #[test]
+    fn cues_seen_again_after_a_seek_are_not_doubled() {
+        let mut s = Subtitles::named("t".into());
+        let cue = |start, text: &str| Cue { start, end: start + 10, text: text.into() };
+        for c in [cue(50, "b"), cue(10, "a"), cue(50, "b"), cue(50, "c"), cue(10, "a")] {
+            s.add(c);
+        }
+        assert_eq!(s.cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn finds_files_of_this_video_only() {
+        let dir = std::env::temp_dir().join(format!("velo-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["ep1.mp4", "ep1.uz.srt", "ep1.srt", "ep10.srt", "ep1.txt", "ep1_en.VTT"] {
+            std::fs::write(dir.join(n), "").unwrap();
+        }
+        let names: Vec<_> = Subtitles::find_for(&dir.join("ep1.mp4"))
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["ep1.srt", "ep1.uz.srt", "ep1_en.VTT"]);
     }
 
     #[test]

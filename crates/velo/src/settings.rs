@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use crate::playlist::Repeat;
+
 /// How seeks by keyboard land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekMode {
@@ -39,6 +41,8 @@ impl SeekMode {
 pub const SHORT_STEPS: [u32; 5] = [3, 5, 10, 15, 30];
 pub const LONG_STEPS: [u32; 5] = [10, 30, 60, 120, 300];
 pub const VOLUME_STEPS: [u32; 3] = [2, 5, 10];
+/// Subtitle size in percent of the normal one, with its name.
+pub const SUB_SIZES: [(u32, &str); 4] = [(75, "Kichik"), (100, "O\u{2018}rta"), (130, "Katta"), (170, "Ulkan")];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -51,11 +55,15 @@ pub struct Settings {
     pub volume_step: u32,
     /// Last volume, restored on start (1.0 = 100 %).
     pub volume: f32,
+    pub repeat: Repeat,
+    pub shuffle: bool,
+    /// Percent of the normal subtitle size.
+    pub sub_size: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0 }
+        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100 }
     }
 }
 
@@ -96,6 +104,13 @@ impl Settings {
                 "volume" => {
                     s.volume = v.parse().ok().filter(|f: &f32| f.is_finite() && (0.0..=1.5).contains(f)).unwrap_or(s.volume)
                 }
+                "repeat" => {
+                    if let Some(r) = Repeat::ALL.into_iter().find(|r| r.key() == v) {
+                        s.repeat = r;
+                    }
+                }
+                "shuffle" => s.shuffle = v == "yes",
+                "sub_size" => s.sub_size = v.parse().ok().filter(|n| (50..=300).contains(n)).unwrap_or(s.sub_size),
                 _ => {}
             }
         }
@@ -104,12 +119,16 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "# velo settings\nseek_short = {}\nseek_long = {}\nseek_mode = {}\nvolume_step = {}\nvolume = {:.2}\n",
+            "# velo settings\nseek_short = {}\nseek_long = {}\nseek_mode = {}\nvolume_step = {}\nvolume = {:.2}\n\
+             repeat = {}\nshuffle = {}\nsub_size = {}\n",
             self.seek_short,
             self.seek_long,
             self.seek_mode.key(),
             self.volume_step,
-            self.volume
+            self.volume,
+            self.repeat.key(),
+            if self.shuffle { "yes" } else { "no" },
+            self.sub_size
         )
     }
 
@@ -137,16 +156,18 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75 };
+        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130 };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }
 
     #[test]
     fn bad_values_fall_back_to_defaults() {
-        let s = Settings::parse("seek_short = -3\nseek_mode = warp\nvolume = 9\nnonsense\nseek_long = 15s\n");
+        let s = Settings::parse("seek_short = -3\nseek_mode = warp\nvolume = 9\nnonsense\nrepeat = twice\nsub_size = 9000\nseek_long = 15s\n");
         assert_eq!(s.seek_short, 5);
         assert_eq!(s.seek_mode, SeekMode::Auto);
         assert_eq!(s.volume, 1.0);
+        assert_eq!(s.repeat, Repeat::Next);
+        assert_eq!(s.sub_size, 100);
         assert_eq!(s.seek_long, 15);
     }
 }

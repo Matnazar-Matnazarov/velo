@@ -6,10 +6,13 @@
 //! new frame or a resize, never on a timer.
 
 pub mod ui;
+mod view;
 
 use std::borrow::Cow;
 
 use velo_core::{ColorSpace, PixelFormat, VideoFrame};
+
+pub use view::{Aspect, Tone, View};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
@@ -24,12 +27,16 @@ pub enum RenderError {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
-    /// Rows of the YCbCr -> RGB matrix (xyz used).
+    /// Rows of the YCbCr -> RGB matrix (xyz) and a constant to add (w).
     rows: [[f32; 4]; 3],
     /// Added to (Y, Cb, Cr) before the matrix.
     offset: [f32; 4],
-    /// Quad scale in clip space (letterbox); zw unused.
+    /// Quad scale in clip space (letterbox), semi-planar flag, unused.
     scale: [f32; 4],
+    /// Quad centre in clip space; zw unused.
+    shift: [f32; 4],
+    /// 2x2 matrix (row by row) turning screen into texture coordinates.
+    turn: [f32; 4],
 }
 
 type Matrix = ([[f32; 4]; 3], [f32; 4]);
@@ -57,7 +64,7 @@ fn yuv_matrix(color: ColorSpace, full_range: bool, unorm_max: f32) -> Matrix {
 }
 
 const SHADER: &str = r#"
-struct U { rows: array<vec4<f32>, 3>, offset: vec4<f32>, scale: vec4<f32> };
+struct U { rows: array<vec4<f32>, 3>, offset: vec4<f32>, scale: vec4<f32>, shift: vec4<f32>, turn: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var ty: texture_2d<f32>;
 @group(0) @binding(2) var tu: texture_2d<f32>;
@@ -70,8 +77,9 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 fn vs(@builtin(vertex_index) i: u32) -> V {
     let p = vec2<f32>(f32(i & 1u), f32(i >> 1u));
     var o: V;
-    o.pos = vec4<f32>((p * 2.0 - 1.0) * u.scale.xy, 0.0, 1.0);
-    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    o.pos = vec4<f32>((p * 2.0 - 1.0) * u.scale.xy + u.shift.xy, 0.0, 1.0);
+    let q = vec2<f32>(p.x - 0.5, 0.5 - p.y);
+    o.uv = vec2<f32>(dot(u.turn.xy, q), dot(u.turn.zw, q)) + 0.5;
     return o;
 }
 
@@ -83,7 +91,8 @@ fn fs(i: V) -> @location(0) vec4<f32> {
     // scale.z = 1: semi-planar (U and V interleaved in one texture).
     let uv = select(vec2<f32>(c.r, v), c, u.scale.z > 0.5);
     let yuv = vec3<f32>(y, uv) + u.offset.xyz;
-    let rgb = vec3<f32>(dot(u.rows[0].xyz, yuv), dot(u.rows[1].xyz, yuv), dot(u.rows[2].xyz, yuv));
+    let c1 = vec4<f32>(yuv, 1.0);
+    let rgb = vec3<f32>(dot(u.rows[0], c1), dot(u.rows[1], c1), dot(u.rows[2], c1));
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
@@ -97,6 +106,39 @@ struct Planes {
     bind: wgpu::BindGroup,
 }
 
+/// Window formats in order of preference. Ten bits per channel show 10-bit
+/// video without banding and are as small as eight; the 16-bit float format
+/// some drivers list first takes twice the memory and bandwidth.
+fn pick_format(offered: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat as T;
+    [T::Rgb10a2Unorm, T::Bgra8Unorm, T::Rgba8Unorm]
+        .into_iter()
+        .find(|f| offered.contains(f))
+        .or_else(|| offered.iter().copied().find(|f| !f.has_srgb_suffix()))
+        .or_else(|| offered.first().copied())
+}
+
+/// How to turn a four-byte pixel of the window's format into 8-bit RGB.
+fn to_rgb8(format: wgpu::TextureFormat) -> Option<fn([u8; 4]) -> [u8; 3]> {
+    use wgpu::TextureFormat as T;
+    Some(match format.remove_srgb_suffix() {
+        T::Bgra8Unorm => |p| [p[2], p[1], p[0]],
+        T::Rgba8Unorm => |p| [p[0], p[1], p[2]],
+        T::Rgb10a2Unorm => |p| {
+            let v = u32::from_le_bytes(p);
+            [v, v >> 10, v >> 20].map(|c| (((c & 0x3ff) * 255 + 511) / 1023) as u8)
+        },
+        _ => return None,
+    })
+}
+
+/// A picture read back from the GPU, tightly packed 8-bit RGB.
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -107,6 +149,8 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     planes: Option<Planes>,
+    /// How the picture is placed and coloured.
+    pub view: View,
     /// Decoder pictures on screen now or still being drawn by the GPU.
     held: std::collections::VecDeque<std::sync::Arc<velo_core::DmaBuf>>,
     matrix: Matrix,
@@ -175,7 +219,8 @@ impl Renderer {
 
         let caps = surface.get_capabilities(&adapter);
         // Video samples are already gamma-encoded: an sRGB surface would encode them twice.
-        let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
+        log::debug!("surface formats: {:?}", caps.formats);
+        let format = pick_format(&caps.formats).ok_or_else(|| RenderError::Surface("no formats".into()))?;
         let mut config = surface
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or_else(|| RenderError::Surface("surface not supported by adapter".into()))?;
@@ -292,6 +337,7 @@ impl Renderer {
             sampler,
             uniforms,
             planes: None,
+            view: View::default(),
             held: Default::default(),
             matrix: yuv_matrix(ColorSpace::Bt709, false, 1.0),
             semi_planar: false,
@@ -454,6 +500,9 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
+        // Not worth caching per surface: Mesa ties every imported buffer that is
+        // alive to each draw, so drawing would wait for pictures still being
+        // decoded (measured: twice the GPU time, no less CPU).
         self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: true, textures: [y, uv, dummy], bind });
         Ok(())
     }
@@ -510,13 +559,110 @@ impl Renderer {
     }
 
     fn write_uniforms(&self) {
-        let (vw, vh) = (self.video_size.0.max(1) as f32, self.video_size.1.max(1) as f32);
-        let (sw, sh) = (self.config.width as f32, self.config.height as f32);
-        let (va, sa) = (vw / vh, sw / sh);
+        self.write_uniforms_for(&self.view, (self.config.width, self.config.height));
+    }
+
+    fn write_uniforms_for(&self, view: &View, target: (u32, u32)) {
+        let place = view.place(self.video_size, target);
         let mode = if self.semi_planar { 1.0 } else { 0.0 };
-        let scale = if va > sa { [1.0, sa / va, mode, 0.0] } else { [va / sa, 1.0, mode, 0.0] };
         let (rows, offset) = self.matrix;
-        self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&Uniforms { rows, offset, scale }));
+        self.queue.write_buffer(
+            &self.uniforms,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                rows: view.tone.apply(rows),
+                offset,
+                scale: [place.scale.0, place.scale.1, mode, 0.0],
+                shift: [place.shift.0, place.shift.1, 0.0, 0.0],
+                turn: view.turn(),
+            }),
+        );
+    }
+
+    /// Moves a zoomed-in picture by a fraction of the window's half-size.
+    pub fn pan(&self, view: &mut View, d: (f32, f32)) {
+        view.pan_by(d, self.video_size, (self.config.width, self.config.height));
+    }
+
+    /// Forgets the picture (the video was closed), which frees its memory.
+    pub fn forget_video(&mut self) {
+        self.planes = None;
+        self.held.clear();
+    }
+
+    /// Reads the current picture back at its full size, without controls,
+    /// zoom or black bars. `None` when there is no picture or the GPU fails.
+    pub fn capture(&mut self) -> Option<Shot> {
+        let planes = self.planes.as_ref()?;
+        let max = self.device.limits().max_texture_dimension_2d;
+        let whole = View { zoom: 1.0, pan: (0.0, 0.0), aspect: Aspect::Fit, ..self.view };
+        let (width, height) = whole.shown_size(self.video_size);
+        let (width, height) = ((width.round() as u32).clamp(1, max), (height.round() as u32).clamp(1, max));
+        self.write_uniforms_for(&View { aspect: Aspect::Stretch, ..whole }, (width, height));
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let Some(to_rgb) = to_rgb8(self.config.format) else {
+            log::warn!("capture: {:?} is not supported", self.config.format);
+            return None;
+        };
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture"),
+            size: row as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("capture"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &planes.bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+            },
+            size,
+        );
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| drop(tx.send(r)));
+        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::warn!("capture: {e}");
+            return None;
+        }
+        rx.recv().ok()?.ok()?;
+        let data = buffer.get_mapped_range(..).ok()?;
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+        for line in data.chunks_exact(row as usize) {
+            for p in line[..width as usize * 4].chunks_exact(4) {
+                rgb.extend_from_slice(&to_rgb([p[0], p[1], p[2], p[3]]));
+            }
+        }
+        Some(Shot { width, height, rgb })
     }
 
     /// Draws the current frame (or black) with `overlay` on top. `pre_present`
@@ -571,6 +717,17 @@ mod tests {
     fn apply(m: &Matrix, y: f32, u: f32, v: f32) -> [f32; 3] {
         let s = [y + m.1[0], u + m.1[1], v + m.1[2]];
         m.0.map(|r| r[0] * s[0] + r[1] * s[1] + r[2] * s[2])
+    }
+
+    #[test]
+    fn small_formats_are_preferred() {
+        use wgpu::TextureFormat as T;
+        assert_eq!(pick_format(&[T::Rgba16Float, T::Bgra8UnormSrgb, T::Bgra8Unorm, T::Rgb10a2Unorm]), Some(T::Rgb10a2Unorm));
+        assert_eq!(pick_format(&[T::Bgra8UnormSrgb, T::Bgra8Unorm]), Some(T::Bgra8Unorm));
+        assert_eq!(pick_format(&[T::Rgba16Float]), Some(T::Rgba16Float));
+        assert_eq!(pick_format(&[]), None);
+        let ten = to_rgb8(T::Rgb10a2Unorm).unwrap();
+        assert_eq!(ten((1023u32 | 512 << 10 | 3 << 30).to_le_bytes()), [255, 128, 0]);
     }
 
     #[test]
