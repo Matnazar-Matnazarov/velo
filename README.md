@@ -72,7 +72,7 @@ from the Store, which many computers already have.
 
 ### From source
 
-Needs Rust 1.92 or newer and `nasm`; on Linux also `clang`, `libva`, `libgbm` and `alsa-lib` with their headers
+Needs Rust 1.95 or newer and `nasm`; on Linux also `clang`, `libva`, `libgbm` and `alsa-lib` with their headers
 ([the packages](CONTRIBUTING.md#building)).
 
 ```sh
@@ -111,9 +111,13 @@ Also:
 | AV1 | CPU | GPU with the extension, CPU |
 
 **Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`).<br>
-**Audio:** AAC, Opus, Vorbis, FLAC, MP3, MP2.
+**Audio:** AAC and HE-AAC, AC-3, E-AC-3, DTS, Opus, Vorbis, FLAC, MP3, MP2, PCM.
 
-Not there yet: ASS styling, AC-3, DTS and PCM sound, network streams, HDR tone mapping.
+Surround sound is mixed down to stereo, with speech in the middle. Of DTS-HD the
+DTS core is played.
+
+Not there yet: ASS styling, more than two speakers, TrueHD, network streams, HDR
+tone mapping.
 
 ## Keys
 
@@ -167,7 +171,7 @@ Not there yet: ASS styling, AC-3, DTS and PCM sound, network streams, HDR tone m
 flowchart LR
     file[(File)] --> demux[velo-demux<br>MP4, MKV, TS]
     demux --> video[velo-video<br>VA-API, Media Foundation,<br>rav1d, rusty_h264]
-    demux --> audio[velo-audio<br>symphonia, cpal]
+    demux --> audio[velo-audio<br>decoders in Rust, cpal]
     video --> render[velo-render<br>wgpu: Vulkan, Direct3D 12]
     audio -- master clock --> app[velo<br>window, interface, timing]
     render --> app

@@ -63,9 +63,13 @@ pub const MAX_VOLUME: f32 = 2.0;
 /// `s` at volume `v`. Above 100 % peaks are bent instead of cut off, which
 /// would crackle; quiet sound is amplified in full.
 fn louder(s: f32, v: f32) -> f32 {
+    if v <= 1.0 { s * v } else { bend(s * v) }
+}
+
+/// Keeps a sample within full scale; quiet ones stay as they are.
+pub(crate) fn bend(x: f32) -> f32 {
     const KNEE: f32 = 0.7;
-    let x = s * v;
-    if v <= 1.0 || x.abs() <= KNEE {
+    if x.abs() <= KNEE {
         return x;
     }
     let over = (x.abs() - KNEE) / (1.0 - KNEE);
@@ -350,15 +354,8 @@ fn convert(src: &[f32], sc: usize, dc: usize, sr: u32, dr: u32) -> Vec<f32> {
             (a, b) if a == b => mapped.extend_from_slice(f),
             (1, _) => mapped.extend(std::iter::repeat_n(f[0], dc)),
             (_, 1) => mapped.push(f.iter().sum::<f32>() / sc as f32),
-            (2, _) => mapped.extend_from_slice(&f[..2]),
-            _ => {
-                // 5.1 / 7.1 (L R C LFE BL BR ...) to stereo, centre and surrounds at -3 dB.
-                let c = f.get(2).copied().unwrap_or(0.0) * 0.707;
-                let (bl, br) = (f.get(4).copied().unwrap_or(0.0) * 0.707, f.get(5).copied().unwrap_or(0.0) * 0.707);
-                let k = 1.0 / 1.707;
-                mapped.push((f[0] + c + bl) * k);
-                mapped.push((f[1] + c + br) * k);
-            }
+            // Decoders give two channels at most, see `mix`.
+            _ => mapped.extend_from_slice(&f[..2]),
         }
     }
     if sr == dr || sr == 0 {
@@ -400,11 +397,8 @@ mod tests {
     }
 
     #[test]
-    fn mono_to_stereo_and_downmix() {
+    fn mono_to_stereo() {
         assert_eq!(convert(&[0.5, -0.5], 1, 2, 48000, 48000), [0.5, 0.5, -0.5, -0.5]);
-        let six = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let st = convert(&six, 6, 2, 48000, 48000);
-        assert!((st[0] - 1.0 / 1.707).abs() < 1e-4 && st[1] == 0.0);
     }
 
     #[test]

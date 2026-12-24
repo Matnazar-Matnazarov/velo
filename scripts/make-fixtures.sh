@@ -32,6 +32,26 @@ ffmpeg $q -i "$d/h264_high.mp4" -vf scale=720:576,setsar=64/45 -c:v libx264 -c:a
 # Sound that MP4 files also call "mp4a", as AAC.
 ffmpeg $q -i "$d/h264_high.mp4" -c:v copy -c:a libmp3lame "$d/mp3.mp4"
 
+# Cut between keyframes; an edit list says what is not to be shown.
+ffmpeg $q -ss 1.5 -i "$d/h264_high.mp4" -c copy "$d/cut.mp4"
+
+# Surround sound with a tone of its own in every channel, in all the ways it is
+# written: 300 Hz left, 600 right, 900 centre, 60 low effects, 1500 and 1800
+# behind.
+five="aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*600*t)|0.3*sin(2*PI*900*t)|0.3*sin(2*PI*60*t)|0.3*sin(2*PI*1500*t)|0.3*sin(2*PI*1800*t):s=48000:d=5:c=5.1"
+ffmpeg $q -f lavfi -i "$five" -c:a pcm_f32le "$t/five.wav"
+for as in "aac surround_aac.mp4" "ac3 surround_ac3.mkv" "ac3 surround_ac3.mp4" "ac3 surround_ac3.ts" "eac3 surround_eac3.mkv" \
+  "eac3 surround_eac3.mp4" "eac3 surround_eac3.ts" "dca surround_dts.mkv" "dca surround_dts.ts" "libopus surround_opus.mkv" \
+  "libopus surround_opus.mp4" "libvorbis surround_vorbis.mkv" "flac surround_flac.mkv" "flac surround_flac.mp4" \
+  "pcm_s24le surround_pcm.mkv" "pcm_s16be surround_pcm.mov"; do
+  ffmpeg $q -i "$t/five.wav" -af aformat=channel_layouts=5.1 -strict -2 -c:a ${as% *} "$d/${as#* }"
+done
+# The same under a small picture.
+for as in "ac3 film_ac3.mkv" "eac3 film_eac3.mp4" "dca film_dts.ts" "dca film_dts.mkv" "flac film_flac.mp4" "pcm_s16be film_pcm.mov"; do
+  ffmpeg $q -i "$d/h264_base.mp4" -i "$t/five.wav" -map 0:v -map 1:a -vf scale=320:180 -c:v libx264 -g 30 \
+    -af aformat=channel_layouts=5.1 -strict -2 -c:a ${as% *} "$d/${as#* }"
+done
+
 # Transport streams, the second with the 192-byte packets of cameras and discs.
 ffmpeg $q -i "$d/h264_high.mp4" -c copy "$d/h264.ts"
 ffmpeg $q -i "$d/hevc.mp4" -c copy -mpegts_m2ts_mode 1 "$d/hevc.m2ts"

@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 
-use crate::bits::{adts, hevc_size, h264_size, mpeg_audio, nal_units};
+use crate::bits::{ac3, adts, dts, h264_size, hevc_size, mpeg_audio, nal_units};
 
 const SYNC: u8 = 0x47;
 const CELL: usize = 188;
@@ -20,6 +20,8 @@ const PROBE: u64 = 12 << 20;
 const STEP: u64 = 2 << 20;
 /// Largest picture kept; more than this means a damaged stream.
 const MAX_UNIT: usize = 32 << 20;
+/// Bytes needed to tell whether a sound frame starts, at most.
+const LONGEST_HEADER: usize = 12;
 /// Stands for a stream whose kind the tables do not give, until its data does.
 const GUESS: Codec = Codec::Pcm;
 /// Timestamps count in 90 kHz and start over after 33 bits (26.5 hours).
@@ -274,7 +276,7 @@ impl TsDemuxer {
             let Some((i, unit, pts, _, _)) = self.next_unit()? else { break };
             let s = &mut self.streams[i];
             if s.codec == GUESS {
-                let Some(c) = [Codec::Aac, Codec::Mp3].into_iter().find(|&c| is_run_of(&unit, c)) else { continue };
+                let Some(c) = [Codec::Aac, Codec::Mp3, Codec::Ac3, Codec::Dts].into_iter().find(|&c| is_run_of(&unit, c)) else { continue };
                 s.codec = c;
                 self.tracks[i].codec = c;
             }
@@ -305,11 +307,21 @@ impl TsDemuxer {
                         s.codec = if h.layer == 2 { Codec::Mp2 } else { Codec::Mp3 };
                     }
                 }
+                Codec::Ac3 | Codec::Eac3 | Codec::Dts if s.sample_rate == 0 => {
+                    if let Some(h) = find_frame(&unit, s.codec) {
+                        (s.sample_rate, s.channels) = (h.rate, h.channels);
+                        if s.codec != Codec::Dts {
+                            s.codec = if h.layer > 10 { Codec::Eac3 } else { Codec::Ac3 };
+                        }
+                    }
+                }
                 _ => {}
             }
             let known = self.streams.iter().zip(&firsts).all(|(s, f)| match s.codec {
                 Codec::H264 | Codec::Hevc => s.width != 0 && f.is_some(),
-                Codec::Aac | Codec::Mp2 | Codec::Mp3 => s.sample_rate != 0 && f.is_some(),
+                Codec::Aac | Codec::Mp2 | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts => {
+                    s.sample_rate != 0 && f.is_some()
+                }
                 GUESS => false,
                 _ => true,
             });
@@ -322,6 +334,10 @@ impl TsDemuxer {
         self.tracks.retain(|t| t.codec != GUESS);
         for (i, (s, t)) in self.streams.iter_mut().zip(&mut self.tracks).enumerate() {
             (s.index, t.index) = (i, i);
+            // Announced, but nothing like it is there: DTS Express, for one.
+            if matches!(s.codec, Codec::Ac3 | Codec::Eac3 | Codec::Dts) && s.sample_rate == 0 {
+                (s.codec, t.codec) = (Codec::Unknown, Codec::Unknown);
+            }
         }
         self.base = firsts.iter().flatten().copied().min().unwrap_or(0);
         times.sort_unstable();
@@ -440,7 +456,7 @@ impl TsDemuxer {
                 let keyframe = entry || is_key(&unit, t.codec);
                 self.ready.push_back(Packet { stream: i, pts, dts: dts.map_or(pts, time), duration: self.frame, keyframe, data: unit });
             }
-            Codec::Aac | Codec::Mp3 => {
+            Codec::Aac | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts => {
                 let Some(pts) = pts.or(t.last) else { return };
                 let kept = t.rest.len();
                 let mut data = std::mem::take(&mut t.rest);
@@ -450,6 +466,10 @@ impl TsDemuxer {
                 let mut now = time(pts);
                 while at < data.len() {
                     let Some(h) = frame_header(&data[at..], t.codec) else {
+                        // Maybe a header whose end is in the next unit.
+                        if data.len() - at < LONGEST_HEADER {
+                            break;
+                        }
                         at += 1;
                         continue;
                     };
@@ -570,11 +590,15 @@ fn streams_of(s: &[u8]) -> Vec<(u16, StreamKind, Codec, Option<String>)> {
             0x24 => (StreamKind::Video, Codec::Hevc),
             0x0f => (StreamKind::Audio, Codec::Aac),
             0x03 | 0x04 => (StreamKind::Audio, Codec::Mp3),
-            // MPEG-1, 2 and 4, VC-1; then LATM, AC-3, E-AC-3 and DTS.
+            0x81 => (StreamKind::Audio, Codec::Ac3),
+            0x84 | 0x87 | 0xa1 => (StreamKind::Audio, Codec::Eac3),
+            // DTS and the two kinds of DTS-HD.
+            0x82 | 0x85 | 0x86 => (StreamKind::Audio, Codec::Dts),
+            // MPEG-1, 2 and 4, VC-1; then LATM and TrueHD.
             0x01 | 0x02 | 0x10 | 0xea => (StreamKind::Video, Codec::Unknown),
-            0x11 | 0x81..=0x87 => (StreamKind::Audio, Codec::Unknown),
+            0x11 | 0x83 => (StreamKind::Audio, Codec::Unknown),
             // European broadcasts name AC-3, E-AC-3 and DTS in a descriptor.
-            0x06 if tags(about).any(|(tag, _)| matches!(tag, 0x6a | 0x7a | 0x7b)) => (StreamKind::Audio, Codec::Unknown),
+            0x06 if let Some(codec) = tags(about).find_map(named) => (StreamKind::Audio, codec),
             // Nameless: found out from what is in it, unless it is known to be
             // subtitles or teletext.
             0x06 if !tags(about).any(|(tag, _)| matches!(tag, 0x45 | 0x46 | 0x56 | 0x59)) => (StreamKind::Audio, GUESS),
@@ -588,6 +612,16 @@ fn streams_of(s: &[u8]) -> Vec<(u16, StreamKind, Codec, Option<String>)> {
     // Pictures first, as in other containers.
     out.sort_by_key(|s| s.1 != StreamKind::Video);
     out
+}
+
+/// The sound a descriptor names.
+fn named((tag, body): (u8, &[u8])) -> Option<Codec> {
+    match (tag, body.get(..4)) {
+        (0x6a, _) | (5, Some(b"AC-3")) => Some(Codec::Ac3),
+        (0x7a, _) | (5, Some(b"EAC3")) => Some(Codec::Eac3),
+        (0x7b, _) | (5, Some(b"DTS1" | b"DTS2" | b"DTS3")) => Some(Codec::Dts),
+        _ => None,
+    }
 }
 
 /// Descriptors: tag and content.
@@ -609,7 +643,12 @@ fn is_key(unit: &[u8], codec: Codec) -> bool {
 }
 
 fn frame_header(b: &[u8], codec: Codec) -> Option<crate::bits::AudioFrame> {
-    if codec == Codec::Aac { adts(b) } else { mpeg_audio(b) }
+    match codec {
+        Codec::Aac => adts(b),
+        Codec::Ac3 | Codec::Eac3 => ac3(b),
+        Codec::Dts => dts(b),
+        _ => mpeg_audio(b),
+    }
 }
 
 fn find_frame(b: &[u8], codec: Codec) -> Option<crate::bits::AudioFrame> {
@@ -617,7 +656,9 @@ fn find_frame(b: &[u8], codec: Codec) -> Option<crate::bits::AudioFrame> {
         let h = frame_header(&b[at..], codec)?;
         // Followed by another one, or by the end: not a chance match.
         let next = b.get(at + h.size..)?;
-        (next.len() < 8 || frame_header(next, codec).is_some()).then_some(h)
+        // What follows a DTS frame may be the rest of DTS-HD; its mark is long
+        // enough not to be a chance match either.
+        (codec == Codec::Dts || next.len() < 8 || frame_header(next, codec).is_some()).then_some(h)
     })
 }
 

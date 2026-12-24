@@ -1,8 +1,13 @@
-//! Audio: pure-Rust decoding (symphonia) and device output (cpal), which
-//! also provides the master clock for A/V sync.
+//! Audio: pure-Rust decoding and device output (cpal), which also provides the
+//! master clock for A/V sync.
 
+mod aac;
 mod decode;
+mod dolby;
+mod dts;
+mod mix;
 mod output;
+mod vorbis;
 pub mod stretch;
 
 pub use decode::AudioDecoder;
