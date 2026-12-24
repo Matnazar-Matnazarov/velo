@@ -74,7 +74,7 @@ without which it is several times slower.
 
 ```sh
 cargo build --release
-cargo test --release --workspace
+./scripts/check.sh   # lints and tests, before a merge
 ```
 
 Tests use short clips made by `scripts/make-fixtures.sh` (needs ffmpeg, test-time only).
