@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 
 /// PCI vendors and the driver manifests that serve only their cards.
+#[cfg(target_os = "linux")]
 const DRIVERS: [(u32, &[&str]); 3] = [
     (0x8086, &["intel_icd*", "intel_hasvk_icd*"]),
     (0x1002, &["radeon_icd*", "amd_icd*", "amd_pro_icd*"]),
@@ -16,6 +17,7 @@ const DRIVERS: [(u32, &[&str]); 3] = [
 
 /// What the loader should not load when the computer has cards of `present`;
 /// `None` when nothing is certain and it had better look for itself.
+#[cfg(target_os = "linux")]
 fn absent(present: &[u32]) -> Option<String> {
     if !present.iter().any(|v| DRIVERS.iter().any(|(d, _)| d == v)) {
         return None;
@@ -25,6 +27,7 @@ fn absent(present: &[u32]) -> Option<String> {
 }
 
 /// PCI vendors of the graphics cards the kernel has a driver for.
+#[cfg(target_os = "linux")]
 fn present() -> Vec<u32> {
     let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return Vec::new() };
     dir.flatten()
@@ -35,6 +38,7 @@ fn present() -> Vec<u32> {
 
 /// The variable to set before the first [`crate::Renderer`] is made, if there
 /// is anything to leave out. The user's own choice of drivers is respected.
+#[cfg(target_os = "linux")]
 pub fn loader_setting() -> Option<(&'static str, OsString)> {
     const NAME: &str = "VK_LOADER_DRIVERS_DISABLE";
     const CHOICES: [&str; 4] = [NAME, "VK_LOADER_DRIVERS_SELECT", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
@@ -49,7 +53,13 @@ pub fn loader_setting() -> Option<(&'static str, OsString)> {
     absent(&cards).map(|names| (NAME, names.into()))
 }
 
-#[cfg(test)]
+/// Windows installs only the drivers of the cards it finds.
+#[cfg(not(target_os = "linux"))]
+pub fn loader_setting() -> Option<(&'static str, OsString)> {
+    None
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

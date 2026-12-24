@@ -612,6 +612,12 @@ mod tests {
             ("anamorphic.mp4", (1024, 576)),
         ] {
             let Some(path) = fixture(name) else { continue };
+            // Not every computer can decode everything.
+            let video = velo_demux::open(&path).unwrap().streams().iter().find(|s| s.kind == StreamKind::Video).cloned();
+            if let Err(e) = velo_video::open(&video.unwrap(), Mode::Auto) {
+                eprintln!("skip {name}: {e}");
+                continue;
+            }
             let (rgba, facts) = cover(&path, Mode::Auto, || false);
             let facts = facts.unwrap_or_else(|| panic!("{name}: not opened"));
             assert_eq!(facts.size, size, "{name}");

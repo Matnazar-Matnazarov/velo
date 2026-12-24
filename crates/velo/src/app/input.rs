@@ -425,8 +425,8 @@ impl Player {
         }
     }
 
-    pub(super) fn on_mpris(&mut self, event_loop: &ActiveEventLoop, cmd: mpris::Cmd) {
-        use mpris::Cmd;
+    pub(super) fn on_media(&mut self, event_loop: &ActiveEventLoop, cmd: desktop::Cmd) {
+        use desktop::Cmd;
         match cmd {
             Cmd::PlayPause => self.toggle_pause(),
             Cmd::Play if self.clock.paused() || self.ended => self.toggle_pause(),
@@ -468,20 +468,5 @@ impl Player {
             Cmd::Open(p) => self.open_here(p),
         }
         self.publish(true);
-    }
-}
-
-/// Whether windows are laid out by the compositor (`XDG_CURRENT_DESKTOP`).
-pub(super) fn is_tiling(desktop: &str) -> bool {
-    const TILING: [&str; 9] = ["niri", "sway", "hyprland", "river", "i3", "bspwm", "dwl", "qtile", "awesome"];
-    desktop.split(':').any(|d| TILING.iter().any(|t| d.eq_ignore_ascii_case(t)))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn tiling_desktops() {
-        assert!(super::is_tiling("niri") && super::is_tiling("sway:wlroots") && super::is_tiling("Hyprland"));
-        assert!(!super::is_tiling("ubuntu:GNOME") && !super::is_tiling("KDE") && !super::is_tiling(""));
     }
 }

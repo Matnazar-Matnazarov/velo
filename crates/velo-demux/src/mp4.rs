@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Cursor;
-use std::os::unix::fs::FileExt;
 
 use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrexBox, TrunBox};
 
+use crate::read_exact_at;
 use crate::samples::{Pieces, Sample, Samples, Table};
 
 struct TrackState {
@@ -69,7 +69,7 @@ impl TopBox {
             return None;
         }
         let mut buf = vec![0u8; 8 + (self.len - self.header) as usize];
-        file.read_exact_at(&mut buf[8..], self.at + self.header).ok()?;
+        read_exact_at(file, &mut buf[8..], self.at + self.header).ok()?;
         let mut c = Cursor::new(buf);
         c.set_position(8);
         Some(c)
@@ -84,11 +84,11 @@ fn top_boxes(file: &File, size: u64) -> impl Iterator<Item = TopBox> + '_ {
             return None;
         }
         let mut h = [0u8; 16];
-        file.read_exact_at(&mut h[..8], at).ok()?;
+        read_exact_at(file, &mut h[..8], at).ok()?;
         let mut len = u32::from_be_bytes(h[..4].try_into().ok()?) as u64;
         let mut header = 8;
         if len == 1 {
-            file.read_exact_at(&mut h[8..16], at + 8).ok()?;
+            read_exact_at(file, &mut h[8..16], at + 8).ok()?;
             len = u64::from_be_bytes(h[8..16].try_into().ok()?);
             header = 16;
         } else if len == 0 {
@@ -366,7 +366,7 @@ impl Demuxer for Mp4Demuxer {
             return Err(Error::Malformed("mp4: sample past the end of the file".into()));
         }
         let mut data = vec![0u8; s.size as usize];
-        self.file.read_exact_at(&mut data, s.offset)?;
+        read_exact_at(&self.file, &mut data, s.offset)?;
         Ok(Some(Packet {
             stream: i,
             pts: us(s.pts(), t.timescale),

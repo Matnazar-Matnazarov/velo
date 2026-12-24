@@ -22,13 +22,12 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::clock::Clock;
 use crate::lang::{Lang, fill, t};
 use crate::ui::{self, Cover, Do, Flash, Hit, Kind, Osd, Row, STRIP, Setting, View, tab, welcome};
-use crate::{inhibit, lang, library, mpris, portal, shot, subs, tracks};
+use crate::{desktop, lang, library, shot, subs, tracks};
 use crate::pipeline::{Output, Pipeline};
 use crate::playlist::{After, Playlist, Repeat};
 use crate::settings::{LONG_STEPS, SHORT_STEPS, SUB_SIZES, SeekMode, Settings, VOLUME_STEPS};
@@ -59,15 +58,6 @@ const EDGE: f32 = 6.0;
 
 pub use files::spawn_window;
 
-/// `/home/me/x` as `~/x`.
-fn tilde(path: String) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    match path.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path,
-    }
-}
-
 /// A left-button press that has not been released yet.
 struct Press {
     hit: Hit,
@@ -77,7 +67,7 @@ struct Press {
 /// Wakes the UI: the decoder has frames, or a media-key/D-Bus command came in.
 pub enum Wake {
     Frames,
-    Mpris(mpris::Cmd),
+    Media(desktop::Cmd),
     /// Files picked in the "open" dialog; `true` = each in a new window.
     Opened(Vec<PathBuf>, bool),
     /// A screenshot was written, or why not.
@@ -125,8 +115,8 @@ struct Player {
     seek_cost: Option<f64>,
     /// Decode distance (keyframe to target) of the pending seek.
     seek_distance: Micros,
-    mpris: Option<mpris::Mpris>,
-    mpris_at: Instant,
+    media: Option<desktop::MediaControls>,
+    media_at: Instant,
     url: String,
     positions: library::Positions,
     recent: library::Recent,
@@ -178,7 +168,7 @@ struct Player {
     /// Set while the UI has run out of pictures: only then does the decoder
     /// need to wake it.
     hungry: Arc<AtomicBool>,
-    inhibitor: inhibit::Inhibitor,
+    inhibitor: desktop::Inhibitor,
     info_on: bool,
     decoder: &'static str,
     meter: Meter,
@@ -269,12 +259,12 @@ impl Player {
             seek_started: None,
             rapid_seek: false,
             previewed: false,
-            mpris: None,
-            mpris_at: Instant::now(),
+            media: None,
+            media_at: Instant::now(),
             url: String::new(),
             positions: library::Positions::load(),
             recent: library::Recent::load(),
-            tiled: input::is_tiling(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
+            tiled: desktop::tiles_windows(),
             welcome: None,
             playlist: Playlist::default(),
             names: Vec::new(),
@@ -299,7 +289,7 @@ impl Player {
             run: (0, 0),
             finish_at: None,
             hungry: Arc::default(),
-            inhibitor: inhibit::Inhibitor::new(),
+            inhibitor: desktop::Inhibitor::new(),
             info_on: false,
             decoder: "",
             meter: Meter::new(),
@@ -343,11 +333,10 @@ impl ApplicationHandler<Wake> for Player {
         let attrs = Window::default_attributes()
             .with_title(title)
             .with_decorations(false)
-            .with_name("velo", "velo")
             .with_transparent(false)
             .with_inner_size(LogicalSize::new(w, h))
             .with_min_inner_size(LogicalSize::new(240.0, 135.0));
-        let window = match event_loop.create_window(attrs) {
+        let window = match event_loop.create_window(desktop::dress(attrs)) {
             Ok(w) => Arc::new(w),
             Err(e) => {
                 eprintln!("velo: window: {e}");
@@ -388,7 +377,7 @@ impl ApplicationHandler<Wake> for Player {
             }
         }
         let proxy = self.proxy.clone();
-        let initial = mpris::State {
+        let initial = desktop::State {
             title: self.title.clone(),
             url: self.url.clone(),
             length: self.pipeline.as_ref().and_then(|p| p.info.duration).unwrap_or(0),
@@ -397,7 +386,7 @@ impl ApplicationHandler<Wake> for Player {
             shuffle: self.settings.shuffle,
             ..Default::default()
         };
-        self.mpris = mpris::Mpris::start(move |c| drop(proxy.send_event(Wake::Mpris(c))), initial);
+        self.media = desktop::MediaControls::start(&window, move |c| drop(proxy.send_event(Wake::Media(c))), initial);
         self.window = Some(window);
         self.osd.window_buttons = self.window_buttons();
         if self.pipeline.is_some() {
@@ -410,8 +399,8 @@ impl ApplicationHandler<Wake> for Player {
     // `about_to_wait` follows every batch of events and does the scheduling.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, w: Wake) {
         match w {
-            Wake::Mpris(cmd) => {
-                self.on_mpris(event_loop, cmd);
+            Wake::Media(cmd) => {
+                self.on_media(event_loop, cmd);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -427,7 +416,7 @@ impl ApplicationHandler<Wake> for Player {
                     Ok(s) => {
                         log::info!("screenshot: {}", s.path.display());
                         let dir = s.path.parent().unwrap_or(&s.path).display().to_string();
-                        fill(if s.copied { t().shot_copied } else { t().shot_saved }, &[&tilde(dir)])
+                        fill(if s.copied { t().shot_copied } else { t().shot_saved }, &[&desktop::short_path(dir)])
                     }
                     Err(e) => fill(t().shot_unsaved, &[&e]),
                 };
@@ -532,11 +521,11 @@ impl Player {
 
     /// Sends state to MPRIS: at once when `now`, else at most twice a second.
     fn publish(&mut self, now: bool) {
-        if self.mpris.is_none() || (!now && self.mpris_at.elapsed() < Duration::from_millis(500)) {
+        if self.media.is_none() || (!now && self.media_at.elapsed() < Duration::from_millis(500)) {
             return;
         }
-        self.mpris_at = Instant::now();
-        let s = mpris::State {
+        self.media_at = Instant::now();
+        let s = desktop::State {
             playing: !self.clock.paused() && !self.ended,
             stopped: false,
             position: self.shown_pts,
@@ -548,7 +537,7 @@ impl Player {
             repeat: self.settings.repeat,
             shuffle: self.settings.shuffle,
         };
-        if let Some(m) = &mut self.mpris {
+        if let Some(m) = &mut self.media {
             m.update(s);
         }
     }

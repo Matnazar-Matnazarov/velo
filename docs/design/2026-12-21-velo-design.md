@@ -1,5 +1,8 @@
 # velo — design
 
+> The plan the player was started from. It has grown since: Windows, transport
+> streams and more containers came later. See the README for what it does now.
+
 A video player for Linux written in pure Rust. Goal: play anything the
 machine can play, never stutter, never show corrupted frames, and use as
 little CPU, memory and power as possible. Speed and feel benchmark: Zed.

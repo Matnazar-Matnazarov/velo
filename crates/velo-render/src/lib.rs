@@ -169,6 +169,7 @@ pub struct Renderer {
     has_r16: bool,
     ui: ui::UiPipeline,
     /// 1x1 stand-in for the unused third plane of semi-planar frames.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dummy: wgpu::Texture,
 }
 
@@ -184,8 +185,14 @@ impl Renderer {
         // every GL driver on the system (Mesa's LLVM, vendor EGL) for nothing,
         // which costs ~150 MB of memory. WGPU_BACKEND still overrides this.
         let user_choice = std::env::var_os("WGPU_BACKEND").is_some();
-        let order: &[wgpu::Backends] =
-            if user_choice { &[wgpu::Backends::all()] } else { &[wgpu::Backends::VULKAN, wgpu::Backends::GL] };
+        let order: &[wgpu::Backends] = if user_choice {
+            &[wgpu::Backends::all()]
+        } else if cfg!(windows) {
+            // Direct3D is the one every Windows driver is tested with.
+            &[wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]
+        } else {
+            &[wgpu::Backends::VULKAN, wgpu::Backends::GL]
+        };
         let mut last_err = String::from("no backend");
         let mut found = None;
         for &backends in order {
@@ -430,6 +437,13 @@ impl Renderer {
     }
 
     /// Whether frames can be shown straight from GPU memory (DMA-BUF).
+    #[cfg(not(target_os = "linux"))]
+    pub fn supports_dmabuf(&self) -> bool {
+        false
+    }
+
+    /// Whether frames can be shown straight from GPU memory (DMA-BUF).
+    #[cfg(target_os = "linux")]
     pub fn supports_dmabuf(&self) -> bool {
         // SAFETY: only reads the list of enabled extensions.
         let Some(dev) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else { return false };
@@ -438,6 +452,7 @@ impl Renderer {
         has("VK_EXT_external_memory_dma_buf") && has("VK_EXT_image_drm_format_modifier") && has("VK_KHR_external_memory_fd")
     }
 
+    #[cfg(target_os = "linux")]
     fn import_plane(
         &self,
         p: &velo_core::DmaBufPlane,
@@ -489,6 +504,12 @@ impl Renderer {
         })
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn upload_dmabuf(&mut self, _: &VideoFrame, _: &velo_core::DmaBuf) -> Result<(), String> {
+        Err("DMA-BUFs exist on Linux only".into())
+    }
+
+    #[cfg(target_os = "linux")]
     fn upload_dmabuf(&mut self, f: &VideoFrame, d: &velo_core::DmaBuf) -> Result<(), String> {
         use wgpu::TextureFormat as T;
         if d.planes.len() < 2 {

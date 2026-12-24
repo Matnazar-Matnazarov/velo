@@ -26,7 +26,7 @@ impl Player {
         self.ended = false;
         self.range_done = false;
         self.clock.reset_to(to);
-        if let Some(m) = &self.mpris {
+        if let Some(m) = &mut self.media {
             m.seeked(to);
         }
     }

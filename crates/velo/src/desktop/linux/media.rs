@@ -2,7 +2,7 @@
 //! widgets and keys (DMS bar, playerctl, XF86Audio*) see and control velo.
 //!
 //! D-Bus calls arrive on zbus's own thread and are forwarded to the UI as
-//! [`Cmd`]s; the UI publishes its state with [`Mpris::update`]. Nothing here
+//! [`Cmd`]s; the UI publishes its state with [`MediaControls::update`]. Nothing here
 //! runs per frame: updates are sent only when something visible changed.
 
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use velo_core::Micros;
 
+use super::super::{Cmd, State};
 use crate::playlist::Repeat;
 use zbus::object_server::SignalEmitter;
 use zbus::{ObjectPath, OwnedVariant as OwnedValue, Variant as Value};
@@ -18,47 +19,6 @@ use zbus::{connection, interface};
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const TRACK: &str = "/org/velo/track/0";
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Cmd {
-    PlayPause,
-    Play,
-    Pause,
-    Stop,
-    /// Relative seek, microseconds.
-    Seek(Micros),
-    /// Absolute position, microseconds.
-    SetPosition(Micros),
-    Volume(f64),
-    Rate(f64),
-    Raise,
-    Quit,
-    Next,
-    Previous,
-    Repeat(Repeat),
-    Shuffle(bool),
-    Open(std::path::PathBuf),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct State {
-    pub playing: bool,
-    pub stopped: bool,
-    pub position: Micros,
-    pub length: Micros,
-    pub volume: f64,
-    pub rate: f64,
-    pub title: String,
-    pub url: String,
-    pub repeat: Repeat,
-    pub shuffle: bool,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self { playing: false, stopped: true, position: 0, length: 0, volume: 1.0, rate: 1.0, title: String::new(), url: String::new(), repeat: Repeat::Next, shuffle: false }
-    }
-}
 
 impl State {
     fn status(&self) -> &'static str {
@@ -183,7 +143,7 @@ impl Player {
         }
     }
     fn open_uri(&self, uri: &str) {
-        if let Some(p) = crate::portal::file_path(uri) {
+        if let Some(p) = super::dialog::file_path(uri) {
             (self.send)(Cmd::Open(p))
         }
     }
@@ -271,15 +231,15 @@ impl Player {
     }
 }
 
-pub struct Mpris {
+pub struct MediaControls {
     conn: zbus::Connection,
     state: Arc<Mutex<State>>,
     sent: State,
 }
 
-impl Mpris {
+impl MediaControls {
     /// Registers on the session bus; `None` (logged) when there is none.
-    pub fn start(send: impl Fn(Cmd) + std::marker::Send + Sync + 'static, initial: State) -> Option<Self> {
+    pub fn start(_window: &winit::window::Window, send: impl Fn(Cmd) + std::marker::Send + Sync + 'static, initial: State) -> Option<Self> {
         let send: Send = Arc::new(send);
         let state = Arc::new(Mutex::new(initial.clone()));
         let name = format!("org.mpris.MediaPlayer2.velo.instance{}", std::process::id());
@@ -333,7 +293,7 @@ impl Mpris {
     }
 
     /// Tells clients the position jumped (they extrapolate it otherwise).
-    pub fn seeked(&self, position: Micros) {
+    pub fn seeked(&mut self, position: Micros) {
         if let Ok(mut cur) = self.state.lock() {
             cur.position = position;
         }

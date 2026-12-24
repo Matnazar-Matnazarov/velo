@@ -79,7 +79,7 @@ impl Player {
 
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let v = &pipeline.info.video;
-        let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
+        let engine = if velo_video::on_gpu(pipeline.info.decoder) { "GPU" } else { "CPU" };
         let mut sub = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
         if let (Some(i), n) = (self.playlist.at(), self.playlist.len())
             && n > 1
@@ -88,7 +88,7 @@ impl Player {
         }
         self.subtitle = sub;
         self.title = name.clone();
-        self.url = std::fs::canonicalize(&self.path).map(|p| format!("file://{}", p.display())).unwrap_or_default();
+        self.url = desktop::file_url(&self.path);
         if let Some(w) = &self.window {
             w.set_title(&format!("{name} \u{2014} velo"));
         }
@@ -147,7 +147,7 @@ impl Player {
             w.picking = true;
         }
         let proxy = self.proxy.clone();
-        portal::pick_videos(move |files| drop(proxy.send_event(Wake::Opened(files, new_windows))));
+        desktop::pick_videos(move |files| drop(proxy.send_event(Wake::Opened(files, new_windows))));
     }
 
     pub(super) fn on_opened(&mut self, files: Vec<PathBuf>, new_windows: bool) {

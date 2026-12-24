@@ -30,6 +30,30 @@ pub fn parse_avcc(rec: &[u8]) -> Result<(usize, Vec<u8>)> {
     Ok((len_size, out))
 }
 
+/// Parameter sets and NAL length size from an `hvcC` record.
+pub fn parse_hvcc(rec: &[u8]) -> Result<(usize, Vec<u8>)> {
+    let bad = || Error::Malformed("hvcC record".into());
+    if rec.len() < 23 {
+        return Err(bad());
+    }
+    let len_size = (rec[21] & 3) as usize + 1;
+    let mut out = Vec::new();
+    let mut i = 23;
+    for _ in 0..rec[22] {
+        i += 1; // array type
+        let n = u16::from_be_bytes([*rec.get(i).ok_or_else(bad)?, *rec.get(i + 1).ok_or_else(bad)?]) as usize;
+        i += 2;
+        for _ in 0..n {
+            let len = u16::from_be_bytes([*rec.get(i).ok_or_else(bad)?, *rec.get(i + 1).ok_or_else(bad)?]) as usize;
+            i += 2;
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(rec.get(i..i + len).ok_or_else(bad)?);
+            i += len;
+        }
+    }
+    Ok((len_size, out))
+}
+
 /// Appends the NAL units of a length-prefixed packet to `out` with start codes.
 pub fn to_annex_b(data: &[u8], len_size: usize, out: &mut Vec<u8>) -> Result<()> {
     let mut i = 0;

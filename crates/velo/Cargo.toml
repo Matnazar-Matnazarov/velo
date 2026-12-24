@@ -3,12 +3,44 @@ name = "velo"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust video player"
+repository.workspace = true
+rust-version.workspace = true
+description = "Fast, light video player in pure Rust, without FFmpeg"
+authors = ["Matnazar Matnazarov"]
+
+[package.metadata.deb]
+name = "velo-player"
+section = "video"
+priority = "optional"
+depends = "$auto"
+recommends = "libvulkan1, mesa-vulkan-drivers | libgl1, va-driver-all"
+extended-description = """\
+Plays H.264, HEVC, VP8, VP9 and AV1 in MP4, MKV, WebM and transport streams. \
+Decodes on the graphics card where it can and shows the pictures without \
+copying them, so it needs little processor time and memory."""
+assets = [
+    ["target/release/velo", "usr/bin/", "755"],
+    ["../../assets/velo.desktop", "usr/share/applications/", "644"],
+    ["../../assets/velo.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../assets/velo.metainfo.xml", "usr/share/metainfo/io.github.matnazar_matnazarov.velo.metainfo.xml", "644"],
+    ["../../LICENSE", "usr/share/doc/velo-player/", "644"],
+    ["../../THIRD-PARTY.html", "usr/share/doc/velo-player/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "velo-player"
+license = "MIT"
+assets = [
+    { source = "target/release/velo", dest = "/usr/bin/velo", mode = "755" },
+    { source = "../../assets/velo.desktop", dest = "/usr/share/applications/velo.desktop", mode = "644" },
+    { source = "../../assets/velo.svg", dest = "/usr/share/icons/hicolor/scalable/apps/velo.svg", mode = "644" },
+    { source = "../../assets/velo.metainfo.xml", dest = "/usr/share/metainfo/io.github.matnazar_matnazarov.velo.metainfo.xml", mode = "644" },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/velo-player/LICENSE", mode = "644" },
+    { source = "../../THIRD-PARTY.html", dest = "/usr/share/licenses/velo-player/THIRD-PARTY.html", mode = "644" },
+]
 
 [dependencies]
 pollster = "0.4"
-zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
-futures-util = { version = "0.3", default-features = false }
 velo-core.workspace = true
 velo-demux.workspace = true
 velo-video = { path = "../velo-video" }
@@ -16,5 +48,31 @@ velo-render = { path = "../velo-render" }
 velo-audio = { path = "../velo-audio" }
 log.workspace = true
 png = "0.18"
-winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle", "x11", "rwh_06"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle", "x11", "rwh_06"] }
+zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
+futures-util = { version = "0.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "Media",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
