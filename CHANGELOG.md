@@ -11,6 +11,8 @@ Versions follow [Semantic Versioning](https://semver.org).
   `T`, `Shift+T`, `E`, `Shift+E`, the menu or the settings
 - Pictures over the seek bar turn with the film, and those of upright and 4:3
   videos show all of it instead of a slice
+- About a fifth less processor time while playing, and a third of it while
+  paused
 
 ## [0.2.0] - 2026-12-25
 
