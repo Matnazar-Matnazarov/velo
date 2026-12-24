@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use velo_core::{ColorSpace, PixelFormat, VideoFrame};
 
 pub use drivers::loader_setting;
-pub use view::{Aspect, Tone, View};
+pub use view::{Aspect, Tone, Turn, View};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
@@ -599,7 +599,7 @@ impl Renderer {
             offset,
             scale: [place.scale.0, place.scale.1, mode, 0.0],
             shift: [place.shift.0, place.shift.1, 0.0, 0.0],
-            turn: view.turn(),
+            turn: view.turn.matrix(),
         };
         if self.uniforms_are != Some(new) {
             self.uniforms_are = Some(new);

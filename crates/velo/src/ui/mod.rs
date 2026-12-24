@@ -19,11 +19,12 @@ pub mod welcome;
 use std::time::{Duration, Instant};
 
 use velo_core::{Chapter, Micros};
+use velo_render::Turn;
 use velo_render::ui::{Painter, Rect};
 
 pub use bar::{chapter_at, frame, peek_step};
 pub use list::Cover;
-pub use menu::Do;
+pub use menu::{Do, Item, first as first_menu, turns as turn_items};
 pub use messages::Flash;
 pub use panel::{Kind, Row, tab};
 #[cfg(test)]
@@ -81,8 +82,8 @@ pub enum Hit {
     /// A choice in the settings panel: (row, option).
     Choice(Setting, u8),
     Slider(Setting),
-    /// An item of the right-button menu.
-    Menu(usize),
+    /// An item of the right-button menu, or (`true`) of the one beside it.
+    Menu(bool, usize),
     /// Elsewhere inside an open panel.
     Panel,
 }
@@ -98,6 +99,7 @@ pub enum Setting {
     Speed,
     Aspect,
     Rotation,
+    Mirror,
     Brightness,
     Contrast,
     Saturation,
@@ -154,8 +156,10 @@ pub struct View<'a> {
     /// Tiles with the frames of the A-B range, as far as they are there.
     pub strip: [Option<usize>; STRIP],
     /// Picture for the time under the pointer on the seek bar, and its shape
-    /// (width / height).
+    /// (width / height) before `turn`.
     pub peek: Option<(usize, f32)>,
+    /// How the user has turned the picture.
+    pub turn: Turn,
     pub chapters: &'a [Chapter],
     /// Loop points: start, and end once it is set.
     pub loop_ab: Option<(Micros, Option<Micros>)>,

@@ -1,4 +1,4 @@
-//! How the picture sits in the window (aspect, zoom, rotation) and its tone
+//! How the picture sits in the window (aspect, zoom, turn) and its tone
 //! (brightness, contrast, saturation). Plain arithmetic, folded into the
 //! shader's uniforms, so none of it costs anything per pixel.
 
@@ -41,14 +41,60 @@ impl Tone {
     }
 }
 
+/// One of the eight ways to lay a picture down: mirrored left to right or not,
+/// then turned clockwise by quarters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// 0 to 3.
+    pub quarters: u8,
+    pub mirrored: bool,
+}
+
+impl Turn {
+    pub const RIGHT: Turn = Turn::quarters(1);
+    pub const HALF: Turn = Turn::quarters(2);
+    pub const LEFT: Turn = Turn::quarters(3);
+    /// Left and right change places.
+    pub const MIRROR: Turn = Turn { quarters: 0, mirrored: true };
+    /// Top and bottom change places.
+    pub const FLIP: Turn = Turn { quarters: 2, mirrored: true };
+
+    pub const fn quarters(n: u8) -> Turn {
+        Turn { quarters: n % 4, mirrored: false }
+    }
+
+    /// This one, and `next` done to what it shows.
+    pub fn then(self, next: Turn) -> Turn {
+        // Seen in a mirror, a turn goes the other way.
+        let mine = if next.mirrored { 4 - self.quarters } else { self.quarters };
+        Turn { quarters: (mine + next.quarters) % 4, mirrored: self.mirrored != next.mirrored }
+    }
+
+    /// Whether width and height change places.
+    pub fn sideways(self) -> bool {
+        self.quarters % 2 == 1
+    }
+
+    /// Matrix from screen to texture coordinates, both centred on zero with
+    /// y pointing down.
+    pub(crate) fn matrix(self) -> [f32; 4] {
+        let [a, b, c, d] = match self.quarters % 4 {
+            0 => [1.0, 0.0, 0.0, 1.0],
+            1 => [0.0, 1.0, -1.0, 0.0],
+            2 => [-1.0, 0.0, 0.0, -1.0],
+            _ => [0.0, -1.0, 1.0, 0.0],
+        };
+        if self.mirrored { [-a, -b, c, d] } else { [a, b, c, d] }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub aspect: Aspect,
     pub zoom: f32,
     /// Shift of the picture's centre, in window half-sizes (right, up).
     pub pan: (f32, f32),
-    /// Quarter turns clockwise.
-    pub quarters: u8,
+    pub turn: Turn,
     /// Displayed width of a source pixel divided by its height.
     pub pixel_aspect: f32,
     pub tone: Tone,
@@ -56,7 +102,7 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        Self { aspect: Aspect::Fit, zoom: 1.0, pan: (0.0, 0.0), quarters: 0, pixel_aspect: 1.0, tone: Tone::default() }
+        Self { aspect: Aspect::Fit, zoom: 1.0, pan: (0.0, 0.0), turn: Turn::default(), pixel_aspect: 1.0, tone: Tone::default() }
     }
 }
 
@@ -71,7 +117,7 @@ impl View {
     /// Size of the picture as it should look, in source pixels.
     pub fn shown_size(&self, video: (u32, u32)) -> (f32, f32) {
         let (w, h) = (video.0.max(1) as f32 * self.pixel_aspect, video.1.max(1) as f32);
-        if self.quarters % 2 == 1 { (h, w) } else { (w, h) }
+        if self.turn.sideways() { (h, w) } else { (w, h) }
     }
 
     pub(crate) fn place(&self, video: (u32, u32), window: (u32, u32)) -> Place {
@@ -103,17 +149,6 @@ impl View {
         self.pan = (self.pan.0 + d.0, self.pan.1 + d.1);
         self.pan = self.place(video, window).shift;
     }
-
-    /// Matrix from screen to texture coordinates, both centred on zero with
-    /// y pointing down.
-    pub(crate) fn turn(&self) -> [f32; 4] {
-        match self.quarters % 4 {
-            0 => [1.0, 0.0, 0.0, 1.0],
-            1 => [0.0, 1.0, -1.0, 0.0],
-            2 => [-1.0, 0.0, 0.0, -1.0],
-            _ => [0.0, -1.0, 1.0, 0.0],
-        }
-    }
 }
 
 #[cfg(test)]
@@ -139,24 +174,45 @@ mod tests {
 
     #[test]
     fn rotation_swaps_the_sides_after_pixel_shape() {
-        let v = View { quarters: 1, ..View::default() };
+        let v = View { turn: Turn::RIGHT, ..View::default() };
         near(v.shown_size(HD), (1080.0, 1920.0));
         near(v.place(HD, (1080, 1920)).scale, (1.0, 1.0));
-        let dvd = View { quarters: 1, pixel_aspect: 64.0 / 45.0, ..View::default() };
+        let dvd = View { turn: Turn::RIGHT, pixel_aspect: 64.0 / 45.0, ..View::default() };
         near(dvd.shown_size((720, 576)), (576.0, 1024.0));
     }
 
     #[test]
     fn a_clockwise_turn_shows_the_bottom_left_corner_at_the_top_left() {
-        let at = |v: View, x: f32, y: f32| {
-            let m = v.turn();
-            (m[0] * x + m[1] * y + 0.5, m[2] * x + m[3] * y + 0.5)
-        };
-        let q = |quarters| View { quarters, ..View::default() };
-        near(at(q(0), -0.5, -0.5), (0.0, 0.0));
-        near(at(q(1), -0.5, -0.5), (0.0, 1.0));
-        near(at(q(2), -0.5, -0.5), (1.0, 1.0));
-        near(at(q(3), -0.5, -0.5), (1.0, 0.0));
+        near(corner(Turn::default()), (0.0, 0.0));
+        near(corner(Turn::RIGHT), (0.0, 1.0));
+        near(corner(Turn::HALF), (1.0, 1.0));
+        near(corner(Turn::LEFT), (1.0, 0.0));
+        near(corner(Turn::MIRROR), (1.0, 0.0));
+        near(corner(Turn::FLIP), (0.0, 1.0));
+    }
+
+    /// Texture coordinates shown at the top left of the screen.
+    fn corner(t: Turn) -> (f32, f32) {
+        let m = t.matrix();
+        (0.5 - 0.5 * (m[0] + m[1]), 0.5 - 0.5 * (m[2] + m[3]))
+    }
+
+    #[test]
+    fn turns_add_up_as_they_are_seen() {
+        let all = (0..8).map(|i| Turn { quarters: i % 4, mirrored: i > 3 });
+        for a in all.clone() {
+            for b in all.clone() {
+                // Undoing `b` on the screen, then `a`, leads to the picture.
+                let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.matrix(), b.matrix());
+                let both = [a0 * b0 + a1 * b2, a0 * b1 + a1 * b3, a2 * b0 + a3 * b2, a2 * b1 + a3 * b3];
+                assert_eq!(a.then(b).matrix(), both, "{a:?} then {b:?}");
+            }
+            assert_eq!(a.then(Turn::RIGHT).then(Turn::LEFT), a);
+            assert_eq!(a.then(Turn::HALF).then(Turn::HALF), a);
+            assert_eq!(a.then(Turn::MIRROR).then(Turn::MIRROR), a);
+            assert_eq!(a.then(Turn::FLIP).then(Turn::FLIP), a);
+            assert_eq!(a.then(Turn::MIRROR).then(Turn::HALF), a.then(Turn::FLIP));
+        }
     }
 
     #[test]

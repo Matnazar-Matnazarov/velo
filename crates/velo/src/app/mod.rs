@@ -3,6 +3,7 @@
 //! `Player` holds everything; what it does is split by subject over the
 //! submodules.
 
+mod context;
 mod files;
 mod input;
 mod options;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use velo_core::{Micros, VideoFrame};
 use velo_render::ui::{Icon, Painter};
-use velo_render::{Aspect, Renderer};
+use velo_render::{Aspect, Renderer, Turn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -26,7 +27,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::clock::Clock;
 use crate::lang::{Lang, fill, t};
-use crate::ui::{self, Cover, Do, Flash, Hit, Kind, Osd, Row, STRIP, Setting, View, tab, welcome};
+use crate::ui::{self, Cover, Do, Flash, Hit, Item, Kind, Osd, Row, STRIP, Setting, View, tab, welcome};
 use crate::{desktop, lang, library, shot, subs, tracks};
 use crate::pipeline::{Output, Pipeline};
 use crate::playlist::{After, Playlist, Repeat};
@@ -149,8 +150,9 @@ struct Player {
     range_done: bool,
     /// Placement and tone of the picture.
     view: velo_render::View,
-    /// Turn the file itself asks for, in quarters.
-    file_quarters: u8,
+    /// Turn the file itself asks for, and what the user did after it.
+    file_turn: Turn,
+    turn: Turn,
     /// Show one more picture although playback is paused.
     stepping: bool,
     /// Pictures were stepped through, so sound has to catch up on resume.
@@ -280,7 +282,8 @@ impl Player {
             loop_ab: None,
             range_done: false,
             view: velo_render::View::default(),
-            file_quarters: 0,
+            file_turn: Turn::default(),
+            turn: Turn::default(),
             stepping: false,
             stepped: false,
             panning: false,
@@ -488,7 +491,10 @@ impl ApplicationHandler<Wake> for Player {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                if steps != 0.0 && self.osd.over_list() {
+                if steps != 0.0 && self.osd.menu.is_some() {
+                    self.osd.scroll_menu(if steps > 0.0 { -2 } else { 2 });
+                    self.window().request_redraw();
+                } else if steps != 0.0 && self.osd.over_list() {
                     self.osd.scroll_list(if steps > 0.0 { -3 } else { 3 });
                     self.window().request_redraw();
                 } else if steps != 0.0 && self.pipeline.is_some() && self.modifiers.control_key() {

@@ -68,11 +68,12 @@ impl Player {
         self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
         self.subs.open(&self.path, &pipeline.info.subtitle_tracks);
         // Shape and tone carry over to the next file; the rest is per video.
-        self.file_quarters = (pipeline.info.video.rotation / 90) as u8;
+        self.file_turn = Turn::quarters((pipeline.info.video.rotation / 90) as u8);
+        self.turn = Turn::default();
         self.view = velo_render::View {
             aspect: self.view.aspect,
             tone: self.view.tone,
-            quarters: self.file_quarters,
+            turn: self.file_turn,
             pixel_aspect: pipeline.info.video.pixel_aspect,
             ..Default::default()
         };

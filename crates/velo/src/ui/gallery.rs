@@ -158,9 +158,36 @@ fn gallery() {
         (v.paused, v.speed, v.muted, v.subtitles_on, v.remaining) = (true, 1.25, true, true, true);
         over(o, layout(hd, true).shot);
     });
-    shot("menu", hd, |o, _| {
-        o.open_menu((420.0, 120.0));
-        o.pointer = Some((500.0, 240.0));
+    let shapes = [t().aspect_fit, t().aspect_fill, t().aspect_stretch, "16:9", "4:3"];
+    let picture = || {
+        let mut v = turn_items();
+        v.push(Item::new(Do::Title, t().aspect_row.split("  ").next().unwrap(), "Z").apart());
+        v.extend((0u8..).zip(shapes).map(|(i, n)| Item::new(Do::Choose(Setting::Aspect, i), n, "").on(i == 0)));
+        v.push(Item::new(Do::Zoom(1), t().zoom_in, "Ctrl +").icon(Icon::ZoomIn).apart());
+        v.push(Item::new(Do::Zoom(-1), t().zoom_out, "Ctrl \u{2212}").icon(Icon::ZoomOut));
+        v.push(Item::new(Do::Reset, t().picture_reset, "").icon(Icon::Picture));
+        v
+    };
+    for (name, size, at) in [
+        ("menu", hd, (300.0, 70.0)),
+        ("menu-at-the-edge", hd, (1000.0, 500.0)),
+        ("menu-low", (700.0, 360.0), (60.0, 60.0)),
+        ("menu-narrow", (430.0, 400.0), (60.0, 30.0)),
+    ] {
+        shot(name, size, |o, _| {
+            o.size = size;
+            o.open_menu(at);
+            o.fill_menu(first_menu(true, false), Vec::new());
+            o.open_more(tab::PICTURE);
+            o.fill_menu(first_menu(true, false), picture());
+            o.enter_more();
+        });
+    }
+    shot("bar-turned", hd, |o, v| {
+        over(o, layout(hd, true).seek);
+        (v.peek, v.turn) = (Some((0, 16.0 / 9.0)), Turn::RIGHT);
+        v.loop_ab = Some((20 * MIN, Some(70 * MIN)));
+        v.strip = [Some(0); STRIP];
     });
     shot("list", hd, |o, v| {
         (o.size, v.shuffle, v.repeat) = (hd, true, Repeat::One);
@@ -184,10 +211,11 @@ fn gallery() {
             choices(
                 Setting::Aspect,
                 t().aspect_row,
-                &[t().aspect_fit, t().aspect_fill, t().aspect_stretch, "16:9", "4:3"],
+                &shapes,
                 0,
             ),
             choices(Setting::Rotation, t().rotation_row, &["0°", "90°", "180°", "270°"], 0),
+            choices(Setting::Mirror, t().mirror_row, &[t().off, t().on], 0),
             slider(Setting::Brightness, t().brightness, 0.62, "+12"),
             slider(Setting::Contrast, t().contrast, 0.5, "100"),
             slider(Setting::Saturation, t().saturation, 0.3, "60"),
@@ -240,10 +268,10 @@ fn gallery() {
     // All icons, large.
     let mut p = Painter::new();
     p.scale = 2.0;
-    p.rect(Rect::new(0.0, 0.0, 640.0, 340.0), 0.0, ink(1.0));
+    p.rect(Rect::new(0.0, 0.0, 640.0, 420.0), 0.0, ink(1.0));
     for (i, icon) in Icon::ALL.into_iter().enumerate() {
         let at = ((i % 8) as f32 * 78.0 + 45.0, (i / 8) as f32 * 80.0 + 45.0);
         p.icon(icon, at, 56.0, white(0.95));
     }
-    save("icons", &mut p, (640.0, 340.0));
+    save("icons", &mut p, (640.0, 420.0));
 }

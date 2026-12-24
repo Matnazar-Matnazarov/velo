@@ -62,7 +62,7 @@ impl Osd {
             let r = Rect::new(s.frames.x + i as f32 * one + 1.0, s.frames.y, one - 2.0, s.frames.h);
             p.rect(r, 4.0, white(0.07 * a));
             if let Some(tile) = tile {
-                p.tile(*tile, r, 4.0, a);
+                p.turned_tile(*tile, r, 4.0, a, v.turn);
             }
         }
         if (from..=to).contains(&v.position) {

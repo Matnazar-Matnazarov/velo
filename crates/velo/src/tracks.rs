@@ -88,6 +88,10 @@ impl SubTracks {
         self.tracks.iter().map(|t| t.short.clone())
     }
 
+    pub fn full_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.tracks.iter().map(|t| t.subs.name.as_str())
+    }
+
     pub fn selected(&self) -> Option<usize> {
         (!self.off && self.at < self.tracks.len()).then_some(self.at)
     }

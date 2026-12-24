@@ -87,12 +87,13 @@ cargo build --release       # or only build it
 | | |
 | --- | --- |
 | <img src="docs/images/list.webp" alt="The list of videos"> | **Playlist of the folder**<br>Every video with a picture, its length and size. The one under the pointer plays a short silent piece. Repeat and shuffle are at the top. |
-| <img src="docs/images/settings-picture.webp" alt="Settings of the picture"> | **Picture and sound**<br>Aspect, zoom, rotation, brightness, contrast and saturation. Volume up to 200 % without crackling. Speed from 0.25× to 3× with the pitch kept. |
-| <img src="docs/images/menu.webp" alt="The menu"> | **A menu that knows the keys**<br>Everything is under the right mouse button, with its key next to it. |
+| <img src="docs/images/settings-picture.webp" alt="Settings of the picture"> | **Picture and sound**<br>Aspect, zoom, brightness, contrast and saturation. Volume up to 200 % without crackling. Speed from 0.25× to 3× with the pitch kept. |
+| <img src="docs/images/menu.webp" alt="The menu"> | **A menu that does it**<br>Speed, tracks, subtitles, turning and more under the right mouse button, one click away, with the key next to each. |
 | <img src="docs/images/welcome.webp" alt="The start screen"> | **Start screen**<br>Recent videos and how far you were in each. |
 
 Also:
 
+- turning the picture left, right and upside down, and mirroring it
 - pictures over the seek bar, chapters, stepping by single frames
 - audio and subtitle tracks, SRT and WebVTT files, subtitle delay and size
 - A-B repeat with marks you can drag and the frames between them
@@ -153,7 +154,8 @@ tone mapping.
 | <kbd>G</kbd> / <kbd>H</kbd> | subtitles earlier / later |
 | <kbd>Z</kbd> | aspect: original, fill, stretch, 16:9, 4:3 |
 | <kbd>Ctrl</kbd>+wheel, <kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | zoom (drag to move the picture) |
-| <kbd>T</kbd> | rotate by 90° |
+| <kbd>T</kbd> / <kbd>Shift</kbd>+<kbd>T</kbd> | turn right / left |
+| <kbd>E</kbd> / <kbd>Shift</kbd>+<kbd>E</kbd> | mirror left to right / top to bottom |
 | <kbd>C</kbd> | save the current picture and copy it |
 | <kbd>I</kbd> | technical details |
 | <kbd>S</kbd> | settings |

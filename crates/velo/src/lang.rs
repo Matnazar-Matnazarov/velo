@@ -114,6 +114,7 @@ texts! {
     zoom: "Masshtab {}%", "Масштаб {}%", "Zoom {}%";
     aspect: "Nisbat: {}", "Формат: {}", "Aspect: {}";
     turned: "Burish {}°", "Поворот {}°", "Rotation {}°";
+    turned_mirrored: "Burish {}°, ko‘zgu aksi", "Поворот {}°, зеркально", "Rotation {}°, mirrored";
     speed: "Tezlik {}", "Скорость {}", "Speed {}";
     muted: "Ovoz o‘chirildi", "Звук выключен", "Muted";
     subtitle: "Subtitr: {}", "Субтитры: {}", "Subtitles: {}";
@@ -154,6 +155,8 @@ texts! {
     aspect_fill: "To‘la", "Залить", "Fill";
     aspect_stretch: "Cho‘zish", "Тянуть", "Stretch";
     rotation_row: "Burish  T", "Поворот  T", "Rotation  T";
+    mirror_row: "Ko‘zgu aksi  E", "Зеркально  E", "Mirror  E";
+    on: "Yoniq", "Вкл.", "On";
     brightness: "Yorqinlik", "Яркость", "Brightness";
     contrast: "Kontrast, %", "Контраст, %", "Contrast, %";
     saturation: "Rang to‘yinganligi, %", "Насыщенность, %", "Saturation, %";
@@ -210,6 +213,20 @@ texts! {
     menu_range: "A–B oraliq", "Отрезок A–B", "A–B range";
     menu_shot: "Kadrni saqlash", "Сохранить кадр", "Save this frame";
     menu_fullscreen: "To‘liq ekran", "Во весь экран", "Fullscreen";
+    menu_windowed: "Oynaga qaytish", "Вернуться в окно", "Leave fullscreen";
+    menu_settings: "Sozlamalar", "Настройки", "Settings";
+    menu_mute: "Ovozsiz", "Без звука", "Mute";
+    turn_right: "O‘ngga burish", "Повернуть вправо", "Turn right";
+    turn_left: "Chapga burish", "Повернуть влево", "Turn left";
+    turn_half: "Teskari qilish", "Перевернуть", "Turn upside down";
+    mirror_sides: "Ko‘zgu: chap–o‘ng", "Отразить слева направо", "Mirror left to right";
+    mirror_top: "Ko‘zgu: tepa–past", "Отразить сверху вниз", "Mirror top to bottom";
+    zoom_in: "Yaqinlashtirish", "Приблизить", "Zoom in";
+    zoom_out: "Uzoqlashtirish", "Отдалить", "Zoom out";
+    picture_reset: "Asl holiga qaytarish", "Вернуть как было", "Reset the picture";
+    picture_was_reset: "Rasm asl holida", "Картинка без изменений", "Picture reset";
+    subtitles_earlier: "Ertaroq", "Раньше", "Earlier";
+    subtitles_later: "Kechroq", "Позже", "Later";
     menu_info: "Texnik ma’lumot", "Технические сведения", "Technical details";
     quit: "Chiqish", "Выход", "Quit";
 
@@ -230,7 +247,7 @@ texts! {
 }
 
 /// Keys and what they do.
-const HELP: [(&str, [&str; 3]); 27] = [
+const HELP: [(&str, [&str; 3]); 28] = [
     ("Space, K", ["ijro / pauza", "играть / пауза", "play / pause"]),
     ("← →", ["qisqa sakrash", "перемотка", "skip"]),
     ("Shift+← →, J L", ["uzoq sakrash", "длинная перемотка", "long skip"]),
@@ -249,7 +266,8 @@ const HELP: [(&str, [&str; 3]); 27] = [
     ("G H", ["subtitr ertaroq / kechroq", "субтитры раньше / позже", "subtitles earlier / later"]),
     ("Z", ["ekranga joylash", "размер картинки", "fit to window"]),
     ("Ctrl + − 0", ["masshtab (yoki Ctrl+g‘ildirak)", "масштаб (или Ctrl+колесо)", "zoom (or Ctrl+wheel)"]),
-    ("T", ["90° burish", "повернуть на 90°", "rotate by 90°"]),
+    ("T, Shift+T", ["o‘ngga / chapga burish", "повернуть вправо / влево", "turn right / left"]),
+    ("E, Shift+E", ["ko‘zgu: yon / tepa-past", "отразить по сторонам / сверху вниз", "mirror sideways / top to bottom"]),
     ("C", ["kadrni rasmga olish", "сохранить кадр", "save this frame"]),
     ("I", ["texnik ma’lumot", "технические сведения", "technical details"]),
     ("S", ["sozlamalar", "настройки", "settings"]),
