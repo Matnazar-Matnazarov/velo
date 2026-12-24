@@ -16,6 +16,7 @@ impl Player {
         let (proxy, hungry) = (self.proxy.clone(), self.hungry.clone());
         hungry.store(true, Ordering::SeqCst);
         let mut audio_out = None;
+        let mut no_device = None;
         let open_audio = |a: &velo_core::StreamInfo| match velo_audio::AudioOutput::open(a.sample_rate) {
             Ok(o) => {
                 let sink = o.sink();
@@ -24,14 +25,16 @@ impl Player {
             }
             Err(e) => {
                 log::warn!("no sound: {e}");
+                no_device = Some(e.to_string());
                 None
             }
         };
-        let pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
+        let mut pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
             if hungry.swap(false, Ordering::SeqCst) {
                 let _ = proxy.send_event(Wake::Frames);
             }
         })?;
+        pipeline.info.no_sound = pipeline.info.no_sound.take().or(no_device);
         if let Some(o) = audio_out {
             self.clock.attach_audio(o);
         }
@@ -189,10 +192,16 @@ impl Player {
         }
     }
 
+    /// Goes on where the video was left, and says so if it has no sound.
     pub(super) fn resume_position(&mut self) {
         if let Some(at) = self.positions.get(&self.path) {
             self.seek_to(at);
             self.osd.flash(Flash::Text(fill(t().resuming, &[&ui::format_time(at)])));
+            self.osd.poke();
+        }
+        // Silence without a reason looks like a broken player.
+        if let Some(e) = self.pipeline.as_ref().and_then(|p| p.info.no_sound.as_ref()) {
+            self.osd.flash(Flash::Text(fill(t().no_sound, &[e])));
             self.osd.poke();
         }
     }

@@ -41,6 +41,17 @@ fn rotation(a: i32, b: i32) -> u16 {
     }
 }
 
+/// What an `mp4a` track really holds: despite the name not always AAC. The
+/// numbers are registered at mp4ra.org.
+fn mp4a_codec(object_type: Option<u8>) -> Codec {
+    match object_type {
+        None | Some(0x40 | 0x66..=0x68) => Codec::Aac,
+        // MPEG audio of version 2 and 1.
+        Some(0x69 | 0x6b) => Codec::Mp3,
+        _ => Codec::Unknown,
+    }
+}
+
 /// AudioSpecificConfig for AAC from the fields re_mp4 exposes.
 fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
     // HE-AAC (SBR, 5) and HE-AACv2 (PS, 29) carry an AAC-LC core; the
@@ -281,7 +292,10 @@ impl Mp4Demuxer {
                 (Some(TrackKind::Video), StsdBoxContent::Vp08(_)) => (StreamKind::Video, Codec::Vp8),
                 (Some(TrackKind::Video), StsdBoxContent::Vp09(_)) => (StreamKind::Video, Codec::Vp9),
                 (Some(TrackKind::Video), StsdBoxContent::Av01(_)) => (StreamKind::Video, Codec::Av1),
-                (Some(TrackKind::Audio), StsdBoxContent::Mp4a(_)) => (StreamKind::Audio, Codec::Aac),
+                (Some(TrackKind::Audio), StsdBoxContent::Mp4a(a)) => {
+                    let kind = a.esds.as_ref().map(|e| e.es_desc.dec_config.object_type_indication);
+                    (StreamKind::Audio, mp4a_codec(kind))
+                }
                 // re_mp4 does not know Opus and leaves such tracks without a kind.
                 (_, StsdBoxContent::Unknown(f)) if f.value == *b"Opus" => {
                     (StreamKind::Audio, Codec::Opus)
@@ -301,8 +315,9 @@ impl Mp4Demuxer {
                 _ => None,
             };
             let (extradata, sample_rate, channels) = match content {
+                // Only AAC describes itself there.
                 StsdBoxContent::Mp4a(a) => {
-                    let asc = a.esds.as_ref().map(|e| {
+                    let asc = a.esds.as_ref().filter(|_| codec == Codec::Aac).map(|e| {
                         let d = &e.es_desc.dec_config.dec_specific;
                         aac_config(d.profile, d.freq_index, d.chan_conf)
                     });
@@ -478,6 +493,15 @@ mod tests {
         assert_eq!(rotation(-one, 0), 180);
         assert_eq!(rotation(0, -one), 270);
         assert_eq!(rotation(0, 0), 0);
+    }
+
+    /// MP3 taken for AAC was a film without sound.
+    #[test]
+    fn mp4a_is_not_always_aac() {
+        assert_eq!([None, Some(0x40), Some(0x67)].map(mp4a_codec), [Codec::Aac; 3]);
+        assert_eq!([0x69, 0x6b].map(|t| mp4a_codec(Some(t))), [Codec::Mp3; 2]);
+        // AC-3 and DTS.
+        assert_eq!([0xa5, 0xa9].map(|t| mp4a_codec(Some(t))), [Codec::Unknown; 2]);
     }
 
     /// Boxes too small for their own header used to be read for ever.
