@@ -71,7 +71,8 @@ from the Store, which many computers already have.
 
 ### From source
 
-Needs Rust 1.92 or newer and `nasm`; on Linux also `clang`, `libva` and `alsa-lib` with their headers.
+Needs Rust 1.92 or newer and `nasm`; on Linux also `clang`, `libva`, `libgbm` and `alsa-lib` with their headers
+([the packages](CONTRIBUTING.md#building)).
 
 ```sh
 git clone https://github.com/Matnazar-Matnazarov/velo

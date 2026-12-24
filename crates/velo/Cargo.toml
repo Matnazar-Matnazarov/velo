@@ -45,7 +45,7 @@ velo-core.workspace = true
 velo-demux.workspace = true
 velo-video = { path = "../velo-video" }
 velo-render = { path = "../velo-render" }
-velo-audio = { path = "../velo-audio" }
+velo-audio.workspace = true
 log.workspace = true
 png = "0.18"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

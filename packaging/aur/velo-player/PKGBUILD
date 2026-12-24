@@ -7,7 +7,7 @@ arch=(x86_64)
 url="https://github.com/Matnazar-Matnazarov/velo"
 license=(MIT)
 depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libva libxkbcommon vulkan-icd-loader wayland)
-makedepends=(cargo clang nasm)
+makedepends=(cargo clang mesa nasm)
 optdepends=(
   'intel-media-driver: decoding on Intel graphics'
   'libva-mesa-driver: decoding on AMD graphics'

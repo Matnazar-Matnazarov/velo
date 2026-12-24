@@ -21,7 +21,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git gcc g++ make nasm clang libclang-dev libva-dev libasound2-dev pkg-config dpkg-dev file
+            ca-certificates curl git gcc g++ make nasm clang libclang-dev libva-dev libgbm-dev libasound2-dev pkg-config dpkg-dev file
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

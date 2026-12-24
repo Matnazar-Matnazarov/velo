@@ -19,9 +19,9 @@ What helps most:
 Rust 1.92 or newer and `nasm`, and on Linux:
 
 ```sh
-sudo pacman -S nasm clang libva alsa-lib                                        # Arch
-sudo apt install nasm clang libclang-dev libva-dev libasound2-dev pkg-config    # Debian, Ubuntu
-sudo dnf install nasm clang-devel libva-devel alsa-lib-devel                    # Fedora
+sudo pacman -S nasm clang libva mesa alsa-lib                                               # Arch
+sudo apt install nasm clang libclang-dev libva-dev libgbm-dev libasound2-dev pkg-config    # Debian, Ubuntu
+sudo dnf install nasm clang-devel libva-devel mesa-libgbm-devel alsa-lib-devel              # Fedora
 ```
 
 On Windows: the Visual Studio Build Tools with C++.

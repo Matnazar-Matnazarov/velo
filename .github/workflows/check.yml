@@ -12,7 +12,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Short videos that the tests play on both systems.
+  clips:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: ./scripts/make-fixtures.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clips
+          path: /var/tmp/velo-fixtures
+          retention-days: 3
+
   linux:
+    needs: clips
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -20,23 +34,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm clang libclang-dev libva-dev libasound2-dev pkg-config ffmpeg mesa-vulkan-drivers
+            nasm clang libclang-dev libva-dev libgbm-dev libasound2-dev pkg-config mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Test clips
-        run: ./scripts/make-fixtures.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: clips
           path: /var/tmp/velo-fixtures
-          retention-days: 3
       - run: ./scripts/check.sh
 
   windows:
-    # Its tests play the clips made on Linux.
-    needs: linux
+    needs: clips
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
