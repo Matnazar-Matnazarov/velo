@@ -57,6 +57,21 @@ struct Shared {
     meter: Mutex<(Instant, usize, usize)>,
 }
 
+/// Twice as loud as recorded.
+pub const MAX_VOLUME: f32 = 2.0;
+
+/// `s` at volume `v`. Above 100 % peaks are bent instead of cut off, which
+/// would crackle; quiet sound is amplified in full.
+fn louder(s: f32, v: f32) -> f32 {
+    const KNEE: f32 = 0.7;
+    let x = s * v;
+    if v <= 1.0 || x.abs() <= KNEE {
+        return x;
+    }
+    let over = (x.abs() - KNEE) / (1.0 - KNEE);
+    (KNEE + (1.0 - KNEE) * over.tanh()).copysign(x)
+}
+
 impl Shared {
     fn speed(&self) -> f64 {
         f32::from_bits(self.speed.load(Ordering::Relaxed)) as f64
@@ -80,7 +95,7 @@ impl Shared {
         if !paused {
             let n = out.len().min(ring.samples.len());
             for (o, s) in out.iter_mut().zip(ring.samples.drain(..n)) {
-                *o = T::from_sample(s * vol);
+                *o = T::from_sample(louder(s, vol));
                 taken += 1;
             }
         }
@@ -277,7 +292,7 @@ impl AudioOutput {
     }
 
     pub fn set_volume(&self, v: f32) {
-        self.shared.volume.store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+        self.shared.volume.store(v.clamp(0.0, MAX_VOLUME).to_bits(), Ordering::Relaxed);
     }
 
     /// Media time at which the sound queued so far ends.
@@ -369,6 +384,20 @@ fn convert(src: &[f32], sc: usize, dc: usize, sr: u32, dr: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn louder_never_clips_and_never_folds() {
+        assert_eq!((louder(0.5, 1.0), louder(1.0, 1.0), louder(-0.8, 0.5)), (0.5, 1.0, -0.4));
+        assert_eq!(louder(0.2, 2.0), 0.4);
+        let mut last = -1.0f32;
+        for i in -1000..=1000 {
+            let y = louder(i as f32 / 1000.0, 2.0);
+            assert!(y.abs() <= 1.0 && y >= last, "{i}: {y} after {last}");
+            last = y;
+        }
+        // The bend starts without a step.
+        assert!((louder(0.3501, 2.0) - louder(0.3499, 2.0)).abs() < 1e-3);
+    }
 
     #[test]
     fn mono_to_stereo_and_downmix() {

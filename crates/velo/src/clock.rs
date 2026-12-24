@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use velo_audio::AudioOutput;
+use velo_audio::{AudioOutput, MAX_VOLUME};
 use velo_core::Micros;
 
 /// Audio and system clocks may differ this much before the clock is moved.
@@ -171,7 +171,7 @@ impl Clock {
     }
 
     pub fn change_volume(&mut self, delta: f32) -> f32 {
-        self.volume = (self.volume + delta).clamp(0.0, 1.5);
+        self.volume = (self.volume + delta).clamp(0.0, MAX_VOLUME);
         self.muted = false;
         self.apply_volume();
         self.volume
