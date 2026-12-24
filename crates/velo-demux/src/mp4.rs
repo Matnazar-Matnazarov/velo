@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrexBox, TrunBox};
@@ -52,6 +52,58 @@ fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
     ]
 }
 
+/// A box in memory, for the parser. A damaged box may say that it is empty or
+/// smaller than its own header, which sends the parser back to where it was,
+/// for ever; so there is a limit to how much it may read.
+struct Contents {
+    bytes: Cursor<Vec<u8>>,
+    /// Reads, seeks and bytes until the box is given up on.
+    left: u64,
+}
+
+impl Contents {
+    fn new(bytes: Vec<u8>) -> Self {
+        // The parser goes over a sound box about once.
+        let left = bytes.len() as u64 * 8 + (64 << 10);
+        Self { bytes: Cursor::new(bytes), left }
+    }
+
+    fn len(&self) -> u64 {
+        self.bytes.get_ref().len() as u64
+    }
+
+    fn spend(&mut self, work: usize) -> io::Result<()> {
+        self.left = self
+            .left
+            .checked_sub(work as u64 + 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "boxes that go round in circles"))?;
+        Ok(())
+    }
+}
+
+impl Read for Contents {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.spend(buf.len())?;
+        self.bytes.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        self.spend(buf.len())?;
+        self.bytes.read_exact(buf)
+    }
+}
+
+impl Seek for Contents {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.spend(0)?;
+        self.bytes.seek(to)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.bytes.stream_position()
+    }
+}
+
 /// A box at the top level of the file.
 struct TopBox {
     name: [u8; 4],
@@ -64,14 +116,14 @@ struct TopBox {
 impl TopBox {
     /// Its contents, after eight bytes in place of the header: the parser
     /// looks back at where that would be.
-    fn read(&self, file: &File) -> Option<Cursor<Vec<u8>>> {
+    fn read(&self, file: &File) -> Option<Contents> {
         if self.len > 256 << 20 {
             return None;
         }
         let mut buf = vec![0u8; 8 + (self.len - self.header) as usize];
         read_exact_at(file, &mut buf[8..], self.at + self.header).ok()?;
-        let mut c = Cursor::new(buf);
-        c.set_position(8);
+        let mut c = Contents::new(buf);
+        c.bytes.set_position(8);
         Some(c)
     }
 }
@@ -185,9 +237,9 @@ impl Mp4Demuxer {
             .find(|b| &b.name == b"moov")
             .and_then(|b| b.read(&file))
             .ok_or_else(|| Error::Malformed("mp4: no index (moov)".into()))?;
-        let whole = raw_moov.get_ref().len() as u64;
+        let whole = raw_moov.len();
         let mut moov = MoovBox::read_box(&mut raw_moov, whole).map_err(malformed)?;
-        let raw_moov = raw_moov.into_inner();
+        let raw_moov = raw_moov.bytes.into_inner();
         // Files recorded in fragments continue the index all over the file.
         let mut fragments: HashMap<u32, Pieces> = HashMap::new();
         if let Some(mvex) = &moov.mvex {
@@ -201,7 +253,7 @@ impl Mp4Demuxer {
             }
             for b in top_boxes(&file, size).filter(|b| &b.name == b"moof") {
                 let Some(mut raw) = b.read(&file) else { break };
-                let whole = raw.get_ref().len() as u64;
+                let whole = raw.len();
                 match MoofBox::read_box(&mut raw, whole) {
                     Ok(moof) => add_fragment(&moof, b.at, &mvex.trexs, &mut fragments),
                     Err(e) => {
@@ -426,6 +478,23 @@ mod tests {
         assert_eq!(rotation(-one, 0), 180);
         assert_eq!(rotation(0, -one), 270);
         assert_eq!(rotation(0, 0), 0);
+    }
+
+    /// Boxes too small for their own header used to be read for ever.
+    #[test]
+    fn boxes_that_go_nowhere_are_refused() {
+        let path = std::env::temp_dir().join(format!("velo-circles-{}.mp4", std::process::id()));
+        for (name, size) in [(b"free", 0u32), (b"free", 4), (b"trak", 0), (b"udta", 0), (b"meta", 7)] {
+            let mut file = 24u32.to_be_bytes().to_vec();
+            file.extend(b"moov");
+            file.extend(size.to_be_bytes());
+            file.extend(name);
+            file.extend([0; 8]);
+            std::fs::write(&path, &file).unwrap();
+            let opened = Mp4Demuxer::open(File::open(&path).unwrap());
+            assert!(opened.is_err(), "{} {size}", String::from_utf8_lossy(name));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The tables give the samples that `re_mp4` writes out in full.
