@@ -1,49 +1,19 @@
 //! MP4 / MOV (ISO base media). Only the index (`moov`) is parsed up front;
 //! sample data is read on demand with positioned reads.
 
+use std::collections::HashMap;
 use std::fs::File;
+use std::io::Cursor;
 use std::os::unix::fs::FileExt;
 
 use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
-use re_mp4::{Mp4, StsdBoxContent, TrackKind};
+use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrexBox, TrunBox};
 
-/// What is kept per sample. A film several hours long has millions of them, so
-/// this holds only what playback needs (re_mp4's own record is twice as big).
-#[derive(Clone, Copy)]
-struct Sample {
-    offset: u64,
-    /// Decode time in track ticks.
-    dts: i64,
-    size: u32,
-    /// Composition time minus decode time.
-    cts_offset: i32,
-    duration: u32,
-    sync: bool,
-}
-
-impl Sample {
-    fn pts(&self) -> i64 {
-        self.dts + self.cts_offset as i64
-    }
-}
-
-impl From<&re_mp4::Sample> for Sample {
-    fn from(s: &re_mp4::Sample) -> Self {
-        Self {
-            offset: s.offset,
-            dts: s.decode_timestamp,
-            size: s.size.try_into().unwrap_or(u32::MAX),
-            cts_offset: (s.composition_timestamp - s.decode_timestamp).try_into().unwrap_or(0),
-            duration: s.duration.try_into().unwrap_or(0),
-            sync: s.is_sync,
-        }
-    }
-}
+use crate::samples::{Pieces, Sample, Samples, Table};
 
 struct TrackState {
-    samples: Vec<Sample>,
+    samples: Samples,
     timescale: u64,
-    cursor: usize,
 }
 
 pub struct Mp4Demuxer {
@@ -82,14 +52,35 @@ fn aac_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> {
     ]
 }
 
-/// Finds the Opus sample entry's `dOps` box in `moov` and rebuilds the
-/// `OpusHead` header decoders expect (as Ogg and Matroska carry it).
-/// Returns (OpusHead, channels, input sample rate).
-fn opus_head(file: &File, size: u64) -> Option<(Vec<u8>, u16, u32)> {
-    // Walk the top-level boxes to moov; it is small enough to read whole.
+/// A box at the top level of the file.
+struct TopBox {
+    name: [u8; 4],
+    at: u64,
+    /// Bytes of its header.
+    header: u64,
+    len: u64,
+}
+
+impl TopBox {
+    /// Its contents, after eight bytes in place of the header: the parser
+    /// looks back at where that would be.
+    fn read(&self, file: &File) -> Option<Cursor<Vec<u8>>> {
+        if self.len > 256 << 20 {
+            return None;
+        }
+        let mut buf = vec![0u8; 8 + (self.len - self.header) as usize];
+        file.read_exact_at(&mut buf[8..], self.at + self.header).ok()?;
+        let mut c = Cursor::new(buf);
+        c.set_position(8);
+        Some(c)
+    }
+}
+
+/// The boxes of the file, up to one that is damaged or cut off.
+fn top_boxes(file: &File, size: u64) -> impl Iterator<Item = TopBox> + '_ {
     let mut at = 0u64;
-    let moov = loop {
-        if at + 8 > size {
+    std::iter::from_fn(move || {
+        if at.checked_add(8)? > size {
             return None;
         }
         let mut h = [0u8; 16];
@@ -103,19 +94,67 @@ fn opus_head(file: &File, size: u64) -> Option<(Vec<u8>, u16, u32)> {
         } else if len == 0 {
             len = size - at;
         }
-        if len < header {
+        if len < header || at.checked_add(len)? > size {
             return None;
         }
-        if &h[4..8] == b"moov" {
-            if len > 256 << 20 {
-                return None;
-            }
-            let mut buf = vec![0u8; (len - header) as usize];
-            file.read_exact_at(&mut buf, at + header).ok()?;
-            break buf;
-        }
+        let found = TopBox { name: h[4..8].try_into().ok()?, at, header, len };
         at += len;
-    };
+        Some(found)
+    })
+}
+
+/// Adds the samples of a fragment that starts at `start` in the file.
+fn add_fragment(moof: &MoofBox, start: u64, trexs: &[TrexBox], tracks: &mut HashMap<u32, Pieces>) {
+    // Where the data of the run before this one ended.
+    let mut end = 0u64;
+    for traf in &moof.trafs {
+        let head = &traf.tfhd;
+        let Some(pieces) = tracks.get_mut(&head.track_id) else { continue };
+        let usual = trexs.iter().find(|t| t.track_id == head.track_id);
+        let duration = head.default_sample_duration.or(usual.map(|t| t.default_sample_duration)).unwrap_or(0);
+        let size = head.default_sample_size.or(usual.map(|t| t.default_sample_size)).unwrap_or(0);
+        let flags = head.default_sample_flags.or(usual.map(|t| t.default_sample_flags)).unwrap_or(0);
+        for (n, trun) in traf.truns.iter().enumerate() {
+            let has = |flag: u32| trun.flags & flag != 0;
+            if n == 0 {
+                let base = head.base_data_offset.unwrap_or(start);
+                end = base.saturating_add_signed(trun.data_offset.unwrap_or(0) as i64);
+            }
+            // No fragment is that long; a damaged one may say so.
+            for i in 0..trun.sample_count.min(1 << 20) as usize {
+                let own = |v: &[u32], usual: u32| v.get(i).copied().unwrap_or(usual);
+                let flags = if has(TrunBox::FLAG_SAMPLE_FLAGS) {
+                    own(&trun.sample_flags, flags)
+                } else if i == 0 && has(TrunBox::FLAG_FIRST_SAMPLE_FLAGS) {
+                    trun.first_sample_flags.unwrap_or(flags)
+                } else {
+                    flags
+                };
+                let dts = match pieces.end() {
+                    Some((_, dts)) => dts,
+                    None => traf.tfdt.as_ref().map_or(0, |t| t.base_media_decode_time as i64),
+                };
+                let cts_offset = if has(TrunBox::FLAG_SAMPLE_CTS) { trun.sample_cts.get(i).copied().unwrap_or(0) } else { 0 };
+                let size = own(&trun.sample_sizes, size);
+                pieces.push(Sample {
+                    offset: end,
+                    dts,
+                    size,
+                    cts_offset: cts_offset as i32,
+                    duration: own(&trun.sample_durations, duration),
+                    // The flag says that it is not a keyframe.
+                    sync: flags >> 16 & 1 == 0,
+                });
+                end = end.saturating_add(size as u64);
+            }
+        }
+    }
+}
+
+/// Finds the Opus sample entry's `dOps` box in `moov` and rebuilds the
+/// `OpusHead` header decoders expect (as Ogg and Matroska carry it).
+/// Returns (OpusHead, channels, input sample rate).
+fn opus_head(moov: &[u8]) -> Option<(Vec<u8>, u16, u32)> {
     let i = moov.windows(4).position(|w| w == b"dOps")?;
     let d = moov.get(i + 4..)?;
     // dOps: version, channels, pre-skip (BE), rate (BE), gain (BE), family, [table].
@@ -139,18 +178,50 @@ fn opus_head(file: &File, size: u64) -> Option<(Vec<u8>, u16, u32)> {
 impl Mp4Demuxer {
     pub fn open(file: File) -> Result<Self> {
         let size = file.metadata()?.len();
-        let mp4 = Mp4::read(std::io::BufReader::with_capacity(1 << 16, &file), size)
-            .map_err(|e| Error::Malformed(format!("mp4: {e}")))?;
+        let malformed = |e: re_mp4::Error| Error::Malformed(format!("mp4: {e}"));
+        // A damaged file may be full of empty boxes, hence the limit.
+        let mut raw_moov = top_boxes(&file, size)
+            .take(100_000)
+            .find(|b| &b.name == b"moov")
+            .and_then(|b| b.read(&file))
+            .ok_or_else(|| Error::Malformed("mp4: no index (moov)".into()))?;
+        let whole = raw_moov.get_ref().len() as u64;
+        let mut moov = MoovBox::read_box(&mut raw_moov, whole).map_err(malformed)?;
+        let raw_moov = raw_moov.into_inner();
+        // Files recorded in fragments continue the index all over the file.
+        let mut fragments: HashMap<u32, Pieces> = HashMap::new();
+        if let Some(mvex) = &moov.mvex {
+            for trak in &moov.traks {
+                // Some have the beginning in the usual tables.
+                let stbl = trak.mdia.minf.stbl.clone();
+                let mut start = Samples::table(Table::new(stbl, trak.mdia.mdhd.duration));
+                let mut pieces = Pieces::default();
+                std::iter::from_fn(|| start.next()).for_each(|s| pieces.push(s));
+                fragments.insert(trak.tkhd.track_id, pieces);
+            }
+            for b in top_boxes(&file, size).filter(|b| &b.name == b"moof") {
+                let Some(mut raw) = b.read(&file) else { break };
+                let whole = raw.get_ref().len() as u64;
+                match MoofBox::read_box(&mut raw, whole) {
+                    Ok(moof) => add_fragment(&moof, b.at, &mvex.trexs, &mut fragments),
+                    Err(e) => {
+                        log::warn!("mp4: the rest of the file is damaged: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        moov.traks.sort_by_key(|t| t.tkhd.track_id);
 
         let mut streams = Vec::new();
         let mut tracks = Vec::new();
         let mut video = None;
         let mut duration: Option<Micros> = None;
 
-        for track in mp4.tracks().values() {
-            let trak = track.trak(&mp4);
-            let content = &trak.mdia.minf.stbl.stsd.contents;
-            let (kind, codec) = match (track.kind, content) {
+        for trak in &mut moov.traks {
+            let stsd = &trak.mdia.minf.stbl.stsd;
+            let content = &stsd.contents;
+            let (kind, codec) = match (stsd.kind(), content) {
                 (Some(TrackKind::Video), StsdBoxContent::Avc1(_)) => (StreamKind::Video, Codec::H264),
                 (Some(TrackKind::Video), StsdBoxContent::Hev1(_) | StsdBoxContent::Hvc1(_)) => {
                     (StreamKind::Video, Codec::Hevc)
@@ -169,7 +240,14 @@ impl Mp4Demuxer {
                 _ => continue,
             };
 
-            let raw = track.raw_codec_config(&mp4);
+            let raw = match content {
+                StsdBoxContent::Av01(c) => Some(c.av1c.raw.clone()),
+                StsdBoxContent::Avc1(c) => Some(c.avcc.raw.clone()),
+                StsdBoxContent::Hev1(c) | StsdBoxContent::Hvc1(c) => Some(c.hvcc.raw.clone()),
+                StsdBoxContent::Vp08(c) => Some(c.vpcc.raw.clone()),
+                StsdBoxContent::Vp09(c) => Some(c.vpcc.raw.clone()),
+                _ => None,
+            };
             let (extradata, sample_rate, channels) = match content {
                 StsdBoxContent::Mp4a(a) => {
                     let asc = a.esds.as_ref().map(|e| {
@@ -182,7 +260,7 @@ impl Mp4Demuxer {
                         a.channelcount,
                     )
                 }
-                _ if codec == Codec::Opus => match opus_head(&file, size) {
+                _ if codec == Codec::Opus => match opus_head(&raw_moov) {
                     Some((head, channels, rate)) => (Extradata::Raw(head), rate, channels),
                     None => (Extradata::None, 48_000, 2),
                 },
@@ -203,8 +281,7 @@ impl Mp4Demuxer {
             if kind == StreamKind::Video && video.is_none() && codec != Codec::Unknown {
                 video = Some(index);
             }
-            let d = us(track.duration as i64, track.timescale);
-            duration = Some(duration.map_or(d, |x| x.max(d)));
+            let timescale = trak.mdia.mdhd.timescale as u64;
             // The sample entry has the picture size; the track header only says
             // how large to show it.
             let coded = match content {
@@ -215,7 +292,7 @@ impl Mp4Demuxer {
                 StsdBoxContent::Av01(c) => (c.width, c.height),
                 _ => (0, 0),
             };
-            let coded = if coded.0 == 0 || coded.1 == 0 { (track.width, track.height) } else { coded };
+            let coded = if coded.0 == 0 || coded.1 == 0 { (trak.tkhd.width.value(), trak.tkhd.height.value()) } else { coded };
             let coded = (coded.0 as u32, coded.1 as u32);
             let (rotation, pixel_aspect) = if kind == StreamKind::Video {
                 let m = &trak.tkhd.matrix;
@@ -240,7 +317,21 @@ impl Mp4Demuxer {
                 rotation,
                 pixel_aspect,
             });
-            tracks.push(TrackState { samples: track.samples.iter().map(Sample::from).collect(), timescale: track.timescale, cursor: 0 });
+            let ticks = trak.mdia.mdhd.duration;
+            let samples = match fragments.remove(&trak.tkhd.track_id) {
+                // Nothing can play these; raw sound would be a sample for
+                // every few bytes.
+                _ if codec == Codec::Unknown => Samples::pieces(Pieces::default()),
+                Some(mut p) => {
+                    p.finish();
+                    Samples::pieces(p)
+                }
+                None => Samples::table(Table::new(std::mem::take(&mut trak.mdia.minf.stbl), ticks)),
+            };
+            let ticks = if ticks == 0 { samples.end() } else { ticks };
+            let d = us(ticks.try_into().unwrap_or(i64::MAX), timescale);
+            duration = Some(duration.map_or(d, |x| x.max(d)));
+            tracks.push(TrackState { samples, timescale });
         }
 
         Ok(Self { file, size, streams, tracks, duration, video })
@@ -251,7 +342,7 @@ impl Mp4Demuxer {
         self.tracks
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| t.samples.get(t.cursor).map(|s| (i, us(s.dts, t.timescale))))
+            .filter_map(|(i, t)| t.samples.next_dts().map(|dts| (i, us(dts, t.timescale))))
             .min_by_key(|&(_, dts)| dts)
             .map(|(i, _)| i)
     }
@@ -269,8 +360,7 @@ impl Demuxer for Mp4Demuxer {
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         let Some(i) = self.next_track() else { return Ok(None) };
         let t = &mut self.tracks[i];
-        let s = t.samples[t.cursor];
-        t.cursor += 1;
+        let Some(s) = t.samples.next() else { return Ok(None) };
         // A damaged index can claim any size: check before allocating.
         if s.offset.saturating_add(s.size as u64) > self.size {
             return Err(Error::Malformed("mp4: sample past the end of the file".into()));
@@ -290,10 +380,7 @@ impl Demuxer for Mp4Demuxer {
     fn keyframes(&self) -> Vec<Micros> {
         let Some(v) = self.video else { return Vec::new() };
         let t = &self.tracks[v];
-        let mut k: Vec<Micros> =
-            t.samples.iter().filter(|s| s.sync).map(|s| us(s.pts(), t.timescale)).collect();
-        k.sort_unstable();
-        k
+        t.samples.keyframes().into_iter().map(|k| us(k, t.timescale)).collect()
     }
 
     fn seek(&mut self, to: Micros) -> Result<Micros> {
@@ -303,13 +390,8 @@ impl Demuxer for Mp4Demuxer {
             Some(v) => {
                 let t = &mut self.tracks[v];
                 let ts = t.timescale;
-                let idx = t
-                    .samples
-                    .iter()
-                    .rposition(|s| s.sync && us(s.pts(), ts) <= to)
-                    .unwrap_or(0);
-                t.cursor = idx;
-                t.samples.get(idx).map_or(0, |s| us(s.dts, ts))
+                t.samples.seek_keyframe(|pts| us(pts, ts) <= to);
+                t.samples.next_dts().map_or(0, |dts| us(dts, ts))
             }
             None => to,
         };
@@ -318,13 +400,13 @@ impl Demuxer for Mp4Demuxer {
                 continue;
             }
             let ts = t.timescale;
-            t.cursor = t.samples.partition_point(|s| us(s.dts, ts) < start);
+            t.samples.seek_dts(|dts| us(dts, ts) < start);
         }
         Ok(self
             .video
             .and_then(|v| {
                 let t = &self.tracks[v];
-                t.samples.get(t.cursor).map(|s| us(s.pts(), t.timescale))
+                t.samples.next_pts().map(|pts| us(pts, t.timescale))
             })
             .unwrap_or(start))
     }
@@ -332,7 +414,9 @@ impl Demuxer for Mp4Demuxer {
 
 #[cfg(test)]
 mod tests {
-    use super::rotation;
+    use super::*;
+    use re_mp4::Mp4;
+    use std::path::PathBuf;
 
     #[test]
     fn matrix_to_rotation() {
@@ -342,5 +426,31 @@ mod tests {
         assert_eq!(rotation(-one, 0), 180);
         assert_eq!(rotation(0, -one), 270);
         assert_eq!(rotation(0, 0), 0);
+    }
+
+    /// The tables give the samples that `re_mp4` writes out in full.
+    #[test]
+    fn same_samples_as_the_library() {
+        let mut files: Vec<PathBuf> = ["h264_high", "h264_base", "hevc", "tracks", "rotated", "anamorphic", "h264_1080p_30s"]
+            .map(|n| format!("/var/tmp/velo-fixtures/{n}.mp4").into())
+            .to_vec();
+        files.extend(std::env::var_os("VELO_CHECK_MP4").map(PathBuf::from));
+        for path in files {
+            let Ok(file) = File::open(&path) else {
+                eprintln!("skip {}", path.display());
+                continue;
+            };
+            let size = file.metadata().unwrap().len();
+            let mp4 = Mp4::read(std::io::BufReader::new(&file), size).unwrap();
+            let mut ours = Mp4Demuxer::open(File::open(&path).unwrap()).unwrap();
+            assert_eq!(ours.tracks.len(), mp4.tracks().len(), "a file with only known tracks is needed");
+            for ((id, track), ours) in mp4.tracks().iter().zip(&mut ours.tracks) {
+                let ours = &mut ours.samples;
+                for (i, s) in track.samples.iter().enumerate() {
+                    assert_eq!(ours.next(), Some(Sample::from(s)), "{} track {id} sample {i}", path.display());
+                }
+                assert_eq!(ours.next(), None);
+            }
+        }
     }
 }

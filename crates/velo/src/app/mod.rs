@@ -1,0 +1,625 @@
+//! The player window: its state, the event loop and what drives playback.
+//!
+//! `Player` holds everything; what it does is split by subject over the
+//! submodules.
+
+mod files;
+mod input;
+mod options;
+mod overlay;
+mod playback;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use velo_core::{Micros, VideoFrame};
+use velo_render::ui::{Icon, Painter};
+use velo_render::{Aspect, Renderer};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
+
+use crate::clock::Clock;
+use crate::lang::{Lang, fill, t};
+use crate::ui::{self, Cover, Do, Flash, Hit, Kind, Osd, Row, STRIP, Setting, View, tab, welcome};
+use crate::{inhibit, lang, library, mpris, portal, shot, subs, tracks};
+use crate::pipeline::{Output, Pipeline};
+use crate::playlist::{After, Playlist, Repeat};
+use crate::settings::{LONG_STEPS, SHORT_STEPS, SUB_SIZES, SeekMode, Settings, VOLUME_STEPS};
+use crate::thumbs::{Key as Thumb, Made, Shelf, Thumbs};
+use crate::tracks::SubTracks;
+
+/// A seek may take this long before Auto mode lands on a keyframe instead.
+const SEEK_BUDGET_MS: f64 = 350.0;
+/// Speeds that [ and ] step through.
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+/// The ones offered in the settings panel.
+const SPEED_CHOICES: [f64; 8] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+const ASPECTS: [Aspect; 5] =
+    [Aspect::Fit, Aspect::Fill, Aspect::Stretch, Aspect::Ratio(16.0 / 9.0), Aspect::Ratio(4.0 / 3.0)];
+/// Shortest A-B range.
+const MIN_RANGE: Micros = 200_000;
+const ZOOM: std::ops::RangeInclusive<f32> = 0.25..=8.0;
+/// Assumed length of a picture until two have been seen.
+const DEFAULT_FRAME: Micros = 40_000;
+/// Positions are saved this often, so a crash or power cut loses little.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+const DOUBLE_CLICK: Duration = Duration::from_millis(350);
+const SCRUB_EVERY: Duration = Duration::from_millis(90);
+/// Pointer travel (logical px) that turns a press on the video into a window move.
+const DRAG_SLOP: f32 = 5.0;
+/// Width of the invisible resize border of the undecorated window.
+const EDGE: f32 = 6.0;
+
+pub use files::spawn_window;
+
+/// `/home/me/x` as `~/x`.
+fn tilde(path: String) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path,
+    }
+}
+
+/// A left-button press that has not been released yet.
+struct Press {
+    hit: Hit,
+    at: (f32, f32),
+}
+
+/// Wakes the UI: the decoder has frames, or a media-key/D-Bus command came in.
+pub enum Wake {
+    Frames,
+    Mpris(mpris::Cmd),
+    /// Files picked in the "open" dialog; `true` = each in a new window.
+    Opened(Vec<PathBuf>, bool),
+    /// A screenshot was written, or why not.
+    Shot(Result<shot::Saved, String>),
+    /// A cover, a frame of the A-B range or a picture of a preview.
+    Made(Made),
+}
+
+struct Player {
+    path: PathBuf,
+    mode: velo_video::Mode,
+    proxy: EventLoopProxy<Wake>,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    pipeline: Option<Pipeline>,
+    clock: Clock,
+    generation: u64,
+    /// Next frame to show, already received from the decoder.
+    next: Option<VideoFrame>,
+    /// While seeking, frames before this are decoded but not shown.
+    seek_target: Option<Micros>,
+    started: bool,
+    ended: bool,
+    last_click: Option<Instant>,
+    osd: Osd,
+    painter: Painter,
+    press: Option<Press>,
+    /// Release of the second click of a double-click does nothing.
+    swallow_release: bool,
+    last_scrub: Instant,
+    /// Timestamp of the picture on screen.
+    shown_pts: Micros,
+    pointer_hidden: bool,
+    title: String,
+    subtitle: String,
+    /// When the current seek was asked for, and whether the one before it was
+    /// so recent that the user is holding a key or dragging.
+    seek_started: Option<Instant>,
+    rapid_seek: bool,
+    previewed: bool,
+    settings: Settings,
+    modifiers: ModifiersState,
+    /// Learned cost of exact seeks: milliseconds per second decoded from the
+    /// keyframe to the target.
+    seek_cost: Option<f64>,
+    /// Decode distance (keyframe to target) of the pending seek.
+    seek_distance: Micros,
+    mpris: Option<mpris::Mpris>,
+    mpris_at: Instant,
+    url: String,
+    positions: library::Positions,
+    recent: library::Recent,
+    /// The compositor lays out the windows itself.
+    tiled: bool,
+    /// Start screen, while no video is open.
+    welcome: Option<welcome::Welcome>,
+    /// Videos in the current file's folder, and their names for display.
+    playlist: Playlist,
+    names: Vec<String>,
+    thumbs: Thumbs,
+    /// Pictures made so far.
+    shelf: Shelf,
+    /// Size of the preview picture; `None` until the first one is there.
+    preview: Option<(u32, u32)>,
+    /// Direction and wrapping of the move through the playlist that led to
+    /// this file: if it cannot be played, the move goes on past it.
+    advancing: Option<(isize, bool)>,
+    /// Files in a row that could not be played, and what the last one said.
+    failures: usize,
+    failure: Option<String>,
+    /// The decoder gave up before the first picture.
+    broken: Option<String>,
+    subs: SubTracks,
+    /// Stream index of the audio track playing.
+    audio_track: Option<usize>,
+    /// Loop points: start, and end once it is set.
+    loop_ab: Option<(Micros, Option<Micros>)>,
+    /// Playback stopped at the end of the A-B range; playing on starts at A.
+    range_done: bool,
+    /// Placement and tone of the picture.
+    view: velo_render::View,
+    /// Turn the file itself asks for, in quarters.
+    file_quarters: u8,
+    /// Show one more picture although playback is paused.
+    stepping: bool,
+    /// Pictures were stepped through, so sound has to catch up on resume.
+    stepped: bool,
+    /// The zoomed-in picture is being dragged.
+    panning: bool,
+    /// Length of a picture, and the last one received from the decoder.
+    frame_time: Micros,
+    last_pts: Option<Micros>,
+    /// First picture since the last seek and how many followed it, for the
+    /// frame rate of the file.
+    run: (Micros, u32),
+    /// Everything is decoded; playback is over at this media time.
+    finish_at: Option<Micros>,
+    /// Set while the UI has run out of pictures: only then does the decoder
+    /// need to wake it.
+    hungry: Arc<AtomicBool>,
+    inhibitor: inhibit::Inhibitor,
+    info_on: bool,
+    decoder: &'static str,
+    meter: Meter,
+    saved_at: Instant,
+    /// Log `meter` now and then (VELO_STATS=1).
+    log_stats: bool,
+}
+
+/// Counts pictures shown and skipped as late.
+struct Meter {
+    shown: u32,
+    late: u32,
+    since: Instant,
+    /// Pictures per second over the last full second, late ones in all.
+    fps: f64,
+    late_total: u32,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self { shown: 0, late: 0, since: Instant::now(), fps: 0.0, late_total: 0 }
+    }
+
+    fn late(&mut self) {
+        self.late += 1;
+        self.late_total += 1;
+    }
+
+    /// Counts a picture shown; true when a new second has been measured.
+    fn shown(&mut self) -> bool {
+        self.shown += 1;
+        let t = self.since.elapsed().as_secs_f64();
+        if t < 1.0 {
+            return false;
+        }
+        self.fps = self.shown as f64 / t;
+        (self.shown, self.late, self.since) = (0, 0, Instant::now());
+        true
+    }
+}
+
+/// Opens the window and plays `path` (or shows the start screen when it is
+/// empty) until the user is done.
+pub fn run(event_loop: EventLoop<Wake>, path: PathBuf, mode: velo_video::Mode) {
+    let mut player = Player::new(&event_loop, path, mode);
+    if let Err(e) = event_loop.run_app(&mut player) {
+        eprintln!("velo: {e}");
+        std::process::exit(1);
+    }
+    player.remember_position();
+    // Stop decoding before the window goes away.
+    player.pipeline = None;
+    if (player.clock.volume() - player.settings.volume).abs() > 0.001 {
+        player.settings.volume = player.clock.volume();
+        player.settings.save();
+    }
+}
+
+impl Player {
+    fn new(event_loop: &EventLoop<Wake>, path: PathBuf, mode: velo_video::Mode) -> Self {
+        let mut player = Self {
+            path,
+            mode,
+            proxy: event_loop.create_proxy(),
+            window: None,
+            renderer: None,
+            pipeline: None,
+            clock: Clock::new(),
+            generation: 0,
+            next: None,
+            seek_target: None,
+            started: false,
+            ended: false,
+            last_click: None,
+            osd: Osd::new(),
+            painter: Painter::new(),
+            press: None,
+            swallow_release: false,
+            last_scrub: Instant::now(),
+            shown_pts: 0,
+            pointer_hidden: false,
+            title: String::new(),
+            subtitle: String::new(),
+            settings: Settings::load(),
+            modifiers: ModifiersState::empty(),
+            seek_cost: None,
+            seek_distance: 0,
+            seek_started: None,
+            rapid_seek: false,
+            previewed: false,
+            mpris: None,
+            mpris_at: Instant::now(),
+            url: String::new(),
+            positions: library::Positions::load(),
+            recent: library::Recent::load(),
+            tiled: input::is_tiling(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
+            welcome: None,
+            playlist: Playlist::default(),
+            names: Vec::new(),
+            thumbs: Thumbs::new(event_loop.create_proxy(), mode),
+            shelf: Shelf::default(),
+            preview: None,
+            advancing: None,
+            failures: 0,
+            failure: None,
+            broken: None,
+            subs: SubTracks::default(),
+            audio_track: None,
+            loop_ab: None,
+            range_done: false,
+            view: velo_render::View::default(),
+            file_quarters: 0,
+            stepping: false,
+            stepped: false,
+            panning: false,
+            frame_time: DEFAULT_FRAME,
+            last_pts: None,
+            run: (0, 0),
+            finish_at: None,
+            hungry: Arc::default(),
+            inhibitor: inhibit::Inhibitor::new(),
+            info_on: false,
+            decoder: "",
+            meter: Meter::new(),
+            saved_at: Instant::now(),
+            log_stats: std::env::var_os("VELO_STATS").is_some(),
+        };
+        lang::set(player.settings.language);
+        player.playlist.set_shuffle(player.settings.shuffle);
+        player
+    }
+}
+
+impl ApplicationHandler<Wake> for Player {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let path = self.path.clone();
+        let mut failed = None;
+        if !path.as_os_str().is_empty()
+            && let Err(e) = self.start_file(path.clone())
+        {
+            eprintln!("velo: {}: {e}", path.display());
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            failed = Some(fill(t().cannot_open, &[&name, &e]));
+        }
+        // Fit the video into 80 % of the screen, keeping its aspect ratio.
+        let (mut w, mut h) = match &self.pipeline {
+            Some(p) => {
+                let (w, h) = p.info.video.display_size();
+                (w.max(320.0), h.max(180.0))
+            }
+            None => (960.0, 600.0),
+        };
+        if let Some(m) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) {
+            let s = m.size().to_logical::<f64>(m.scale_factor());
+            let k = (s.width * 0.8 / w).min(s.height * 0.8 / h).min(1.0);
+            (w, h) = (w * k, h * k);
+        }
+        let title = if self.pipeline.is_some() { format!("{} \u{2014} velo", self.title) } else { "Velo".into() };
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_decorations(false)
+            .with_name("velo", "velo")
+            .with_transparent(false)
+            .with_inner_size(LogicalSize::new(w, h))
+            .with_min_inner_size(LogicalSize::new(240.0, 135.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("velo: window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let size = window.inner_size();
+        match Renderer::new(event_loop.owned_display_handle(), window.clone(), size.width, size.height) {
+            Ok(r) => {
+                if let Some(p) = &self.pipeline {
+                    let audio = p
+                        .info
+                        .audio
+                        .as_ref()
+                        .map(|a| format!("{} {} Hz {} ch", a.codec, a.sample_rate, a.channels))
+                        .unwrap_or_else(|| "no audio".into());
+                    log::info!(
+                        "{}: {}x{} {} via {}, {}, GPU {}",
+                        self.title,
+                        p.info.video.width,
+                        p.info.video.height,
+                        p.info.video.codec,
+                        p.info.decoder,
+                        audio,
+                        r.adapter_name()
+                    );
+                }
+                if r.supports_dmabuf() && std::env::var_os("VELO_NO_ZERO_COPY").is_none() {
+                    velo_core::ZERO_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.renderer = Some(r);
+            }
+            Err(e) => {
+                eprintln!("velo: GPU: {e}");
+                event_loop.exit();
+                return;
+            }
+        }
+        let proxy = self.proxy.clone();
+        let initial = mpris::State {
+            title: self.title.clone(),
+            url: self.url.clone(),
+            length: self.pipeline.as_ref().and_then(|p| p.info.duration).unwrap_or(0),
+            volume: self.settings.volume as f64,
+            repeat: self.settings.repeat,
+            shuffle: self.settings.shuffle,
+            ..Default::default()
+        };
+        self.mpris = mpris::Mpris::start(move |c| drop(proxy.send_event(Wake::Mpris(c))), initial);
+        self.window = Some(window);
+        self.osd.window_buttons = self.window_buttons();
+        if self.pipeline.is_some() {
+            self.resume_position();
+        } else {
+            self.show_welcome(failed);
+        }
+    }
+
+    // `about_to_wait` follows every batch of events and does the scheduling.
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, w: Wake) {
+        match w {
+            Wake::Mpris(cmd) => {
+                self.on_mpris(event_loop, cmd);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            Wake::Opened(files, new_windows) => {
+                self.on_opened(files, new_windows);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            Wake::Shot(r) => {
+                let text = match r {
+                    Ok(s) => {
+                        log::info!("screenshot: {}", s.path.display());
+                        let dir = s.path.parent().unwrap_or(&s.path).display().to_string();
+                        fill(if s.copied { t().shot_copied } else { t().shot_saved }, &[&tilde(dir)])
+                    }
+                    Err(e) => fill(t().shot_unsaved, &[&e]),
+                };
+                self.osd.flash(Flash::Text(text));
+            }
+            Wake::Made(m) => self.on_made(m),
+            Wake::Frames => {}
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(s) => {
+                if let Some(r) = &mut self.renderer {
+                    r.resize(s.width, s.height);
+                }
+                self.arrange();
+                self.window().request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::DroppedFile(path)
+                if subs::is_subtitle(&path) =>
+            {
+                self.load_subtitles(&path);
+                self.window().request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => self.open_here(path),
+            WindowEvent::RedrawRequested => {
+                self.paint_overlay();
+                if let Some(r) = &mut self.renderer {
+                    r.view = self.view;
+                }
+                let window = self.window.clone().expect("window exists");
+                if let Some(r) = &mut self.renderer
+                    && !r.draw(&mut self.painter, || window.pre_present_notify())
+                {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } => {
+                self.on_key(event_loop, &logical_key);
+                self.window().request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = position.to_logical::<f32>(self.window().scale_factor());
+                self.on_pointer_move(p.x, p.y);
+                self.window().request_redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.osd.pointer = None;
+                self.osd.hover = Hit::None;
+                self.window().request_redraw();
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                match state {
+                    ElementState::Pressed => self.on_press(event_loop),
+                    ElementState::Released => self.on_release(),
+                }
+                self.window().request_redraw();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.on_right_press();
+                self.window().request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+                if steps != 0.0 && self.osd.over_list() {
+                    self.osd.scroll_list(if steps > 0.0 { -3 } else { 3 });
+                    self.window().request_redraw();
+                } else if steps != 0.0 && self.pipeline.is_some() && self.modifiers.control_key() {
+                    self.set_zoom(self.view.zoom * 1.1f32.powf(steps.clamp(-3.0, 3.0)));
+                    self.window().request_redraw();
+                } else if steps != 0.0 {
+                    self.volume_by(self.volume_step() * steps.clamp(-3.0, 3.0));
+                    self.window().request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.schedule(event_loop);
+    }
+}
+
+impl Player {
+    fn window(&self) -> &Window {
+        self.window.as_ref().expect("window exists while running")
+    }
+
+    fn logical_size(&self) -> (f32, f32) {
+        let w = self.window();
+        let s = w.inner_size().to_logical::<f32>(w.scale_factor());
+        (s.width, s.height)
+    }
+
+    /// Sends state to MPRIS: at once when `now`, else at most twice a second.
+    fn publish(&mut self, now: bool) {
+        if self.mpris.is_none() || (!now && self.mpris_at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.mpris_at = Instant::now();
+        let s = mpris::State {
+            playing: !self.clock.paused() && !self.ended,
+            stopped: false,
+            position: self.shown_pts,
+            length: self.duration().unwrap_or(0),
+            volume: if self.clock.muted() { 0.0 } else { self.clock.volume() as f64 },
+            rate: self.clock.speed(),
+            title: self.title.clone(),
+            url: self.url.clone(),
+            repeat: self.settings.repeat,
+            shuffle: self.settings.shuffle,
+        };
+        if let Some(m) = &mut self.mpris {
+            m.update(s);
+        }
+    }
+
+    fn schedule(&mut self, event_loop: &ActiveEventLoop) {
+        let paused_before = self.clock.paused() || self.ended;
+        let seeking_before = self.seek_target.is_some();
+        let ended_before = self.ended;
+        let shown_before = self.shown_pts;
+        let video = self.pump();
+        if let Some(e) = self.broken.take() {
+            self.on_broken(e);
+            self.schedule(event_loop);
+            return;
+        }
+        // At the end go on as the repeat mode says; not while the seek bar or
+        // a mark is being dragged, which may pass the end by accident.
+        if self.ended && !ended_before && !self.osd.scrubbing && self.osd.marking.is_none() {
+            self.on_end();
+            if !self.ended {
+                self.schedule(event_loop);
+                return;
+            }
+        }
+        // Playing across the end of the A-B range (seeking past it is allowed).
+        if let Some((_, Some(b))) = self.loop_ab
+            && !seeking_before
+            && self.osd.marking.is_none()
+            && !self.clock.paused()
+            && shown_before < b
+            && self.shown_pts >= b
+        {
+            let generation = self.generation;
+            let file = self.path.clone();
+            self.on_end();
+            if self.generation != generation || self.path != file || self.pipeline.is_none() {
+                self.schedule(event_loop);
+                return;
+            }
+            // Nothing follows: stay on the last picture of the range.
+            self.clock.pause();
+            self.range_done = true;
+        }
+        // Publish at once when play state flips or a seek has landed.
+        let landed = (seeking_before && self.seek_target.is_none()) || (self.stepped && self.shown_pts != shown_before);
+        self.publish(landed || paused_before != (self.clock.paused() || self.ended));
+        let Some(window) = self.window.clone() else { return };
+        let paused = self.clock.paused() || self.ended;
+        let playing = !paused && self.pipeline.is_some();
+        self.inhibitor.set(playing);
+        if playing && self.saved_at.elapsed() >= SAVE_EVERY {
+            self.saved_at = Instant::now();
+            self.remember_position();
+        }
+        self.order_thumbs();
+        let (redraw, ui) = self.osd.tick(paused, Instant::now());
+        if redraw {
+            window.request_redraw();
+        }
+        let hide = self.osd.hide_pointer();
+        if hide != self.pointer_hidden {
+            self.pointer_hidden = hide;
+            window.set_cursor_visible(!hide);
+        }
+        let next = match (video, ui) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next {
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}

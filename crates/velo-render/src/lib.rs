@@ -5,6 +5,8 @@
 //! once into textures. Nothing is drawn unless asked: the caller redraws on a
 //! new frame or a resize, never on a timer.
 
+mod drivers;
+mod icons;
 pub mod ui;
 mod view;
 
@@ -12,6 +14,7 @@ use std::borrow::Cow;
 
 use velo_core::{ColorSpace, PixelFormat, VideoFrame};
 
+pub use drivers::loader_setting;
 pub use view::{Aspect, Tone, View};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,7 +28,7 @@ pub enum RenderError {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     /// Rows of the YCbCr -> RGB matrix (xyz) and a constant to add (w).
     rows: [[f32; 4]; 3],
@@ -103,6 +106,8 @@ struct Planes {
     /// Imported from a DMA-BUF: not writable, replaced every frame.
     imported: bool,
     textures: [wgpu::Texture; 3],
+    /// Buffers pictures from the CPU travel in, made with the first one.
+    belt: Option<wgpu::util::StagingBelt>,
     bind: wgpu::BindGroup,
 }
 
@@ -148,6 +153,10 @@ pub struct Renderer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
+    /// What `uniforms` holds.
+    uniforms_are: Option<Uniforms>,
+    /// The next picture, not on the GPU yet.
+    pending: Option<VideoFrame>,
     planes: Option<Planes>,
     /// How the picture is placed and coloured.
     pub view: View,
@@ -212,6 +221,9 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("velo"),
             required_features: if has_r16 { wgpu::Features::TEXTURE_FORMAT_16BIT_NORM } else { wgpu::Features::empty() },
+            // The default sets aside 200 MB for games that make thousands of
+            // textures; here there are a handful.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
@@ -336,6 +348,8 @@ impl Renderer {
             layout,
             sampler,
             uniforms,
+            uniforms_are: None,
+            pending: None,
             planes: None,
             view: View::default(),
             held: Default::default(),
@@ -412,7 +426,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: false, textures, bind });
+        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: false, textures, belt: None, bind });
     }
 
     /// Whether frames can be shown straight from GPU memory (DMA-BUF).
@@ -503,12 +517,24 @@ impl Renderer {
         // Not worth caching per surface: Mesa ties every imported buffer that is
         // alive to each draw, so drawing would wait for pictures still being
         // decoded (measured: twice the GPU time, no less CPU).
-        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: true, textures: [y, uv, dummy], bind });
+        self.planes = Some(Planes { size: (f.width, f.height), format: f.format, imported: true, textures: [y, uv, dummy], belt: None, bind });
         Ok(())
     }
 
-    /// Uploads a frame; it is shown by the next [`Renderer::draw`].
-    pub fn upload(&mut self, f: &VideoFrame) {
+    /// The picture for the next [`Renderer::draw`]. It goes to the GPU only
+    /// then: a hidden window is not drawn and so spends nothing on pictures.
+    pub fn show(&mut self, f: VideoFrame) {
+        self.video_size = (f.width, f.height);
+        self.pending = Some(f);
+    }
+
+    fn upload_pending(&mut self) {
+        if let Some(f) = self.pending.take() {
+            self.upload(&f);
+        }
+    }
+
+    fn upload(&mut self, f: &VideoFrame) {
         if let Some(d) = &f.gpu {
             // The shown one, and two before it for draws still in flight.
             self.held.push_back(d.clone());
@@ -523,8 +549,6 @@ impl Renderer {
             }
             self.matrix = yuv_matrix(f.color, f.full_range, 1.0);
             self.semi_planar = true;
-            self.video_size = (f.width, f.height);
-            self.write_uniforms();
             return;
         }
         if matches!(f.format, PixelFormat::I420P10 | PixelFormat::P010) && !self.has_r16 {
@@ -532,51 +556,34 @@ impl Renderer {
             return;
         }
         self.ensure_planes(f);
-        let planes = self.planes.as_ref().expect("planes just created");
-        let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
-        let dims = [(f.width, f.height), (cw, ch), (cw, ch)];
-        let planes_used = if f.format.semi_planar() { 2 } else { 3 };
-        for (i, (w, h)) in dims.into_iter().enumerate().take(planes_used) {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &planes.textures[i],
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &f.planes[i],
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(f.strides[i] as u32), rows_per_image: Some(h) },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
-        }
+        let planes = self.planes.as_mut().expect("planes just created");
+        send_planes(&self.device, &self.queue, &mut planes.belt, &planes.textures, f);
         // I420P10 keeps 10-bit values in the low bits of 16-bit texels; P010
         // keeps them in the high bits, which unorm sampling already scales.
         let k = if f.format == PixelFormat::I420P10 { 65535.0 / 1023.0 } else { 1.0 };
         self.matrix = yuv_matrix(f.color, f.full_range, k);
         self.semi_planar = f.format.semi_planar();
-        self.video_size = (f.width, f.height);
-        self.write_uniforms();
     }
 
-    fn write_uniforms(&self) {
-        self.write_uniforms_for(&self.view, (self.config.width, self.config.height));
+    fn write_uniforms(&mut self) {
+        self.write_uniforms_for(self.view, (self.config.width, self.config.height));
     }
 
-    fn write_uniforms_for(&self, view: &View, target: (u32, u32)) {
+    fn write_uniforms_for(&mut self, view: View, target: (u32, u32)) {
         let place = view.place(self.video_size, target);
         let mode = if self.semi_planar { 1.0 } else { 0.0 };
         let (rows, offset) = self.matrix;
-        self.queue.write_buffer(
-            &self.uniforms,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                rows: view.tone.apply(rows),
-                offset,
-                scale: [place.scale.0, place.scale.1, mode, 0.0],
-                shift: [place.shift.0, place.shift.1, 0.0, 0.0],
-                turn: view.turn(),
-            }),
-        );
+        let new = Uniforms {
+            rows: view.tone.apply(rows),
+            offset,
+            scale: [place.scale.0, place.scale.1, mode, 0.0],
+            shift: [place.shift.0, place.shift.1, 0.0, 0.0],
+            turn: view.turn(),
+        };
+        if self.uniforms_are != Some(new) {
+            self.uniforms_are = Some(new);
+            self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&new));
+        }
     }
 
     /// Moves a zoomed-in picture by a fraction of the window's half-size.
@@ -586,6 +593,7 @@ impl Renderer {
 
     /// Forgets the picture (the video was closed), which frees its memory.
     pub fn forget_video(&mut self) {
+        self.pending = None;
         self.planes = None;
         self.held.clear();
     }
@@ -593,76 +601,21 @@ impl Renderer {
     /// Reads the current picture back at its full size, without controls,
     /// zoom or black bars. `None` when there is no picture or the GPU fails.
     pub fn capture(&mut self) -> Option<Shot> {
-        let planes = self.planes.as_ref()?;
+        self.upload_pending();
+        self.planes.as_ref()?;
         let max = self.device.limits().max_texture_dimension_2d;
         let whole = View { zoom: 1.0, pan: (0.0, 0.0), aspect: Aspect::Fit, ..self.view };
         let (width, height) = whole.shown_size(self.video_size);
         let (width, height) = ((width.round() as u32).clamp(1, max), (height.round() as u32).clamp(1, max));
-        self.write_uniforms_for(&View { aspect: Aspect::Stretch, ..whole }, (width, height));
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("capture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let Some(to_rgb) = to_rgb8(self.config.format) else {
-            log::warn!("capture: {:?} is not supported", self.config.format);
-            return None;
-        };
-        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("capture"),
-            size: row as u64 * height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let view = target.create_view(&Default::default());
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("capture"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &planes.bind, &[]);
-            pass.draw(0..4, 0..1);
-        }
-        enc.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
-            },
-            size,
-        );
-        self.queue.submit([enc.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read, .., move |r| drop(tx.send(r)));
-        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
-            log::warn!("capture: {e}");
-            return None;
-        }
-        rx.recv().ok()?.ok()?;
-        let data = buffer.get_mapped_range(..).ok()?;
-        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-        for line in data.chunks_exact(row as usize) {
-            for p in line[..width as usize * 4].as_chunks::<4>().0 {
-                rgb.extend_from_slice(&to_rgb([p[0], p[1], p[2], p[3]]));
+        self.write_uniforms_for(View { aspect: Aspect::Stretch, ..whole }, (width, height));
+        let target = make_target(&self.device, self.config.format, (width, height));
+        read_back(&self.device, &self.queue, &target, |pass| {
+            if let Some(p) = &self.planes {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &p.bind, &[]);
+                pass.draw(0..4, 0..1);
             }
-        }
-        Some(Shot { width, height, rgb })
+        })
     }
 
     /// Draws the current frame (or black) with `overlay` on top. `pre_present`
@@ -678,6 +631,7 @@ impl Renderer {
             }
             _ => return false,
         };
+        self.upload_pending();
         if self.planes.is_some() {
             // The window may have been resized since the last upload.
             self.write_uniforms();
@@ -708,6 +662,138 @@ impl Renderer {
         self.queue.present(frame);
         true
     }
+}
+
+/// Copies a picture in memory to the textures of its planes.
+fn send_planes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    belt: &mut Option<wgpu::util::StagingBelt>,
+    textures: &[wgpu::Texture; 3],
+    f: &VideoFrame,
+) {
+    const ROW: wgpu::BufferSize = wgpu::BufferSize::new(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64).unwrap();
+    // Buffers are used again and again: a new one for every picture, as
+    // `Queue::write_texture` makes, costs almost twice the time at 4K.
+    let whole: usize = f.planes.iter().map(Vec::len).sum();
+    let belt = belt.get_or_insert_with(|| {
+        wgpu::util::StagingBelt::new(device.clone(), (whole as u64 * 9 / 8).next_multiple_of(ROW.get()))
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
+    let sample = f.format.bytes_per_sample();
+    let chroma = if f.format.semi_planar() { 2 * sample } else { sample };
+    let sizes = [(f.width, f.height, sample), (cw, ch, chroma), (cw, ch, chroma)];
+    let used = if f.format.semi_planar() { 2 } else { 3 };
+    for (i, (w, h, pixel)) in sizes.into_iter().enumerate().take(used) {
+        let row = w as usize * pixel;
+        let pitch = row.next_multiple_of(ROW.get() as usize);
+        let Some(size) = wgpu::BufferSize::new((pitch * h as usize) as u64) else { continue };
+        let place = belt.allocate(size, ROW);
+        let Ok(mut to) = place.get_mapped_range_mut() else { continue };
+        for (y, line) in f.planes[i].chunks(f.strides[i]).take(h as usize).enumerate() {
+            to.slice(y * pitch..y * pitch + row).copy_from_slice(&line[..row]);
+        }
+        drop(to);
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: place.offset(),
+            bytes_per_row: Some(pitch as u32),
+            rows_per_image: None,
+        };
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: place.buffer(), layout },
+            textures[i].as_image_copy(),
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+    belt.finish();
+    queue.submit([enc.finish()]);
+    belt.recall();
+}
+
+/// Draws `overlay` alone, on black, without a window: for looking at the
+/// interface in tests. `None` without a GPU.
+pub fn draw_offscreen(overlay: &mut ui::Painter, (width, height): (u32, u32)) -> Option<Shot> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut ui = ui::UiPipeline::new(&device, format);
+    ui.prepare(&device, &queue, overlay, (width, height));
+    let target = make_target(&device, format, (width, height));
+    read_back(&device, &queue, &target, |pass| ui.draw(pass, overlay))
+}
+
+fn make_target(device: &wgpu::Device, format: wgpu::TextureFormat, (width, height): (u32, u32)) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("capture"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+/// Runs `draw` on `target` and copies the result to memory.
+fn read_back(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+) -> Option<Shot> {
+    let size = target.size();
+    let (width, height) = (size.width, size.height);
+    let Some(to_rgb) = to_rgb8(target.format()) else {
+        log::warn!("capture: {:?} is not supported", target.format());
+        return None;
+    };
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("capture"),
+        size: row as u64 * height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let view = target.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    draw(&mut enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("capture"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    }));
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+        },
+        size,
+    );
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |r| drop(tx.send(r)));
+    if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
+        log::warn!("capture: {e}");
+        return None;
+    }
+    rx.recv().ok()?.ok()?;
+    let data = buffer.get_mapped_range(..).ok()?;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for line in data.chunks_exact(row as usize) {
+        for p in line[..width as usize * 4].as_chunks::<4>().0 {
+            rgb.extend_from_slice(&to_rgb([p[0], p[1], p[2], p[3]]));
+        }
+    }
+    Some(Shot { width, height, rgb })
 }
 
 #[cfg(test)]
@@ -760,6 +846,75 @@ mod tests {
         let b = apply(&m10, s(180.0), s(90.0), s(200.0));
         for i in 0..3 {
             assert!((a[i] - b[i]).abs() < 0.01, "{a:?} {b:?}");
+        }
+    }
+
+    /// Pictures arrive whole, whatever their width and padding, also when the
+    /// buffers they travel in are used again.
+    #[test]
+    fn pictures_arrive_in_the_textures() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return eprintln!("skip: no GPU");
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        for (width, height, pad) in [(333u32, 77u32, 11usize), (512, 64, 0)] {
+            let texture = |w, h| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            };
+            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+            let textures = [texture(width, height), texture(cw, ch), texture(cw, ch)];
+            let mut belt = None;
+            for round in 0..5u8 {
+                let strides = [width as usize + pad, cw as usize + pad, cw as usize + pad];
+                let value = |i: usize, at: usize| (at * 7 + i * 50) as u8 ^ round;
+                let plane = |i: usize, h: u32| (0..strides[i] * h as usize).map(|at| value(i, at)).collect::<Vec<u8>>();
+                let f = VideoFrame {
+                    pts: 0,
+                    width,
+                    height,
+                    format: PixelFormat::I420,
+                    planes: [plane(0, height), plane(1, ch), plane(2, ch)],
+                    strides,
+                    gpu: None,
+                    color: ColorSpace::Bt709,
+                    full_range: false,
+                };
+                send_planes(&device, &queue, &mut belt, &textures, &f);
+                for (i, t) in textures.iter().enumerate() {
+                    let (w, h) = (t.width() as usize, t.height() as usize);
+                    let pitch = w.next_multiple_of(256);
+                    let out = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: (pitch * h) as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    let layout =
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch as u32), rows_per_image: None };
+                    let to = wgpu::TexelCopyBufferInfo { buffer: &out, layout };
+                    enc.copy_texture_to_buffer(t.as_image_copy(), to, t.size());
+                    queue.submit([enc.finish()]);
+                    out.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    let got = out.slice(..).get_mapped_range().unwrap();
+                    for y in 0..h {
+                        let want: Vec<u8> = (0..w).map(|x| value(i, y * strides[i] + x)).collect();
+                        assert_eq!(&got[y * pitch..y * pitch + w], &want[..], "{width}x{height} plane {i} row {y}");
+                    }
+                }
+            }
         }
     }
 }

@@ -781,28 +781,56 @@ mod damaged_files {
         }
     }
 
+    /// Plays damaged copies of one file; what went wrong, if anything.
+    fn try_damaged(name: &str, seeds: u64) -> Vec<String> {
+        let Ok(original) = std::fs::read(format!("/var/tmp/velo-fixtures/{name}")) else {
+            eprintln!("skip {name}: fixture missing");
+            return Vec::new();
+        };
+        let dir = std::env::temp_dir().join(format!("velo-damaged-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let mut bad = Vec::new();
+        for seed in 0..seeds {
+            std::fs::write(&path, damage(&original, seed)).unwrap();
+            let file = path.clone();
+            let r = std::panic::catch_unwind(|| play(file)).unwrap_or_else(|_| Err("panic while opening".into()));
+            if let Err(e) = r {
+                bad.push(format!("{name} seed {seed}: {e}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        bad
+    }
+
     #[test]
     fn never_crash_or_hang() {
-        let mut bad = Vec::new();
-        for name in ["h264_high.mp4", "h264_high.mkv", "h264_base.mp4", "hevc.mp4", "hevc10.mkv", "vp9.webm", "av1.mkv", "h264.ts", "hevc.m2ts"] {
-            let Ok(original) = std::fs::read(format!("/var/tmp/velo-fixtures/{name}")) else {
-                eprintln!("skip {name}: fixture missing");
-                continue;
-            };
-            let dir = std::env::temp_dir().join(format!("velo-damaged-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join(name);
-            let seeds: u64 = std::env::var("VELO_DAMAGE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
-            for seed in 0..seeds {
-                std::fs::write(&path, damage(&original, seed)).unwrap();
-                let file = path.clone();
-                let r = std::panic::catch_unwind(|| play(file)).unwrap_or_else(|_| Err("panic while opening".into()));
-                if let Err(e) = r {
-                    bad.push(format!("{name} seed {seed}: {e}"));
+        const FILES: [&str; 9] = [
+            "h264_high.mp4",
+            "h264_high.mkv",
+            "h264_base.mp4",
+            "hevc.mp4",
+            "hevc10.mkv",
+            "vp9.webm",
+            "av1.mkv",
+            "h264.ts",
+            "hevc.m2ts",
+        ];
+        let seeds: u64 = std::env::var("VELO_DAMAGE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        // A few files at a time: enough to be quick, not so many that a slow
+        // computer looks like a hang.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let work = || {
+                let mut bad = Vec::new();
+                while let Some(name) = FILES.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    bad.extend(try_damaged(name, seeds));
                 }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+                bad
+            };
+            let workers: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
         assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
     }
 }

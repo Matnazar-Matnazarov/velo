@@ -3,6 +3,7 @@
 mod bits;
 mod mkv;
 mod mp4;
+mod samples;
 mod ts;
 
 use std::fs::File;
