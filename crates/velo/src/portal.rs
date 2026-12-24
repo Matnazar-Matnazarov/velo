@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures_util::StreamExt;
+use crate::lang::t;
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, MessageStream};
 use zbus::{OwnedVariant as OwnedValue, Variant as Value};
@@ -43,7 +44,7 @@ async fn open_file() -> zbus::Result<Vec<PathBuf>> {
 
     let video: Vec<(u32, &str)> = vec![(1, "video/*"), (1, "audio/x-matroska")];
     let subs: Vec<(u32, &str)> = vec![(0, "*.srt"), (0, "*.vtt")];
-    let filters = vec![("Videolar", video), ("Subtitrlar", subs)];
+    let filters = vec![(t().videos, video), (t().subtitles, subs)];
     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
     opts.insert("handle_token", Value::from(token.as_str()));
     opts.insert("multiple", Value::from(true));
@@ -54,7 +55,7 @@ async fn open_file() -> zbus::Result<Vec<PathBuf>> {
         "/org/freedesktop/portal/desktop",
         Some("org.freedesktop.portal.FileChooser"),
         "OpenFile",
-        &("", "Videoni ochish", opts),
+        &("", t().open_video, opts),
     )
     .await?;
 

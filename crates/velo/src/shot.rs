@@ -77,7 +77,7 @@ pub fn save(shot: Shot, video: &Path, at: Micros, done: impl FnOnce(Result<Saved
     let name = file_name(video, at);
     let spawned = std::thread::Builder::new().name("velo-shot".into()).spawn(move || {
         let r = pictures()
-            .ok_or_else(|| "rasmlar papkasi topilmadi".to_string())
+            .ok_or_else(|| crate::lang::t().no_pictures_folder.to_string())
             .and_then(|dir| write(&shot, &dir.join("Velo"), &name).map_err(|e| e.to_string()))
             .map(|path| Saved { copied: copy(&path), path });
         done(r)
