@@ -30,6 +30,19 @@ pub fn open(stream: &StreamInfo, mode: Mode) -> Result<Box<dyn VideoDecoder>> {
     cpu(stream)
 }
 
+/// Like [`open`], for pictures the program looks at itself (thumbnails): they
+/// always come in CPU memory, also while [`velo_core::ZERO_COPY`] is set.
+pub fn open_readable(stream: &StreamInfo, mode: Mode) -> Result<Box<dyn VideoDecoder>> {
+    if mode != Mode::Cpu {
+        match vaapi::Vaapi::new(stream) {
+            Ok(d) => return Ok(Box::new(d.readable())),
+            Err(e) if mode == Mode::Gpu => return Err(e),
+            Err(e) => log::debug!("GPU decoding unavailable ({e}), using the CPU"),
+        }
+    }
+    cpu(stream)
+}
+
 fn cpu(stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
     match stream.codec {
         Codec::H264 => Ok(Box::new(sw::h264::H264Cpu::new(stream)?)),

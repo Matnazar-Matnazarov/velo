@@ -1,12 +1,24 @@
 //! Immediate-mode 2D layer drawn over the video: anti-aliased shapes (signed
-//! distance fields, crisp at any scale) and text from a glyph atlas. A whole
-//! overlay is one instanced draw call.
+//! distance fields, crisp at any scale), text from a glyph atlas and small
+//! pictures from a second one. A whole overlay is one instanced draw call.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 const FONT: &[u8] = include_bytes!("../assets/ui.ttf");
 const ATLAS: u32 = 1024;
+
+/// The picture atlas: a grid of equal tiles on the left, and one bigger
+/// picture that moves (a preview playing) in the top right corner.
+const IMAGES: (u32, u32) = (2048, 1024);
+/// Size of a tile in pixels.
+pub const TILE: (u32, u32) = (160, 120);
+const TILE_COLUMNS: u32 = 9;
+/// How many tiles there is room for.
+pub const TILES: usize = (TILE_COLUMNS * (IMAGES.1 / TILE.1)) as usize;
+const PREVIEW_AT: (u32, u32) = (1536, 0);
+/// Longest side of the preview picture.
+pub const PREVIEW_MAX: u32 = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -56,6 +68,8 @@ enum Kind {
     Gradient = 3,
     /// Ring (stroke) of width `extra`.
     Ring = 4,
+    /// Part of the picture atlas with rounded corners.
+    Image = 5,
 }
 
 #[repr(C)]
@@ -79,6 +93,21 @@ struct Glyph {
     advance: f32,
 }
 
+fn font() -> &'static fontdue::Font {
+    static SHARED: std::sync::OnceLock<fontdue::Font> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| fontdue::Font::from_bytes(FONT, Default::default()).expect("embedded font is valid"))
+}
+
+/// Whether the built-in font can show `c`.
+pub fn has_letter(c: char) -> bool {
+    font().lookup_glyph_index(c) != 0
+}
+
+/// Width of a word at `size`, without a window to draw it in.
+pub fn word_width(s: &str, size: f32) -> f32 {
+    s.chars().map(|c| font().metrics(c, size).advance_width).sum()
+}
+
 /// Collects shapes and text for one frame.
 pub struct Painter {
     insts: Vec<Inst>,
@@ -88,6 +117,10 @@ pub struct Painter {
     pending: Vec<(u32, u32, u32, u32, Vec<u8>)>,
     shelf: (u32, u32, u32),
     atlas_reset: bool,
+    /// The same for the picture atlas: (x, y, w, h, RGBA).
+    images: Vec<(u32, u32, u32, u32, Vec<u8>)>,
+    /// Size of the preview picture last given.
+    preview: (u32, u32),
     pub scale: f32,
 }
 
@@ -107,6 +140,8 @@ impl Painter {
             pending: Vec::new(),
             shelf: (1, 1, 0),
             atlas_reset: false,
+            images: Vec::new(),
+            preview: (0, 0),
             scale: 1.0,
         }
     }
@@ -156,6 +191,44 @@ impl Painter {
         if let Some(last) = self.insts.last_mut() {
             last.params[3] = bottom;
         }
+    }
+
+    fn put_image(&mut self, at: (u32, u32), size: (u32, u32), rgba: Vec<u8>) {
+        debug_assert_eq!(rgba.len(), (size.0 * size.1 * 4) as usize);
+        // Not drawn since the last one for this place: that one is not needed.
+        self.images.retain(|i| (i.0, i.1) != at);
+        self.images.push((at.0, at.1, size.0, size.1, rgba));
+    }
+
+    /// Fills tile `slot` (below [`TILES`]) with a picture of size [`TILE`].
+    pub fn set_tile(&mut self, slot: usize, rgba: Vec<u8>) {
+        self.put_image(tile_at(slot), TILE, rgba);
+    }
+
+    /// Sets the preview picture, at most [`PREVIEW_MAX`] on each side.
+    pub fn set_preview(&mut self, size: (u32, u32), rgba: Vec<u8>) {
+        self.preview = size;
+        self.put_image(PREVIEW_AT, size, rgba);
+    }
+
+    pub fn tile(&mut self, slot: usize, r: Rect, radius: f32, alpha: f32) {
+        self.image(tile_at(slot), TILE, r, radius, alpha);
+    }
+
+    /// Draws the preview picture, cut to the shape of `r`.
+    pub fn preview(&mut self, r: Rect, radius: f32, alpha: f32) {
+        if self.preview.0 > 0 && self.preview.1 > 0 {
+            self.image(PREVIEW_AT, self.preview, r, radius, alpha);
+        }
+    }
+
+    fn image(&mut self, at: (u32, u32), size: (u32, u32), r: Rect, radius: f32, alpha: f32) {
+        let (x, y, w, h) = crop((size.0 as f32, size.1 as f32), r.w / r.h.max(1.0));
+        // Half a texel inside, so filtering never reaches the neighbours.
+        let u = |v: f32| (at.0 as f32 + v) / IMAGES.0 as f32;
+        let v = |t: f32| (at.1 as f32 + t) / IMAGES.1 as f32;
+        let uv = [u(x + 0.5), v(y + 0.5), u(x + w - 0.5), v(y + h - 0.5)];
+        self.push(r, [1.0, 1.0, 1.0, alpha], radius, Kind::Image, 0.0, uv);
     }
 
     fn glyph(&mut self, c: char, px: u32) -> Option<Glyph> {
@@ -263,11 +336,26 @@ impl Painter {
     }
 }
 
+/// Corner of tile `slot` in the picture atlas.
+fn tile_at(slot: usize) -> (u32, u32) {
+    let i = slot as u32 % TILES as u32;
+    (i % TILE_COLUMNS * TILE.0, i / TILE_COLUMNS * TILE.1)
+}
+
+/// The part (x, y, w, h) of a picture of `size` that fills the shape `aspect`
+/// (width / height). Tall pictures keep more of the top, where faces are.
+pub fn crop((w, h): (f32, f32), aspect: f32) -> (f32, f32, f32, f32) {
+    let (cw, ch) = ((h * aspect).min(w), (w / aspect.max(1e-3)).min(h));
+    ((w - cw) / 2.0, (h - ch) * 0.35, cw, ch)
+}
+
 const SHADER: &str = r#"
 struct Screen { size: vec4<f32> };
 @group(0) @binding(0) var<uniform> screen: Screen;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var images: texture_2d<f32>;
+@group(0) @binding(4) var filtered: sampler;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -289,8 +377,9 @@ struct Out {
 @vertex
 fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
-    // One pixel of margin for anti-aliasing (none for glyphs, which are exact).
-    let pad = select(1.0, 0.0, i.params.y == 1.0);
+    // One pixel of margin for anti-aliasing (none for glyphs and pictures,
+    // whose texture coordinates are exact).
+    let pad = select(1.0, 0.0, i.params.y == 1.0 || i.params.y == 5.0);
     let p = i.rect.xy - vec2<f32>(pad) + corner * (i.rect.zw + vec2<f32>(2.0 * pad));
     var o: Out;
     let ndc = p * screen.size.z / screen.size.xy * 2.0 - 1.0;
@@ -322,6 +411,7 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
     // Distances are in logical pixels; scale to physical for a 1-device-pixel edge.
     let px = screen.size.z;
     var a = 1.0;
+    var rgb = o.color.rgb;
     if kind == 1.0 {
         a = textureSample(atlas, samp, o.uv).r;
     } else if kind == 2.0 {
@@ -338,12 +428,15 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
     } else if kind == 4.0 {
         let d = abs(length(o.local) - (o.params.x - o.params.z * 0.5)) - o.params.z * 0.5;
         a = clamp(0.5 - d * px, 0.0, 1.0);
+    } else if kind == 5.0 {
+        rgb = textureSampleLevel(images, filtered, o.uv, 0.0).rgb;
+        a = clamp(0.5 - sd_rrect(o.local, o.half, o.params.x) * px, 0.0, 1.0);
     } else {
         let d = sd_rrect(o.local, o.half, o.params.x);
         a = clamp(0.5 - d * px, 0.0, 1.0);
     }
     let alpha = o.color.a * a;
-    return vec4<f32>(o.color.rgb * alpha, alpha);
+    return vec4<f32>(rgb * alpha, alpha);
 }
 "#;
 
@@ -353,6 +446,7 @@ pub struct UiPipeline {
     bind: wgpu::BindGroup,
     screen: wgpu::Buffer,
     atlas: wgpu::Texture,
+    images: wgpu::Texture,
     instances: wgpu::Buffer,
     capacity: usize,
 }
@@ -363,6 +457,22 @@ impl UiPipeline {
             label: Some("ui"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
         });
+        let texture = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampled = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ui"),
             entries: &[
@@ -376,22 +486,10 @@ impl UiPipeline {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                texture(1),
+                sampled(2),
+                texture(3),
+                sampled(4),
             ],
         });
         let screen = device.create_buffer(&wgpu::BufferDescriptor {
@@ -400,21 +498,32 @@ impl UiPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ui atlas"),
-            size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let make = |label, (width, height), format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let atlas = make("ui atlas", (ATLAS, ATLAS), wgpu::TextureFormat::R8Unorm);
+        // Pictures are gamma-encoded like everything else drawn here.
+        let images = make("ui images", IMAGES, wgpu::TextureFormat::Rgba8Unorm);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ui"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let filtered = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui images"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -427,6 +536,11 @@ impl UiPipeline {
                     resource: wgpu::BindingResource::TextureView(&atlas.create_view(&Default::default())),
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&images.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&filtered) },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -466,7 +580,7 @@ impl UiPipeline {
         });
         let capacity = 512;
         let instances = Self::make_instances(device, capacity);
-        Self { pipeline, bind, screen, atlas, instances, capacity }
+        Self { pipeline, bind, screen, atlas, images, instances, capacity }
     }
 
     fn make_instances(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
@@ -489,18 +603,24 @@ impl UiPipeline {
         if painter.atlas_reset {
             painter.atlas_reset = false;
         }
-        for (x, y, w, h, data) in painter.pending.drain(..) {
+        let write = |texture: &wgpu::Texture, (x, y, w, h): (u32, u32, u32, u32), bytes: u32, data: &[u8]| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d { x, y, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bytes), rows_per_image: Some(h) },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
+        };
+        for (x, y, w, h, data) in painter.pending.drain(..) {
+            write(&self.atlas, (x, y, w, h), 1, &data);
+        }
+        for (x, y, w, h, data) in painter.images.drain(..) {
+            write(&self.images, (x, y, w, h), 4, &data);
         }
         let s = painter.scale;
         let screen = [size.0 as f32, size.1 as f32, s, 0.0];
@@ -541,6 +661,36 @@ mod tests {
         let long = "A very long video file name that will not fit in the title bar.mkv";
         let w = p.text_fit(0.0, 20.0, long, 15.0, 120.0, [1.0; 4]);
         assert!(w <= 120.5, "{w}");
+    }
+
+    #[test]
+    fn tiles_stay_clear_of_each_other_and_the_preview() {
+        let mut seen = std::collections::HashSet::new();
+        for slot in 0..TILES {
+            let (x, y) = tile_at(slot);
+            assert!(seen.insert((x, y)));
+            assert!(x + TILE.0 <= PREVIEW_AT.0 && y + TILE.1 <= IMAGES.1);
+        }
+        assert!(PREVIEW_AT.0 + PREVIEW_MAX <= IMAGES.0 && PREVIEW_AT.1 + PREVIEW_MAX <= IMAGES.1);
+    }
+
+    #[test]
+    fn crops_to_the_shape_asked_for() {
+        assert_eq!(crop((160.0, 90.0), 160.0 / 90.0), (0.0, 0.0, 160.0, 90.0));
+        let (x, y, w, h) = crop((160.0, 90.0), 1.0);
+        assert_eq!((x, y, w, h), (35.0, 0.0, 90.0, 90.0));
+        let (x, y, w, h) = crop((90.0, 160.0), 1.0);
+        assert!(x == 0.0 && y > 0.0 && y < 35.0 && (w, h) == (90.0, 90.0));
+    }
+
+    #[test]
+    fn only_the_latest_preview_waits_for_drawing() {
+        let mut p = Painter::new();
+        for _ in 0..5 {
+            p.set_preview((2, 1), vec![0; 8]);
+        }
+        p.set_tile(3, vec![0; (TILE.0 * TILE.1 * 4) as usize]);
+        assert_eq!(p.images.len(), 2);
     }
 
     #[test]

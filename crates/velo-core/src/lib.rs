@@ -264,6 +264,10 @@ pub trait VideoDecoder {
     fn disposable(&self, _packet: &Packet) -> bool {
         false
     }
+
+    /// Pictures before `t` will not be used, so the decoder need not hand
+    /// them out. Optional; stays in force over [`VideoDecoder::reset`].
+    fn skip_before(&mut self, _t: Micros) {}
 }
 
 #[cfg(test)]

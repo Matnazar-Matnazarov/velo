@@ -21,8 +21,8 @@ use cros_codecs::libva::{self, Display, Image, Surface, SurfacePool};
 use cros_codecs::video_frame::{ReadMapping, VideoFrame as CrosFrame, WriteMapping};
 use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
 use velo_core::{
-    Codec, ColorSpace, DmaBuf, DmaBufPlane, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder,
-    VideoFrame,
+    Codec, ColorSpace, DmaBuf, DmaBufPlane, Error, Extradata, Micros, Packet, PixelFormat, Result, StreamInfo,
+    VideoDecoder, VideoFrame,
 };
 
 use crate::nal;
@@ -105,6 +105,9 @@ pub struct Vaapi {
     out: VecDeque<VideoFrame>,
     color: ColorSpace,
     name: &'static str,
+    /// Always copy pictures to CPU memory.
+    readable: bool,
+    skip_before: Micros,
 }
 
 fn new_inner(codec: Codec, display: &Rc<Display>) -> Result<Inner> {
@@ -189,7 +192,15 @@ impl Vaapi {
             out: VecDeque::new(),
             color: if stream.height >= 720 { ColorSpace::Bt709 } else { ColorSpace::Bt601 },
             name,
+            readable: false,
+            skip_before: Micros::MIN,
         })
+    }
+
+    /// Hands out pictures in CPU memory whatever `ZERO_COPY` says.
+    pub fn readable(mut self) -> Self {
+        self.readable = true;
+        self
     }
 
     /// Copies decoded pictures out of the GPU buffers.
@@ -272,13 +283,16 @@ impl Vaapi {
         while let Some(ev) = self.dec.next_event() {
             match ev {
                 DecoderEvent::FrameReady(h) => {
+                    if (h.timestamp() as i64 - TS_BIAS) < self.skip_before {
+                        continue;
+                    }
                     h.sync().map_err(|e| Error::Decode(format!("vaapi sync: {e}")))?;
                     let res = h.display_resolution();
                     let coded = h.coded_resolution();
                     let pts = h.timestamp() as i64 - TS_BIAS;
                     let ten_bit = self.dec.stream_info().is_some_and(|i| i.format == DecodedFormat::I010);
                     let handle = h.borrow();
-                    let frame = if velo_core::ZERO_COPY.load(std::sync::atomic::Ordering::Relaxed) {
+                    let frame = if !self.readable && velo_core::ZERO_COPY.load(std::sync::atomic::Ordering::Relaxed) {
                         self.export(handle.surface(), pts, res.width, res.height, ten_bit)?
                     } else {
                         let size = ((coded.width, coded.height), (res.width, res.height));
@@ -369,6 +383,10 @@ impl VideoDecoder for Vaapi {
 
     fn disposable(&self, p: &Packet) -> bool {
         matches!(self.codec, Codec::H264 | Codec::Hevc) && crate::nal::disposable(&p.data, self.len_size, self.codec == Codec::Hevc)
+    }
+
+    fn skip_before(&mut self, t: Micros) {
+        self.skip_before = t;
     }
 
     fn receive(&mut self) -> Option<VideoFrame> {
