@@ -297,6 +297,15 @@ impl TopBox {
     }
 }
 
+/// Reads a box with the parser. A size that does not fit what is in the box
+/// makes it ask for all the memory there could be, which is a panic.
+fn parse<T>(c: &mut Contents, read: impl FnOnce(&mut Contents, u64) -> re_mp4::Result<T>) -> Result<T> {
+    let whole = c.len();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(c, whole)))
+        .map_err(|_| Error::Malformed("mp4: a box with an impossible size".into()))?
+        .map_err(|e| Error::Malformed(format!("mp4: {e}")))
+}
+
 /// The boxes of the file, up to one that is damaged or cut off.
 fn top_boxes(file: &File, size: u64) -> impl Iterator<Item = TopBox> + '_ {
     let mut at = 0u64;
@@ -396,15 +405,13 @@ fn opus_head(d: &[u8]) -> Option<(Vec<u8>, u16, u32)> {
 impl Mp4Demuxer {
     pub fn open(file: File) -> Result<Self> {
         let size = file.metadata()?.len();
-        let malformed = |e: re_mp4::Error| Error::Malformed(format!("mp4: {e}"));
         // A damaged file may be full of empty boxes, hence the limit.
         let mut raw_moov = top_boxes(&file, size)
             .take(100_000)
             .find(|b| &b.name == b"moov")
             .and_then(|b| b.read(&file))
             .ok_or_else(|| Error::Malformed("mp4: no index (moov)".into()))?;
-        let whole = raw_moov.len();
-        let mut moov = MoovBox::read_box(&mut raw_moov, whole).map_err(malformed)?;
+        let mut moov = parse(&mut raw_moov, |c, size| MoovBox::read_box(c, size))?;
         let raw_moov = raw_moov.bytes.into_inner();
         // Files recorded in fragments continue the index all over the file.
         let mut fragments: HashMap<u32, Pieces> = HashMap::new();
@@ -419,8 +426,7 @@ impl Mp4Demuxer {
             }
             for b in top_boxes(&file, size).filter(|b| &b.name == b"moof") {
                 let Some(mut raw) = b.read(&file) else { break };
-                let whole = raw.len();
-                match MoofBox::read_box(&mut raw, whole) {
+                match parse(&mut raw, |c, size| MoofBox::read_box(c, size)) {
                     Ok(moof) => add_fragment(&moof, b.at, &mvex.trexs, &mut fragments),
                     Err(e) => {
                         log::warn!("mp4: the rest of the file is damaged: {e}");
@@ -702,6 +708,29 @@ mod tests {
             assert!(opened.is_err(), "{} {size}", String::from_utf8_lossy(name));
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A title in a box shorter than its fixed part used to end the program.
+    #[test]
+    fn boxes_of_impossible_size_are_refused() {
+        let path = std::env::temp_dir().join(format!("velo-short-{}.mp4", std::process::id()));
+        let wrap = |name: &[u8], body: Vec<u8>| {
+            let mut b = (body.len() as u32 + 8).to_be_bytes().to_vec();
+            b.extend(name);
+            b.extend(body);
+            b
+        };
+        let mut data = 12u32.to_be_bytes().to_vec();
+        data.extend(b"data");
+        data.extend([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let list = wrap(b"ilst", wrap(b"\xa9nam", data));
+        let handler = wrap(b"hdlr", [&[0; 8][..], b"mdir", &[0; 13]].concat());
+        let meta = wrap(b"meta", [vec![0; 4], handler, list].concat());
+        std::fs::write(&path, wrap(b"moov", wrap(b"udta", meta))).unwrap();
+        let opened = Mp4Demuxer::open(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let error = opened.err().unwrap().to_string();
+        assert!(error.contains("impossible size"), "{error}");
     }
 
     /// The tables give the samples that `re_mp4` writes out in full.

@@ -12,6 +12,7 @@ Versions follow [Semantic Versioning](https://semver.org).
   speech on the right, and 7.1 lost channels
 - Sound of MP4 files starts together with the picture, 20 to 50 ms earlier than
   before
+- A damaged MP4 file that made Velo close is refused with a message
 - Building needs Rust 1.95
 
 ## [0.1.1] - 2026-12-25
