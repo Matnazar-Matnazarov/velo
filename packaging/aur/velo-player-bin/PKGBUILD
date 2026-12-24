@@ -1,0 +1,28 @@
+# Maintainer: Matnazar Matnazarov <https://github.com/Matnazar-Matnazarov>
+pkgname=velo-player-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast, light video player in Rust, without FFmpeg (ready-made)"
+arch=(x86_64)
+url="https://github.com/Matnazar-Matnazarov/velo"
+license=(MIT)
+depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libva libxkbcommon vulkan-icd-loader wayland)
+optdepends=(
+  'intel-media-driver: decoding on Intel graphics'
+  'libva-mesa-driver: decoding on AMD graphics'
+  'wl-clipboard: copying pictures on Wayland'
+  'xclip: copying pictures on X11'
+)
+provides=(velo-player)
+# The program is called velo, like that of the e-mail client.
+conflicts=(velo velo-player)
+source=("$url/releases/download/v$pkgver/velo-$pkgver-linux-x86_64.tar.gz")
+sha256sums=(SKIP)
+options=(!strip !debug)
+
+package() {
+  cd "velo-$pkgver-linux-x86_64"
+  install -d "$pkgdir/usr"
+  cp -r bin share "$pkgdir/usr/"
+  mv "$pkgdir/usr/share/licenses/velo-player" "$pkgdir/usr/share/licenses/$pkgname"
+}

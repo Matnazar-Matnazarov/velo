@@ -1,3 +1,10 @@
 /target
+# Settings of one computer, such as where to build.
+/.cargo/
 *.yuv
 *.264
+# Made for a release by scripts/package-*.sh.
+/dist
+/THIRD-PARTY.html
+# Downloads of makepkg.
+/packaging/aur/*/*.tar.gz

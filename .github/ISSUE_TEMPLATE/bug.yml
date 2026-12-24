@@ -1,0 +1,35 @@
+name: Bug
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what should happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: The video
+      description: What the I key shows while it plays, or the output of ffprobe. A link to the file helps most, if you may share it.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: velo --version
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and graphics card
+      placeholder: Fedora 43, KDE on Wayland, AMD RX 6600
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Output of RUST_LOG=velo=debug velo file
+      render: text
