@@ -84,7 +84,7 @@ impl Av1Cpu {
         let mut spins = 0;
         while data.sz > 0 {
             // SAFETY: ctx is open; data is valid.
-            match ok(unsafe { dav1d_send_data(self.ctx.clone(), Some(NonNull::from(&mut data))) }) {
+            match ok(unsafe { dav1d_send_data(self.ctx, Some(NonNull::from(&mut data))) }) {
                 Ok(()) => {}
                 Err(EAGAIN) => {
                     // Full: take pictures out, then retry the rest of the data.
@@ -110,7 +110,7 @@ impl Av1Cpu {
         loop {
             let mut pic = Dav1dPicture::default();
             // SAFETY: ctx is open; pic is a valid out-pointer.
-            match ok(unsafe { dav1d_get_picture(self.ctx.clone(), Some(NonNull::from(&mut pic))) }) {
+            match ok(unsafe { dav1d_get_picture(self.ctx, Some(NonNull::from(&mut pic))) }) {
                 Ok(()) => {
                     let f = self.convert(&pic);
                     // SAFETY: pic was filled by dav1d_get_picture.
@@ -204,7 +204,7 @@ impl VideoDecoder for Av1Cpu {
 
     fn reset(&mut self) {
         // SAFETY: ctx is open.
-        unsafe { dav1d_flush(self.ctx.clone().expect("open")) };
+        unsafe { dav1d_flush(self.ctx.expect("open")) };
         self.out.clear();
         self.wait_key = true;
         self.need_config = !self.config.is_empty();

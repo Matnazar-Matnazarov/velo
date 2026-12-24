@@ -46,7 +46,7 @@ impl CrosFrame for VaFrame {
     }
 
     fn resolution(&self) -> Resolution {
-        self.resolution.clone()
+        self.resolution
     }
 
     fn get_plane_size(&self) -> Vec<usize> {
@@ -324,10 +324,10 @@ impl Vaapi {
             while self.buf[offset..].starts_with(&[0, 0, 0, 0]) {
                 offset += 1;
             }
-            let info = self.dec.stream_info().map(|i| (i.coded_resolution.clone(), i.format == DecodedFormat::I010));
+            let info = self.dec.stream_info().map(|i| (i.coded_resolution, i.format == DecodedFormat::I010));
             let pool = &self.pool;
             let mut alloc =
-                || info.clone().map(|(resolution, ten_bit)| VaFrame { resolution, ten_bit, pool: pool.clone() });
+                || info.map(|(resolution, ten_bit)| VaFrame { resolution, ten_bit, pool: pool.clone() });
             match self.dec.decode(ts, &self.buf[offset..], &mut alloc) {
                 Ok(n) => {
                     offset += n;

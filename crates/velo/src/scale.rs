@@ -38,7 +38,7 @@ fn steps(quarters: u8, part: [f32; 4], n: (usize, usize), plane: (usize, usize),
     };
     let [x, y, w, h] = part;
     let q = quarters % 4;
-    if q % 2 == 0 {
+    if q.is_multiple_of(2) {
         Steps { across: along(x, w, n.0, plane.0, dx, q == 2), down: along(y, h, n.1, plane.1, dy, q == 2) }
     } else {
         Steps { across: along(x, w, n.0, plane.1, dy, q == 1), down: along(y, h, n.1, plane.0, dx, q == 3) }

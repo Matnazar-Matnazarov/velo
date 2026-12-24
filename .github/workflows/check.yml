@@ -1,0 +1,41 @@
+# Lints and tests every change. The machine has no GPU and no sound card:
+# tests that need them skip themselves.
+name: check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Recent libva, wayland and ffmpeg, as on the machines Velo is made for.
+    container: archlinux:latest
+    env:
+      CARGO_TARGET_DIR: /var/tmp/velo-target
+      # Quicker to build; what is tested stays the same.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - name: Packages
+        run: |
+          pacman -Syu --noconfirm --needed git base-devel rust nasm clang \
+            libva mesa wayland libxkbcommon alsa-lib libpulse ffmpeg
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            /var/tmp/velo-target
+          key: velo-${{ hashFiles('Cargo.lock') }}
+      - name: Test clips
+        run: ./scripts/make-fixtures.sh
+      - name: Lints
+        run: cargo clippy --release --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --release --workspace

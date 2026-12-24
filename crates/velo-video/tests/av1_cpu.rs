@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use velo_core::{Demuxer, PixelFormat, StreamKind};
+use velo_core::{PixelFormat, StreamKind};
 
 const CLIP: &str = "/var/tmp/velo-fixtures/av1.mkv";
 
