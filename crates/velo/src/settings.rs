@@ -109,7 +109,7 @@ impl Settings {
                     s.volume_step = v.parse().ok().filter(|n| (1..=50).contains(n)).unwrap_or(s.volume_step)
                 }
                 "volume" => {
-                    s.volume = v.parse().ok().filter(|f: &f32| f.is_finite() && (0.0..=1.5).contains(f)).unwrap_or(s.volume)
+                    s.volume = v.parse().ok().filter(|f: &f32| f.is_finite() && (0.0..=velo_audio::MAX_VOLUME).contains(f)).unwrap_or(s.volume)
                 }
                 "repeat" => {
                     if let Some(r) = Repeat::ALL.into_iter().find(|r| r.key() == v) {

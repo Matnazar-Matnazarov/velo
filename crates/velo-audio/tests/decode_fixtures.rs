@@ -36,3 +36,9 @@ fn opus_in_mkv() { check("h264_high.mkv") }
 fn opus_in_webm() { check("vp9.webm") }
 #[test]
 fn aac_in_mkv() { check("hevc10.mkv") }
+#[test]
+fn aac_in_ts() { check("h264.ts") }
+#[test]
+fn aac_in_m2ts() { check("hevc.m2ts") }
+#[test]
+fn mp2_in_ts() { check("wrap.ts") }

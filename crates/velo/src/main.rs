@@ -985,7 +985,7 @@ impl Player {
 
     /// Rows of the open settings tab.
     fn rows(&self) -> Vec<Row> {
-        let secs = |s: &u32| if *s >= 60 && s % 60 == 0 { format!("{}m", s / 60) } else { format!("{s}s") };
+        let secs = |s: &u32| if *s >= 60 && s.is_multiple_of(60) { format!("{}m", s / 60) } else { format!("{s}s") };
         let row = |id, title: &str, options: Vec<String>, selected| Row { id, title: title.into(), options, selected };
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let numbers = |v: &[i32], sign: bool| {
@@ -1355,10 +1355,8 @@ impl Player {
 
     fn on_pointer_move(&mut self, x: f32, y: f32) {
         self.osd.pointer = Some((x, y));
-        if self.welcome.is_some() {
-            let size = self.logical_size();
-            let edge = self.edge_at((x, y));
-            let w = self.welcome.as_mut().expect("checked");
+        let (size, edge) = (self.logical_size(), self.edge_at((x, y)));
+        if let Some(w) = &mut self.welcome {
             let hit = w.hit(x, y, size);
             w.hover = Some(hit);
             let icon = match (edge, hit) {
@@ -1556,6 +1554,7 @@ impl Player {
         self.osd.arrange(size, self.names.len(), &rows);
         let covers = self.covers();
         let strip = self.strip();
+        let peek = self.peek();
         let view = View {
             size,
             position: self.shown_pts,
@@ -1574,6 +1573,7 @@ impl Player {
             covers,
             preview: self.previewed_item().zip(self.preview),
             strip,
+            peek,
             chapters: self.pipeline.as_ref().map_or(&[], |p| &p.info.chapters),
             loop_ab: self.loop_ab,
             info: self.info(),
@@ -1613,6 +1613,20 @@ impl Player {
         self.strip_keys().map_or([None; STRIP], |keys| keys.map(|k| self.shelf.get(&k)))
     }
 
+    /// Picture wanted for the place on the seek bar under the pointer.
+    fn peek_key(&self) -> Option<Thumb> {
+        Some(Thumb::Peek(self.path.clone(), self.osd.peeked(self.duration()?)?))
+    }
+
+    /// The nearest one there is, so that something shows while it is made.
+    fn peek(&mut self) -> Option<(usize, f32)> {
+        let Some(Thumb::Peek(_, at)) = self.peek_key() else { return None };
+        let (w, h) = self.pipeline.as_ref()?.info.video.display_size();
+        let within = 6 * osd::peek_step(self.duration()?);
+        let tile = self.shelf.nearest(&self.path, at, within)?;
+        Some((tile, (w / h.max(1.0)) as f32))
+    }
+
     /// The playlist item under the pointer.
     fn previewed_item(&self) -> Option<usize> {
         match self.osd.hover {
@@ -1631,7 +1645,8 @@ impl Player {
         }
         let items = self.playlist.items().get(self.osd.visible_items()).unwrap_or_default();
         let covers = items.iter().map(|p| Thumb::Cover(p.clone()));
-        let mut wanted: Vec<Thumb> = covers.chain(self.strip_keys().into_iter().flatten()).collect();
+        let frames = self.strip_keys().into_iter().flatten();
+        let mut wanted: Vec<Thumb> = self.peek_key().into_iter().chain(covers).chain(frames).collect();
         wanted.retain(|k| self.shelf.missing(k));
         self.thumbs.want(wanted);
         let video = self.previewed_item().and_then(|i| self.playlist.items().get(i));
@@ -1892,7 +1907,7 @@ impl Player {
                 self.osd.poke();
             }
             Cmd::Volume(v) => {
-                self.clock.set_volume(v.clamp(0.0, 1.5) as f32);
+                self.clock.set_volume(v.clamp(0.0, velo_audio::MAX_VOLUME as f64) as f32);
             }
             // MPRIS: a rate of 0 means pause.
             Cmd::Rate(r) if r <= 0.0 => self.clock.pause(),

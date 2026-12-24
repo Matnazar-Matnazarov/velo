@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use velo_core::Micros;
 
 const MAX_ENTRIES: usize = 300;
-const VIDEO_EXT: [&str; 7] = ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v"];
+const VIDEO_EXT: [&str; 10] = ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v", "ts", "m2ts", "mts"];
 
 fn state_file() -> Option<PathBuf> {
     state_path("positions")

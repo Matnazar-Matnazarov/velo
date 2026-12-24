@@ -26,6 +26,10 @@ const ANY: Micros = Micros::MIN / 2;
 const SLACK: Micros = 15_000;
 /// Time an exact frame may take before a nearby one is used instead.
 const EXACT_FOR: Duration = Duration::from_millis(500);
+/// The same for a picture that follows the pointer.
+const QUICK_FOR: Duration = Duration::from_millis(120);
+/// How long a decoder is kept ready for the next picture of the same video.
+const LINGER: Duration = Duration::from_secs(3);
 /// Longest wait for any picture at all.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Where covers are taken from, in percent of the length: the first of these
@@ -45,6 +49,9 @@ const CLIPS_AT: [Micros; 4] = [10, 35, 60, 85];
 pub enum Key {
     Cover(PathBuf),
     Frame(PathBuf, Micros),
+    /// The picture at about this time, all of it, squeezed into the tile.
+    /// Made quickly: a keyframe nearby will do.
+    Peek(PathBuf, Micros),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +84,17 @@ impl Shelf {
         let t = self.tiles.get_mut(key)?;
         t.1 = self.now;
         Some(t.0)
+    }
+
+    /// The picture of `video` made for a time closest to `t`, not further
+    /// from it than `within`.
+    pub fn nearest(&mut self, video: &Path, t: Micros, within: Micros) -> Option<usize> {
+        let away = |k: &Key| match k {
+            Key::Peek(p, at) if p == video => Some((at - t).abs()).filter(|&d| d <= within),
+            _ => None,
+        };
+        let key = self.tiles.keys().filter_map(|k| Some((away(k)?, k))).min_by_key(|k| k.0)?.1.clone();
+        self.get(&key)
     }
 
     pub fn failed(&self, key: &Key) -> bool {
@@ -129,6 +147,12 @@ impl<T> Desk<T> {
 
     fn wait<'a>(&self, g: MutexGuard<'a, (u64, T)>) -> MutexGuard<'a, (u64, T)> {
         self.changed.wait(g).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// As `wait`, but not longer than `d`; `false` if nothing changed.
+    fn wait_for<'a>(&self, g: MutexGuard<'a, (u64, T)>, d: Duration) -> bool {
+        let (_guard, r) = self.changed.wait_timeout(g, d).unwrap_or_else(PoisonError::into_inner);
+        !r.timed_out()
     }
 
     fn stopped(&self) -> bool {
@@ -265,9 +289,10 @@ fn make_stills(desk: &Arc<Desk<Queue>>, mode: Mode, done: impl Fn(Made)) {
                 break key;
             }
             if open.is_some() {
-                // Nothing to do: free the decoder, but not while holding the lock.
-                drop(g);
-                open = None;
+                // Nothing to do for a while: free the decoder.
+                if !desk.wait_for(g, LINGER) {
+                    open = None;
+                }
                 continue;
             }
             drop(desk.wait(g));
@@ -276,13 +301,17 @@ fn make_stills(desk: &Arc<Desk<Queue>>, mode: Mode, done: impl Fn(Made)) {
         let cancelled = move || stop.stopped();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &key {
             Key::Cover(p) => cover(p, mode, cancelled),
-            Key::Frame(p, t) => {
+            Key::Frame(p, t) | Key::Peek(p, t) => {
                 if open.as_ref().is_none_or(|o| o.0 != *p) {
                     drop(open.take());
                     open = Reader::open(p, mode, cancelled).map(|r| (p.clone(), r));
                 }
                 let r = open.as_mut().map(|o| &mut o.1);
-                (r.and_then(|r| r.picture_at(*t, EXACT_FOR).map(|f| r.tile(&f))), None)
+                let made = r.and_then(|r| match &key {
+                    Key::Peek(..) => r.picture_at(*t, QUICK_FOR).map(|f| r.whole(&f)),
+                    _ => r.picture_at(*t, EXACT_FOR).map(|f| r.tile(&f)),
+                });
+                (made, None)
             }
         }));
         // A damaged file may crash a decoder; that one is not used again.
@@ -541,6 +570,11 @@ impl Reader {
         let size = scale::shown_size(f, self.quarters(), self.video.pixel_aspect);
         let (x, y, w, h) = crop(size, TILE.0 as f32 / TILE.1 as f32);
         scale::rgba(f, self.quarters(), [x / size.0, y / size.1, w / size.0, h / size.1], TILE, 4)
+    }
+
+    /// All of `f` in a tile, whatever its shape.
+    fn whole(&self, f: &VideoFrame) -> Vec<u8> {
+        scale::rgba(f, self.quarters(), [0.0, 0.0, 1.0, 1.0], TILE, 2)
     }
 
     /// All of `f`, small enough for the preview.

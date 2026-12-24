@@ -236,8 +236,8 @@ impl Painter {
             return *g;
         }
         let (m, bitmap) = self.font.rasterize(c, px as f32);
-        let g;
-        if m.width > 0 && m.height > 0 {
+        
+        let g = if m.width > 0 && m.height > 0 {
             let (w, h) = (m.width as u32, m.height as u32);
             let (mut x, mut y, mut row_h) = self.shelf;
             if x + w + 1 > ATLAS {
@@ -256,17 +256,17 @@ impl Painter {
             self.pending.push((x, y, w, h, bitmap));
             self.shelf = (x + w + 1, y, row_h.max(h));
             let a = ATLAS as f32;
-            g = Some(Glyph {
+            Some(Glyph {
                 uv: [x as f32 / a, y as f32 / a, (x + w) as f32 / a, (y + h) as f32 / a],
                 w: w as f32,
                 h: h as f32,
                 ox: m.xmin as f32,
                 oy: -(m.height as f32 + m.ymin as f32),
                 advance: m.advance_width,
-            });
+            })
         } else {
-            g = Some(Glyph { uv: [0.0; 4], w: 0.0, h: 0.0, ox: 0.0, oy: 0.0, advance: m.advance_width });
-        }
+            Some(Glyph { uv: [0.0; 4], w: 0.0, h: 0.0, ox: 0.0, oy: 0.0, advance: m.advance_width })
+        };
         self.glyphs.insert((c, px), g);
         g
     }

@@ -658,7 +658,7 @@ impl Renderer {
         let data = buffer.get_mapped_range(..).ok()?;
         let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
         for line in data.chunks_exact(row as usize) {
-            for p in line[..width as usize * 4].chunks_exact(4) {
+            for p in line[..width as usize * 4].as_chunks::<4>().0 {
                 rgb.extend_from_slice(&to_rgb([p[0], p[1], p[2], p[3]]));
             }
         }

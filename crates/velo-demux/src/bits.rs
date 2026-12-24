@@ -1,0 +1,375 @@
+//! What containers without headers leave to be read from the streams
+//! themselves: picture size (H.264, HEVC) and sound frames (AAC, MP3).
+
+/// Reads bits, most significant first. Past the end everything is an error.
+struct Bits {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Bits {
+    /// Of a NAL unit after its `skip` header bytes, without the bytes put in
+    /// to keep start codes from appearing in it.
+    fn of_nal(nal: &[u8], skip: usize) -> Self {
+        let mut data = Vec::with_capacity(nal.len().min(512));
+        let mut zeros = 0;
+        // Parameter sets are short; what is of interest is at their start.
+        for &b in nal.iter().skip(skip).take(1024) {
+            if zeros >= 2 && b == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            data.push(b);
+        }
+        Self { data, at: 0 }
+    }
+
+    fn bit(&mut self) -> Option<u32> {
+        let b = *self.data.get(self.at / 8)?;
+        let v = b >> (7 - self.at % 8) & 1;
+        self.at += 1;
+        Some(v as u32)
+    }
+
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        (0..n).try_fold(0u32, |a, _| Some(a << 1 | self.bit()?))
+    }
+
+    fn skip(&mut self, n: usize) {
+        self.at += n;
+    }
+
+    /// Exp-Golomb, unsigned.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let v = self.ue()?;
+        Some(if v % 2 == 1 { v.div_ceil(2) as i32 } else { -((v / 2) as i32) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_aspect: f32,
+}
+
+impl Size {
+    fn sane(self) -> Option<Self> {
+        ((1..=16384).contains(&self.width) && (1..=16384).contains(&self.height)).then_some(self)
+    }
+}
+
+/// The NAL units of an Annex-B stream, without their start codes.
+pub fn nal_units(b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = start_code(b, 0);
+    std::iter::from_fn(move || {
+        let from = at?;
+        at = start_code(b, from);
+        let end = at.map_or(b.len(), |n| n - 3);
+        // A fourth byte of the next start code, or padding.
+        let mut nal = &b[from..end];
+        while let [rest @ .., 0] = nal {
+            nal = rest;
+        }
+        Some(nal)
+    })
+}
+
+/// Offset after the first `00 00 01` at or after `from`.
+fn start_code(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 3 <= b.len() {
+        match b[i + 2] {
+            0 => i += 1,
+            1 if b[i] == 0 && b[i + 1] == 0 => return Some(i + 3),
+            _ => i += 3,
+        }
+    }
+    None
+}
+
+/// Picture size, if `nal` is an H.264 sequence parameter set.
+pub fn h264_size(nal: &[u8]) -> Option<Size> {
+    if nal.first()? & 0x1f != 7 {
+        return None;
+    }
+    let mut b = Bits::of_nal(nal, 1);
+    let profile = b.bits(8)?;
+    b.skip(16);
+    b.ue()?;
+    let mut chroma = 1;
+    let mut separate = 0;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        chroma = b.ue()?;
+        if chroma == 3 {
+            separate = b.bit()?;
+        }
+        b.ue()?;
+        b.ue()?;
+        b.skip(1);
+        if b.bit()? == 1 {
+            for i in 0..if chroma == 3 { 12 } else { 8 } {
+                if b.bit()? == 1 {
+                    let (mut last, mut next) = (8i32, 8i32);
+                    for _ in 0..if i < 6 { 16 } else { 64 } {
+                        if next != 0 {
+                            next = (last + b.se()?) & 0xff;
+                        }
+                        last = if next == 0 { last } else { next };
+                    }
+                }
+            }
+        }
+    }
+    b.ue()?;
+    match b.ue()? {
+        0 => drop(b.ue()?),
+        1 => {
+            b.skip(1);
+            b.se()?;
+            b.se()?;
+            for _ in 0..b.ue()?.min(255) {
+                b.se()?;
+            }
+        }
+        _ => {}
+    }
+    b.ue()?;
+    b.skip(1);
+    let across = b.ue()?.checked_add(1)?;
+    let down = b.ue()?.checked_add(1)?;
+    let frames_only = b.bit()?;
+    if frames_only == 0 {
+        b.skip(1);
+    }
+    b.skip(1);
+    let rows = 2 - frames_only;
+    let (mut width, mut height) = (across.checked_mul(16)?, down.checked_mul(16 * rows)?);
+    if b.bit()? == 1 {
+        let (l, r, t, d) = (b.ue()?, b.ue()?, b.ue()?, b.ue()?);
+        let kind = if separate == 1 { 0 } else { chroma };
+        let (ux, uy) = (if matches!(kind, 1 | 2) { 2 } else { 1 }, if kind == 1 { 2 * rows } else { rows });
+        width = width.checked_sub(l.checked_add(r)?.checked_mul(ux)?)?;
+        height = height.checked_sub(t.checked_add(d)?.checked_mul(uy)?)?;
+    }
+    let pixel_aspect = shape(&mut b).unwrap_or(1.0);
+    Size { width, height, pixel_aspect }.sane()
+}
+
+/// Pixel shape from the start of the optional display part.
+fn shape(b: &mut Bits) -> Option<f32> {
+    const KNOWN: [(u8, u8); 16] = [
+        (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11),
+        (80, 33), (18, 11), (15, 11), (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
+    ];
+    if b.bit()? == 0 || b.bit()? == 0 {
+        return None;
+    }
+    let (w, h) = match b.bits(8)? {
+        255 => (b.bits(16)? as f32, b.bits(16)? as f32),
+        n => KNOWN.get((n as usize).checked_sub(1)?).map(|&(w, h)| (w as f32, h as f32))?,
+    };
+    let v = w / h;
+    (v.is_finite() && (0.1..10.0).contains(&v)).then_some(v)
+}
+
+/// Picture size, if `nal` is an HEVC sequence parameter set.
+pub fn hevc_size(nal: &[u8]) -> Option<Size> {
+    if nal.first()? >> 1 & 0x3f != 33 {
+        return None;
+    }
+    let mut b = Bits::of_nal(nal, 2);
+    b.skip(4);
+    let layers = b.bits(3)?;
+    b.skip(1);
+    // Profile, compatibility flags and level of the whole, then of the parts.
+    b.skip(88 + 8);
+    let mut parts = Vec::new();
+    for _ in 0..layers {
+        parts.push((b.bit()?, b.bit()?));
+    }
+    if layers > 0 {
+        b.skip(2 * (8 - layers as usize));
+    }
+    for (profile, level) in parts {
+        b.skip(88 * profile as usize + 8 * level as usize);
+    }
+    b.ue()?;
+    let chroma = b.ue()?;
+    if chroma == 3 {
+        b.skip(1);
+    }
+    let (mut width, mut height) = (b.ue()?, b.ue()?);
+    if b.bit()? == 1 {
+        let (l, r, t, d) = (b.ue()?, b.ue()?, b.ue()?, b.ue()?);
+        let (ux, uy) = (if matches!(chroma, 1 | 2) { 2 } else { 1 }, if chroma == 1 { 2 } else { 1 });
+        width = width.checked_sub(l.checked_add(r)?.checked_mul(ux)?)?;
+        height = height.checked_sub(t.checked_add(d)?.checked_mul(uy)?)?;
+    }
+    Size { width, height, pixel_aspect: 1.0 }.sane()
+}
+
+/// One compressed sound frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioFrame {
+    /// Bytes, header included.
+    pub size: usize,
+    pub header: usize,
+    pub rate: u32,
+    pub channels: u16,
+    pub samples: u32,
+    /// MPEG audio layer; 0 for AAC.
+    pub layer: u8,
+    /// MPEG-4 AudioSpecificConfig (AAC only).
+    pub config: [u8; 2],
+}
+
+impl AudioFrame {
+    #[cfg(test)]
+    fn duration(&self) -> i64 {
+        self.samples as i64 * 1_000_000 / self.rate as i64
+    }
+}
+
+/// Header of an AAC frame in ADTS form at the start of `b`.
+pub fn adts(b: &[u8]) -> Option<AudioFrame> {
+    const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    if b.len() < 7 || b[0] != 0xff || b[1] & 0xf6 != 0xf0 {
+        return None;
+    }
+    let profile = b[2] >> 6;
+    let index = b[2] >> 2 & 15;
+    let layout = (b[2] & 1) << 2 | b[3] >> 6;
+    let size = (b[3] as usize & 3) << 11 | (b[4] as usize) << 3 | b[5] as usize >> 5;
+    let header = if b[1] & 1 == 1 { 7 } else { 9 };
+    let rate = *RATES.get(index as usize)?;
+    // 0 means the layout is described in the data; stereo is the usual one.
+    let layout = if layout == 0 { 2 } else { layout };
+    if size <= header {
+        return None;
+    }
+    Some(AudioFrame {
+        size,
+        header,
+        rate,
+        channels: if layout == 7 { 8 } else { layout as u16 },
+        samples: 1024 * (b[6] as u32 % 4 + 1),
+        layer: 0,
+        config: [(profile + 1) << 3 | index >> 1, index << 7 | layout << 3],
+    })
+}
+
+/// Header of an MPEG audio frame (layer 2 or 3) at the start of `b`.
+pub fn mpeg_audio(b: &[u8]) -> Option<AudioFrame> {
+    // kbit/s: MPEG-1 layer 2 and 3, then the lower rates of MPEG-2, both layers.
+    const L2: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+    const L3: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const LOW: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    if b.len() < 4 || b[0] != 0xff || b[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    let version = b[1] >> 3 & 3;
+    let layer = 4 - (b[1] >> 1 & 3);
+    if version == 1 || !matches!(layer, 2 | 3) {
+        return None;
+    }
+    let one = version == 3;
+    let kbits = *match (one, layer) {
+        (true, 2) => &L2,
+        (true, _) => &L3,
+        _ => &LOW,
+    }
+    .get(b[2] as usize >> 4)?;
+    let rate = *[44100u32, 48000, 32000].get(b[2] as usize >> 2 & 3)? >> match version { 3 => 0, 2 => 1, _ => 2 };
+    let samples = if layer == 2 || one { 1152 } else { 576 };
+    let size = (samples / 8 * kbits * 1000 / rate + (b[2] as u32 >> 1 & 1)) as usize;
+    if kbits == 0 || size <= 4 {
+        return None;
+    }
+    let channels = if b[3] >> 6 == 3 { 1 } else { 2 };
+    Some(AudioFrame { size, header: 0, rate, channels, samples, layer, config: [0; 2] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_are_split_at_both_start_codes() {
+        let b = [0, 0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 0, 0, 3];
+        let n: Vec<&[u8]> = nal_units(&b).collect();
+        assert_eq!(n, [&[9u8, 16][..], &[0x67, 1, 2], &[0x65, 0, 0, 3]]);
+        assert_eq!(nal_units(&[1, 2, 3]).count(), 0);
+        assert_eq!(nal_units(&[]).count(), 0);
+    }
+
+    #[test]
+    fn numbers_of_variable_length() {
+        // 1 | 010 | 011 | 00100 | 00101 = 0, 1, 2, 3, 4
+        let mut b = Bits { data: vec![0b1010_0110, 0b0100_0010, 0b1000_0000], at: 0 };
+        assert_eq!([b.ue(), b.ue(), b.ue(), b.ue(), b.ue()].map(Option::unwrap), [0, 1, 2, 3, 4]);
+        let mut b = Bits { data: vec![0b0100_1100, 0b1000_0101, 0], at: 0 };
+        assert_eq!([b.se(), b.se(), b.se(), b.se()].map(Option::unwrap), [1, -1, 2, -2]);
+        assert_eq!(Bits { data: vec![0; 8], at: 0 }.ue(), None);
+        assert_eq!(Bits { data: vec![], at: 0 }.bit(), None);
+    }
+
+    #[test]
+    fn aac_frames() {
+        // AAC-LC, 44.1 kHz, stereo, 371 bytes, no checksum.
+        let h = adts(&[0xff, 0xf1, 0x50, 0x80, 0x2e, 0x7f, 0xfc]).unwrap();
+        assert_eq!((h.size, h.header, h.rate, h.channels, h.samples), (371, 7, 44100, 2, 1024));
+        assert_eq!(h.config, [0x12, 0x10]);
+        assert_eq!(h.duration(), 23_219);
+        assert!(adts(&[0xff, 0xfb, 0x90, 0, 0, 0, 0]).is_none(), "that is MP3");
+        assert!(adts(&[0xff]).is_none());
+    }
+
+    #[test]
+    fn mp3_frames() {
+        // MPEG-1 layer 3, 128 kbit/s, 44.1 kHz, with and without padding.
+        assert_eq!(mpeg_audio(&[0xff, 0xfb, 0x90, 0x00]).unwrap().size, 417);
+        assert_eq!(mpeg_audio(&[0xff, 0xfb, 0x92, 0x00]).unwrap().size, 418);
+        // MPEG-1 layer 2, 192 kbit/s, 48 kHz.
+        let h = mpeg_audio(&[0xff, 0xfd, 0xa4, 0x00]).unwrap();
+        assert_eq!((h.size, h.rate, h.samples), (576, 48000, 1152));
+        assert!(mpeg_audio(&[0xff, 0xf1, 0x50, 0x80]).is_none(), "that is AAC");
+        assert!(mpeg_audio(&[0xff, 0xfb, 0xf0, 0x00]).is_none(), "no such bit rate");
+    }
+
+    /// Whatever the bytes, no panic and no absurd size.
+    #[test]
+    fn nonsense_is_harmless() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for n in 0..20_000 {
+            let mut b: Vec<u8> = (0..n % 90)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            if let Some(f) = b.first_mut() {
+                *f = if n % 2 == 0 { 0x67 } else { 0x42 };
+            }
+            for s in [h264_size(&b), hevc_size(&b)].into_iter().flatten() {
+                assert!(s.width <= 16384 && s.height <= 16384);
+            }
+            adts(&b);
+            mpeg_audio(&b);
+        }
+    }
+}

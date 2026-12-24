@@ -19,6 +19,8 @@ pub enum Codec {
     Opus,
     Vorbis,
     Flac,
+    /// MPEG audio layer 2, the sound of older broadcasts.
+    Mp2,
     Mp3,
     Pcm,
     /// Text subtitles.

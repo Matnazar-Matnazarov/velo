@@ -47,8 +47,8 @@ impl AudioDecoder {
                 p.for_codec(CODEC_ID_FLAC);
                 Box::new(symphonia_bundle_flac::FlacDecoder::try_new(&p, &opts).map_err(sym)?)
             }
-            Codec::Mp3 => {
-                p.for_codec(CODEC_ID_MP3);
+            Codec::Mp2 | Codec::Mp3 => {
+                p.for_codec(if s.codec == Codec::Mp2 { CODEC_ID_MP2 } else { CODEC_ID_MP3 });
                 Box::new(symphonia_bundle_mp3::MpaDecoder::try_new(&p, &opts).map_err(sym)?)
             }
             c => return Err(Error::Unsupported(format!("audio codec {c}"))),

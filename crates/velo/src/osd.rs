@@ -152,6 +152,9 @@ pub struct View<'a> {
     pub preview: Option<(usize, (u32, u32))>,
     /// Tiles with the frames of the A-B range, as far as they are there.
     pub strip: [Option<usize>; STRIP],
+    /// Picture for the time under the pointer on the seek bar, and its shape
+    /// (width / height).
+    pub peek: Option<(usize, f32)>,
     pub chapters: &'a [Chapter],
     /// Loop points: start, and end once it is set.
     pub loop_ab: Option<(Micros, Option<Micros>)>,
@@ -263,6 +266,20 @@ const COVER: (f32, f32) = (80.0, 60.0);
 const PREVIEW: f32 = 320.0;
 /// Number of frames shown of an A-B range.
 pub const STRIP: usize = 8;
+
+/// Time between the pictures shown over the seek bar.
+pub fn peek_step(duration: Micros) -> Micros {
+    (duration / 160).max(200_000)
+}
+
+/// Place of the picture over the time label at `label_y`; none in windows too
+/// small for it.
+fn peek_rect((w, _): (f32, f32), x: f32, label_y: f32, shape: f32) -> Option<Rect> {
+    const LONG: f32 = 208.0;
+    let (pw, ph) = if shape >= 1.0 { (LONG, LONG / shape) } else { (LONG * shape, LONG) };
+    let y = label_y - 9.0 - ph;
+    (w >= pw + 24.0 && y >= 64.0).then(|| Rect::new((x - pw / 2.0).clamp(8.0, w - pw - 8.0), y, pw, ph))
+}
 
 /// Room for the name of one of `n` options in a row.
 #[cfg(test)]
@@ -794,6 +811,9 @@ impl Osd {
         let vf = if v.muted { 0.0 } else { v.volume.clamp(0.0, 1.0) };
         p.rect(Rect::new(vol.x, vy, vol.w, vh), 2.0, white(0.24 * a));
         p.rect(Rect::new(vol.x, vy, vol.w * vf, vh), 2.0, white(0.95 * a));
+        // The part above 100 %, reached with the keys and the wheel.
+        let over = if v.muted { 0.0 } else { (v.volume - 1.0).clamp(0.0, 1.0) };
+        p.rect(Rect::new(vol.x, vy, vol.w * over, vh), 2.0, accent(a));
         if self.hover == Hit::Volume || self.adjusting_volume {
             p.circle(vol.x + vol.w * vf, vol.y + vol.h / 2.0, 6.0, white(a));
         }
@@ -854,7 +874,22 @@ impl Osd {
             let b = Rect::new(bx, s.y - 30.0, lw, 22.0);
             p.rect(b, 6.0, rgba(0x15161a, 0.92 * a));
             p.text(b.x + 8.0, b.y + 15.5, &label, 12.0, white(a));
+            if let Some((tile, shape)) = v.peek
+                && let Some(r) = peek_rect(self.size, hx, b.y, shape)
+            {
+                p.rect(r.grow(3.0), 9.0, rgba(0x15161a, 0.92 * a));
+                p.tile(tile, r, 7.0, a);
+            }
         }
+    }
+
+    /// The time under the pointer when it rests on the seek bar, in steps:
+    /// pictures are made for so many places only.
+    pub fn peeked(&self, duration: Micros) -> Option<Micros> {
+        let (x, _) = self.pointer.filter(|_| self.hover == Hit::Seek && !self.scrubbing)?;
+        let step = peek_step(duration);
+        let at = (duration as f64 * self.seek_fraction(x) as f64) as Micros;
+        Some(at / step * step)
     }
 
     /// Name and key of the button under the pointer.
@@ -1383,6 +1418,21 @@ mod tests {
         assert!(strip_layout((1280.0, 200.0), 100.0, 1260.0).is_none(), "too low");
         let t = strip_times((1_000_000, 8_000_000));
         assert_eq!((t[0], t[1], t[STRIP - 1]), (1_000_000, 2_000_000, 8_000_000));
+    }
+
+    #[test]
+    fn pictures_over_the_seek_bar_stay_on_screen() {
+        for (size, shape) in [((1280.0, 720.0), 16.0 / 9.0), ((700.0, 500.0), 9.0 / 16.0), ((3000.0, 900.0), 1.0)] {
+            for x in [0.0, size.0 / 2.0, size.0] {
+                let r = peek_rect(size, x, size.1 - 100.0, shape).unwrap();
+                assert!(r.x >= 0.0 && r.x + r.w <= size.0 && r.y >= 64.0 && r.y + r.h < size.1 - 100.0, "{r:?}");
+                assert!((r.w / r.h - shape).abs() < 1e-3);
+            }
+        }
+        assert!(peek_rect((200.0, 720.0), 50.0, 600.0, 1.78).is_none());
+        assert!(peek_rect((1280.0, 200.0), 50.0, 100.0, 1.78).is_none());
+        // Few enough pictures for all of them to be kept a while.
+        assert_eq!((peek_step(5_000_000), peek_step(7_200_000_000)), (200_000, 45_000_000));
     }
 
     #[test]

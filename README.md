@@ -5,7 +5,10 @@ Vulkan) when the hardware can, pure-Rust CPU decoders when it cannot,
 GPU-rendered UI. No FFmpeg, no GTK/Qt.
 
 - H.264, HEVC (8/10-bit), VP8, VP9 on the GPU; H.264 and AV1 (rav1d) on the CPU
-- AAC, Opus, Vorbis, FLAC, MP3; sound card is the master clock
+- MP4, MOV, MKV, WebM and MPEG transport streams (`.ts`, `.m2ts`)
+- AAC, Opus, Vorbis, FLAC, MP3, MP2; sound card is the master clock
+- Volume up to 200 % (keys and wheel) without crackling
+- A picture of the place under the pointer on the seek bar
 - Playback speed 0.25x-3x with pitch kept, SRT/WebVTT subtitles
 - Folder playlist with repeat (off, all, one, stop at the end) and shuffle; the
   list shows a picture, the length and the size of every video, and plays a
@@ -71,7 +74,7 @@ without which it is several times slower.
 
 ```sh
 cargo build --release
-cargo test --release --workspace
+./scripts/check.sh   # lints and tests, before a merge
 ```
 
 Tests use short clips made by `scripts/make-fixtures.sh` (needs ffmpeg, test-time only).
