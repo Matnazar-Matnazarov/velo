@@ -84,10 +84,29 @@ impl Player {
         self.osd.flash(Flash::Text(fill(t().aspect, &[&aspect_names()[i]])));
     }
 
-    pub(super) fn rotate(&mut self) {
-        self.view.quarters = (self.view.quarters + 1) % 4;
-        let turned = (self.view.quarters + 4 - self.file_quarters) % 4;
-        self.osd.flash(Flash::Text(fill(t().turned, &[&(turned as u32 * 90)])));
+    /// Lays the picture down as `turn` says, on top of what the file asks for.
+    pub(super) fn set_turn(&mut self, turn: Turn) {
+        self.turn = turn;
+        self.view.turn = self.file_turn.then(turn);
+        self.view.pan = (0.0, 0.0);
+    }
+
+    /// Turns or mirrors the picture as it is seen now.
+    pub(super) fn turn_by(&mut self, by: Turn) {
+        self.set_turn(self.turn.then(by));
+        let text = if self.turn.mirrored { t().turned_mirrored } else { t().turned };
+        self.osd.flash(Flash::Text(fill(text, &[&(self.turn.quarters as u32 * 90)])));
+    }
+
+    /// Shows the picture as the file has it.
+    pub(super) fn reset_picture(&mut self) {
+        self.set_turn(Turn::default());
+        self.view = velo_render::View {
+            turn: self.view.turn,
+            pixel_aspect: self.view.pixel_aspect,
+            ..Default::default()
+        };
+        self.osd.flash(Flash::Text(t().picture_was_reset.into()));
     }
 
     pub(super) fn delay_subtitles(&mut self, ms: i64) {
@@ -95,8 +114,8 @@ impl Player {
         self.osd.flash(Flash::Text(fill(t().subtitle_delay, &[&seconds(self.subs.delay)])));
     }
 
-    /// Rows of the open settings tab.
-    pub(super) fn rows(&self) -> Vec<Row> {
+    /// Rows of a settings tab.
+    pub(super) fn rows(&self, tab: u8) -> Vec<Row> {
         let secs = |s: &u32| if *s >= 60 && s.is_multiple_of(60) { format!("{}m", s / 60) } else { format!("{s}s") };
         let row = |id, title: &str, names: Vec<String>, selected| Row {
             id,
@@ -116,7 +135,7 @@ impl Player {
             Row { id, title: title.into(), kind: Kind::Slider { at: place(v), neutral: place(neutral(id)), value } }
         };
         let s = &self.settings;
-        match self.osd.tab {
+        match tab {
             tab::PLAYBACK => vec![
                 row(
                     Setting::Speed,
@@ -143,8 +162,9 @@ impl Player {
                     Setting::Rotation,
                     t().rotation_row,
                     strings(&["0\u{00b0}", "90\u{00b0}", "180\u{00b0}", "270\u{00b0}"]),
-                    Some(((self.view.quarters + 4 - self.file_quarters) % 4) as usize),
+                    Some(self.turn.quarters as usize),
                 ),
+                row(Setting::Mirror, t().mirror_row, strings(&[t().off, t().on]), Some(self.turn.mirrored as usize)),
                 slider(Setting::Brightness, t().brightness),
                 slider(Setting::Contrast, t().contrast),
                 slider(Setting::Saturation, t().saturation),
@@ -237,7 +257,8 @@ impl Player {
             Setting::Shuffle => return self.set_shuffle(i == 1),
             Setting::Speed => return self.set_speed(pick(&SPEED_CHOICES, i)),
             Setting::Aspect => return self.view.aspect = pick(&ASPECTS, i),
-            Setting::Rotation => return self.view.quarters = (self.file_quarters + i) % 4,
+            Setting::Rotation => return self.set_turn(Turn { quarters: i % 4, ..self.turn }),
+            Setting::Mirror => return self.set_turn(Turn { mirrored: i == 1, ..self.turn }),
             Setting::SubTrack => return self.subs.select((i as usize).checked_sub(1)),
             Setting::AudioTrack => {
                 let stream = self.pipeline.as_ref().and_then(|p| p.info.audio_tracks.get(i as usize)).map(|s| s.index);

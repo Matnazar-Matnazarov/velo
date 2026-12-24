@@ -2,6 +2,18 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.0] - 2026-12-25
+
+- The menu of the right mouse button does things itself: speed, repeat, audio
+  and subtitle tracks, aspect and turning open beside it, with a tick on what
+  is on. Before, these items only opened the settings
+- The picture turns left as well as right, upside down, and can be mirrored:
+  `T`, `Shift+T`, `E`, `Shift+E`, the menu or the settings
+- Pictures over the seek bar turn with the film, and those of upright and 4:3
+  videos show all of it instead of a slice
+- About a fifth less processor time while playing, and a third of it while
+  paused
+
 ## [0.2.0] - 2026-12-25
 
 - Plays AC-3, E-AC-3 and DTS sound (of DTS-HD the DTS core) in MKV, MP4 and
@@ -33,6 +45,7 @@ The first public version.
 - Playlist of the folder, start screen with recent videos, resuming
 - Interface in English, Uzbek and Russian
 
+[0.3.0]: https://github.com/Matnazar-Matnazarov/velo/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Matnazar-Matnazarov/velo/releases/tag/v0.2.0
 [0.1.1]: https://github.com/Matnazar-Matnazarov/velo/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Matnazar-Matnazarov/velo/releases/tag/v0.1.0

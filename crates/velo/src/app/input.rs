@@ -73,26 +73,13 @@ impl Player {
             }
             return;
         }
-        if let Some(m) = self.osd.menu {
-            match key {
-                Key::Named(NamedKey::ArrowDown) => return self.osd.step_menu(true),
-                Key::Named(NamedKey::ArrowUp) => return self.osd.step_menu(false),
-                Key::Named(NamedKey::Enter | NamedKey::Space) => {
-                    if let Some(d) = m.chosen.and_then(Osd::menu_item) {
-                        self.do_menu(event_loop, d);
-                    }
-                    return;
-                }
-                // Any other key does what it always does.
-                Key::Named(NamedKey::Escape) => {}
-                _ => drop(self.osd.close_panels()),
-            }
+        if self.osd.menu.is_some() && self.on_menu_key(event_loop, key) {
+            return;
         }
         match key {
             Key::Named(NamedKey::ContextMenu) => {
                 let (w, h) = self.logical_size();
-                self.osd.open_menu(self.osd.pointer.unwrap_or((w / 2.0, h / 2.0)));
-                self.osd.poke();
+                self.open_menu(self.osd.pointer.unwrap_or((w / 2.0, h / 2.0)));
             }
             Key::Named(NamedKey::Space) => self.toggle_pause(),
             Key::Named(NamedKey::ArrowRight) if ctrl => self.step_chapter(1),
@@ -136,7 +123,8 @@ impl Player {
                 "c" | "C" => self.screenshot(),
                 "i" | "I" => self.info_on = !self.info_on,
                 "z" | "Z" => self.cycle_aspect(),
-                "t" | "T" => self.rotate(),
+                "t" | "T" => self.turn_by(if self.modifiers.shift_key() { Turn::LEFT } else { Turn::RIGHT }),
+                "e" | "E" => self.turn_by(if self.modifiers.shift_key() { Turn::FLIP } else { Turn::MIRROR }),
                 "a" | "A" => self.cycle_audio(),
                 "g" | "G" => self.delay_subtitles(-100),
                 "h" | "H" => self.delay_subtitles(100),
@@ -206,6 +194,10 @@ impl Player {
             self.slide(x);
             return;
         }
+        if self.osd.menu.is_some() {
+            self.osd.point_menu((x, y));
+            self.fill_menu();
+        }
         // A zoomed-in picture is dragged around inside the window.
         if self.view.zoom > 1.0
             && let Some(p) = &mut self.press
@@ -273,8 +265,8 @@ impl Player {
             return;
         }
         match hit {
-            Hit::Menu(i) => {
-                if let Some(d) = Osd::menu_item(i) {
+            Hit::Menu(more, i) => {
+                if let Some(d) = self.osd.menu_item(more, i) {
                     self.do_menu(event_loop, d);
                 }
             }
@@ -356,27 +348,12 @@ impl Player {
 
     pub(super) fn on_right_press(&mut self) {
         let Some(at) = self.osd.pointer else { return };
-        if self.welcome.is_some() || self.osd.menu.is_some() {
-            self.osd.close_panels();
+        if self.welcome.is_some() {
             return;
         }
-        self.osd.open_menu(at);
-        self.osd.poke();
-    }
-
-    fn do_menu(&mut self, event_loop: &ActiveEventLoop, d: Do) {
-        self.osd.close_panels();
-        match d {
-            Do::Open => self.pick_files(false),
-            Do::NewWindow => spawn_window(None),
-            Do::Tab(tab) => self.osd.toggle_tab(tab),
-            Do::List => self.osd.toggle_list(self.playlist.at(), self.playlist.len()),
-            Do::Range => self.mark_loop(),
-            Do::Shot => self.screenshot(),
-            Do::Fullscreen => self.toggle_fullscreen(),
-            Do::Info => self.info_on = !self.info_on,
-            Do::Keys => self.osd.toggle_help(),
-            Do::Quit => event_loop.exit(),
+        // On the open menu it does nothing, elsewhere the menu moves there.
+        if self.osd.menu.is_none() || !matches!(self.osd.hit(at.0, at.1), Hit::Menu(..) | Hit::Panel) {
+            self.open_menu(at);
         }
     }
 

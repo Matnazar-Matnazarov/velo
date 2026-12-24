@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub use crate::icons::Icon;
+use crate::view::Turn;
 
 const FONT: &[u8] = include_bytes!("../assets/ui.ttf");
 const ATLAS: u32 = 1024;
@@ -231,24 +232,52 @@ impl Painter {
         self.put_image(PREVIEW_AT, size, rgba);
     }
 
+    /// Draws a tile, cut to the shape of `r`.
     pub fn tile(&mut self, slot: usize, r: Rect, radius: f32, alpha: f32) {
-        self.image(tile_at(slot), TILE, r, radius, alpha);
+        self.turned_tile(slot, r, radius, alpha, Turn::default());
+    }
+
+    /// Draws a tile turned, cut to the shape of `r`.
+    pub fn turned_tile(&mut self, slot: usize, r: Rect, radius: f32, alpha: f32, turn: Turn) {
+        let shape = if turn.sideways() { r.h / r.w.max(1.0) } else { r.w / r.h.max(1.0) };
+        let part = crop((TILE.0 as f32, TILE.1 as f32), shape);
+        self.image(tile_at(slot), part, r, radius, alpha, turn);
+    }
+
+    /// Draws all of a tile turned, pulled into the shape of `r`: for pictures
+    /// that were squeezed into it.
+    pub fn whole_tile(&mut self, slot: usize, r: Rect, radius: f32, alpha: f32, turn: Turn) {
+        self.image(tile_at(slot), (0.0, 0.0, TILE.0 as f32, TILE.1 as f32), r, radius, alpha, turn);
     }
 
     /// Draws the preview picture, cut to the shape of `r`.
     pub fn preview(&mut self, r: Rect, radius: f32, alpha: f32) {
         if self.preview.0 > 0 && self.preview.1 > 0 {
-            self.image(PREVIEW_AT, self.preview, r, radius, alpha);
+            let part = crop((self.preview.0 as f32, self.preview.1 as f32), r.w / r.h.max(1.0));
+            self.image(PREVIEW_AT, part, r, radius, alpha, Turn::default());
         }
     }
 
-    fn image(&mut self, at: (u32, u32), size: (u32, u32), r: Rect, radius: f32, alpha: f32) {
-        let (x, y, w, h) = crop((size.0 as f32, size.1 as f32), r.w / r.h.max(1.0));
+    /// Draws the part (x, y, w, h) of the picture at `at` in the atlas.
+    fn image(
+        &mut self,
+        at: (u32, u32),
+        (x, y, w, h): (f32, f32, f32, f32),
+        r: Rect,
+        radius: f32,
+        alpha: f32,
+        turn: Turn,
+    ) {
         // Half a texel inside, so filtering never reaches the neighbours.
         let u = |v: f32| (at.0 as f32 + v) / IMAGES.0 as f32;
         let v = |t: f32| (at.1 as f32 + t) / IMAGES.1 as f32;
-        let uv = [u(x + 0.5), v(y + 0.5), u(x + w - 0.5), v(y + h - 0.5)];
-        self.push(r, [1.0, 1.0, 1.0, alpha], radius, Kind::Image, 0.0, uv);
+        let (us, vs) = ([u(x + 0.5), u(x + w - 0.5)], [v(y + 0.5), v(y + h - 0.5)]);
+        // Each axis of the picture runs along one of the screen, maybe backwards.
+        let m = turn.matrix();
+        let [u0, u1] = if m[0] + m[1] < 0.0 { [us[1], us[0]] } else { us };
+        let [v0, v1] = if m[2] + m[3] < 0.0 { [vs[1], vs[0]] } else { vs };
+        let sideways = if turn.sideways() { 1.0 } else { 0.0 };
+        self.push(r, [1.0, 1.0, 1.0, alpha], radius, Kind::Image, sideways, [u0, v0, u1, v1]);
     }
 
     fn glyph(&mut self, c: char, px: u32) -> Option<Glyph> {
@@ -414,7 +443,9 @@ fn vs(i: In) -> Out {
     o.local = (p - i.rect.xy) - o.half;
     o.color = i.color;
     o.params = i.params;
-    o.uv = mix(i.uv.xy, i.uv.zw, corner);
+    // Pictures may lie on their side.
+    let along = select(corner, corner.yx, i.params.y == 5.0 && i.params.z > 0.5);
+    o.uv = mix(i.uv.xy, i.uv.zw, along);
     // rect.w is the height.
     o.t = clamp((p.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
     return o;

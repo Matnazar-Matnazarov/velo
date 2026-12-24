@@ -11,10 +11,11 @@ impl Player {
 
     /// Works out where everything is.
     pub(super) fn arrange(&mut self) -> Vec<Row> {
-        let rows = if self.osd.settings_open { self.rows() } else { Vec::new() };
+        let rows = if self.osd.settings_open { self.rows(self.osd.tab) } else { Vec::new() };
         let long = self.duration().is_some_and(|d| d >= 3_600_000_000);
         self.osd.window_buttons = self.window_buttons();
         self.osd.arrange(self.logical_size(), long, self.names.len(), &rows);
+        self.fill_menu();
         rows
     }
 
@@ -62,6 +63,7 @@ impl Player {
             preview: self.previewed_item().zip(self.preview),
             strip,
             peek,
+            turn: self.turn,
             chapters: self.pipeline.as_ref().map_or(&[], |p| &p.info.chapters),
             loop_ab: self.loop_ab,
             info: self.info(),

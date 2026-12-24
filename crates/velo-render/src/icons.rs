@@ -60,10 +60,18 @@ pub enum Icon {
     Speed,
     Picture,
     More,
+    TurnRight,
+    TurnLeft,
+    HalfTurn,
+    MirrorSides,
+    MirrorTop,
+    ZoomIn,
+    ZoomOut,
+    Check,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 31] = [
+    pub const ALL: [Icon; 39] = [
         Icon::Play,
         Icon::Pause,
         Icon::Previous,
@@ -95,6 +103,14 @@ impl Icon {
         Icon::Speed,
         Icon::Picture,
         Icon::More,
+        Icon::TurnRight,
+        Icon::TurnLeft,
+        Icon::HalfTurn,
+        Icon::MirrorSides,
+        Icon::MirrorTop,
+        Icon::ZoomIn,
+        Icon::ZoomOut,
+        Icon::Check,
     ];
 
     /// Its place among the letters: the private use area of Unicode.
@@ -258,6 +274,45 @@ impl Icon {
                 Line(&[(4.4, 17.0), (9.4, 13.2), (12.0, 15.4), (15.6, 11.2), (19.8, 15.4)]),
             ],
             Icon::More => &[Line(&[(9.6, 6.8), (14.8, 12.0), (9.6, 17.2)])],
+            // A picture and the way it goes.
+            Icon::TurnRight => &[
+                Frame(4.0, 11.4, 11.0, 8.6, 2.0),
+                Arc(12.4, 11.6, 6.8, -110.0, -4.0),
+                Line(&[(16.0, 9.0), (19.2, 12.0), (22.0, 8.6)]),
+            ],
+            Icon::TurnLeft => &[
+                Frame(9.0, 11.4, 11.0, 8.6, 2.0),
+                Arc(11.6, 11.6, 6.8, 184.0, 290.0),
+                Line(&[(8.0, 9.0), (4.8, 12.0), (2.0, 8.6)]),
+            ],
+            Icon::HalfTurn => &[
+                Line(&[(7.6, 19.4), (7.6, 5.2)]),
+                Line(&[(4.0, 8.8), (7.6, 5.2), (11.2, 8.8)]),
+                Line(&[(16.4, 4.6), (16.4, 18.8)]),
+                Line(&[(12.8, 15.2), (16.4, 18.8), (20.0, 15.2)]),
+            ],
+            Icon::MirrorSides => &[
+                Line(&[(12.0, 3.8), (12.0, 20.2)]),
+                Line(&[(8.4, 6.4), (8.4, 17.6), (2.8, 17.6), (8.4, 6.4)]),
+                Fill(&[(16.0, 8.0), (19.8, 16.8), (16.0, 16.8)], 1.0),
+            ],
+            Icon::MirrorTop => &[
+                Line(&[(3.8, 12.0), (20.2, 12.0)]),
+                Line(&[(6.4, 8.4), (17.6, 8.4), (17.6, 2.8), (6.4, 8.4)]),
+                Fill(&[(8.0, 16.0), (16.8, 19.8), (16.8, 16.0)], 1.0),
+            ],
+            Icon::ZoomIn => &[
+                Arc(10.6, 10.6, 6.4, 0.0, 360.0),
+                Line(&[(15.4, 15.4), (20.0, 20.0)]),
+                Line(&[(7.8, 10.6), (13.4, 10.6)]),
+                Line(&[(10.6, 7.8), (10.6, 13.4)]),
+            ],
+            Icon::ZoomOut => &[
+                Arc(10.6, 10.6, 6.4, 0.0, 360.0),
+                Line(&[(15.4, 15.4), (20.0, 20.0)]),
+                Line(&[(7.8, 10.6), (13.4, 10.6)]),
+            ],
+            Icon::Check => &[Line(&[(5.6, 12.6), (10.2, 17.0), (18.6, 7.4)])],
         }
     }
 

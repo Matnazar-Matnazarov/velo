@@ -1,7 +1,8 @@
 # Vendored crates
 
-Both come from ChromiumOS under the BSD 3-Clause license (`LICENSE` in each
-folder) and are changed here as listed below.
+`cros-libva` and `cros-codecs` come from ChromiumOS under the BSD 3-Clause
+license, `pulseaudio` from Colin Marc under the MIT license (`LICENSE` in each
+folder). They are changed here as listed below.
 
 - `cros-libva` 0.0.12: VP9 encoder parameter struct initialised with
   `..zeroed()` so it builds against libva >= 2.23 (new fields). Drop once
@@ -15,3 +16,7 @@ folder) and are changed here as listed below.
 - `cros-libva`: `SurfacePool` / `Display::pooled_surface`, so decode surfaces
   are reused instead of created and destroyed for every picture.
 - `cros-codecs`: HEVC scaling list reference checked (a damaged stream panicked).
+- `pulseaudio` 0.3.2: reads in steps of 16 KiB. It cleared 2 MiB on each of its
+  40 wakeups a second, which was more work than decoding the sound.
+- `cros-codecs`: start codes of H.264 and HEVC are searched for with `memchr`
+  instead of byte by byte.

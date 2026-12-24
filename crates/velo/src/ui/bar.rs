@@ -302,11 +302,11 @@ impl Osd {
         }
         let b = label(p, x, s.y - 28.0, v.size.0, &text, a);
         if let Some((tile, shape)) = v.peek
-            && let Some(r) = peek_rect(v.size, x, b.y, shape)
+            && let Some(r) = peek_rect(v.size, x, b.y, if v.turn.sideways() { 1.0 / shape } else { shape })
         {
             p.shadow(r.grow(2.0), 9.0, 14.0, black(0.5 * a));
             p.rect(r.grow(2.0), 9.0, white(0.9 * a));
-            p.tile(tile, r, 7.0, a);
+            p.whole_tile(tile, r, 7.0, a, v.turn);
         }
     }
 }
