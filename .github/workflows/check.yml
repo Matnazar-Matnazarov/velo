@@ -15,7 +15,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Libraries
         run: |
           sudo apt-get update
@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test clips
         run: ./scripts/make-fixtures.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: clips
           path: /var/tmp/velo-fixtures
@@ -42,13 +42,13 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ilammy/setup-nasm@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: clips
           path: /var/tmp/velo-fixtures
@@ -59,7 +59,7 @@ jobs:
         env:
           WGPU_BACKEND: dx12
           VELO_UI_SHOTS: shots
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: interface-windows
           path: crates/velo/shots

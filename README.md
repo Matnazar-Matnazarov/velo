@@ -53,11 +53,11 @@ yay -S velo-player       # built on your computer
 Take the `.deb` or `.rpm` from the [latest release](https://github.com/Matnazar-Matnazarov/velo/releases/latest):
 
 ```sh
-sudo apt install ./velo-player_*_amd64.deb   # Debian 12, Ubuntu 22.04 and newer
+sudo apt install ./velo-player_*_amd64.deb   # Debian 12, Ubuntu 24.04 and newer
 sudo dnf install ./velo-player-*.x86_64.rpm  # Fedora
 ```
 
-There is also a `.tar.gz` for everything else with glibc 2.35 or newer. It needs
+There is also a `.tar.gz` for everything else with glibc 2.36 or newer. It needs
 `libva` and `alsa-lib`.
 
 ### Windows 10 and 11
@@ -109,9 +109,9 @@ Also:
 | AV1 | CPU | GPU with the extension, CPU |
 
 **Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`).<br>
-**Audio:** AAC, Opus, Vorbis, FLAC, MP3, MP2, PCM.
+**Audio:** AAC, Opus, Vorbis, FLAC, MP3, MP2.
 
-Not there yet: ASS styling, AC-3 and DTS sound, network streams, HDR tone mapping.
+Not there yet: ASS styling, AC-3, DTS and PCM sound, network streams, HDR tone mapping.
 
 ## Keys
 

@@ -15,20 +15,20 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     # An old system, so that the program runs on it and everything newer.
-    container: ubuntu:22.04
+    container: debian:12
     steps:
       - name: Libraries
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git gcc g++ make nasm clang libclang-dev libva-dev libasound2-dev pkg-config dpkg-dev file
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install --locked cargo-deb cargo-generate-rpm
       - run: cargo install --locked --features cli cargo-about
       - run: ./scripts/package-linux.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist/*
@@ -36,7 +36,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ilammy/setup-nasm@v1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -46,7 +46,7 @@ jobs:
           choco install nsis -y --no-progress
           "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
       - run: ./scripts/package-windows.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/*
@@ -58,8 +58,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
