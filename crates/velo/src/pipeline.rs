@@ -784,7 +784,7 @@ mod damaged_files {
     #[test]
     fn never_crash_or_hang() {
         let mut bad = Vec::new();
-        for name in ["h264_high.mp4", "h264_high.mkv", "h264_base.mp4", "hevc.mp4", "hevc10.mkv", "vp9.webm", "av1.mkv"] {
+        for name in ["h264_high.mp4", "h264_high.mkv", "h264_base.mp4", "hevc.mp4", "hevc10.mkv", "vp9.webm", "av1.mkv", "h264.ts", "hevc.m2ts"] {
             let Ok(original) = std::fs::read(format!("/var/tmp/velo-fixtures/{name}")) else {
                 eprintln!("skip {name}: fixture missing");
                 continue;

@@ -42,6 +42,10 @@ fn check(name: &str, codec: Codec) {
 }
 
 #[test]
+fn h264_ts() { check("h264.ts", Codec::H264) }
+#[test]
+fn hevc_m2ts() { check("hevc.m2ts", Codec::Hevc) }
+#[test]
 fn h264_mp4() { check("h264_high.mp4", Codec::H264) }
 #[test]
 fn h264_mkv() { check("h264_high.mkv", Codec::H264) }
@@ -53,3 +57,39 @@ fn hevc10_mkv() { check("hevc10.mkv", Codec::Hevc) }
 fn vp9_webm() { check("vp9.webm", Codec::Vp9) }
 #[test]
 fn av1_mkv() { check("av1.mkv", Codec::Av1) }
+
+/// Every seek lands on the last keyframe not after the target, and the same
+/// pictures come out as from the MP4 the stream was made of.
+#[test]
+fn transport_streams_match_their_source() {
+    let open = |name: &str| velo_demux::open(&Path::new(DIR).join(name)).ok();
+    let (Some(mut mp4), Some(mut ts)) = (open("h264_high.mp4"), open("wrap.ts")) else {
+        return eprintln!("skip: fixture missing");
+    };
+    // The clock of this one starts over in the middle.
+    let times = |d: &mut dyn velo_core::Demuxer, kind: StreamKind| {
+        let i = d.streams().iter().find(|s| s.kind == kind).unwrap().index;
+        d.seek(0).unwrap();
+        let mut v: Vec<i64> = std::iter::from_fn(|| d.read_packet().unwrap()).filter(|p| p.stream == i).map(|p| p.pts).collect();
+        v.sort_unstable();
+        v
+    };
+    let (a, b) = (times(&mut *mp4, StreamKind::Video), times(&mut *ts, StreamKind::Video));
+    assert_eq!((a.len(), b.len()), (150, 150));
+    let shift = b[0] - a[0];
+    assert!((0..100_000).contains(&shift), "starts at {shift}");
+    for (x, y) in a.iter().zip(&b) {
+        assert!((y - x - shift).abs() < 100, "{x} became {y}");
+    }
+    let sound = times(&mut *ts, StreamKind::Audio);
+    assert!(sound.windows(2).all(|w| (w[1] - w[0] - 24_000).abs() < 2_200), "gaps in the sound");
+    let end = ts.duration().unwrap();
+    assert!((4_950_000..5_150_000).contains(&end), "{end}");
+    for s in 0..50 {
+        let to = s * 100_000 + shift;
+        let at = ts.seek(to).unwrap();
+        assert!(at <= to && to - at < 1_000_000 + 1000, "seek to {to} landed at {at}");
+        let p = std::iter::from_fn(|| ts.read_packet().unwrap()).find(|p| p.stream == 0).unwrap();
+        assert!(p.keyframe && p.pts == at);
+    }
+}

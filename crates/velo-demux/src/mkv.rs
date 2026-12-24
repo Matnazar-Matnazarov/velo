@@ -31,6 +31,7 @@ fn codec_of(id: &str) -> Codec {
         "A_VORBIS" => Codec::Vorbis,
         "A_FLAC" => Codec::Flac,
         "A_MPEG/L3" => Codec::Mp3,
+        "A_MPEG/L2" => Codec::Mp2,
         id if id.starts_with("A_AAC") => Codec::Aac,
         id if id.starts_with("A_PCM") => Codec::Pcm,
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::SubRip,

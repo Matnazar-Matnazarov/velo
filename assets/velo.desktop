@@ -12,7 +12,7 @@ Icon=velo
 Terminal=false
 Categories=AudioVideo;Video;Player;
 Keywords=video;player;movie;film;kino;mp4;mkv;
-MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;video/x-msvideo;audio/x-matroska;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;video/mp2t;audio/x-matroska;
 StartupWMClass=velo
 Actions=new-window;
 
