@@ -48,14 +48,48 @@ jobs:
           choco install nsis -y --no-progress
           "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
       - run: ./scripts/package-windows.ps1
+      - name: Install, start and remove it
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $folder = "$env:LOCALAPPDATA\Programs\Velo"
+          Start-Process -Wait "dist\velo-$version-windows-x86_64-setup.exe" /S
+          $said = & "$folder\velo.exe" --version | Out-String
+          if ($said.Trim() -ne "velo $version") { throw "velo.exe says: $said" }
+          Start-Process -Wait "$folder\uninstall.exe" "/S _?=$folder"
+          if (Test-Path "$folder\velo.exe") { throw "still there" }
       - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/*
 
+  # The packages have to install on clean systems, with all they need.
+  install:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["debian:12", "debian:13", "ubuntu:24.04", "fedora:latest", "archlinux:latest"]
+    container: ${{ matrix.system }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: dist
+      - name: Install and start it
+        run: |
+          case ${{ matrix.system }} in
+            debian*|ubuntu*) apt-get update && apt-get install -y --no-install-recommends ./dist/*.deb ;;
+            fedora*) dnf install -y ./dist/*.rpm ;;
+            arch*) pacman -Syu --noconfirm libva alsa-lib && tar xf dist/*.tar.gz --strip-components=1 -C /usr ;;
+          esac
+          velo --version
+          test -f /usr/share/applications/velo.desktop
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: [linux, windows, install]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

@@ -41,12 +41,13 @@ The same 1080p H.264 film, playing in a visible window:
 
 ### Arch Linux
 
-With the [AUR](https://aur.archlinux.org/packages/velo-player-bin):
-
 ```sh
-yay -S velo-player-bin   # ready-made
-yay -S velo-player       # built on your computer
+git clone --depth 1 https://github.com/Matnazar-Matnazarov/velo
+cd velo/packaging/aur/velo-player-bin   # ready-made; velo-player builds it on your computer
+makepkg -si
 ```
+
+It is not in the AUR yet, so `yay` does not find it.
 
 ### Debian, Ubuntu, Fedora, openSUSE
 
