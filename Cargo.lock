@@ -1163,6 +1163,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lewton"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "777b48df9aaab155475a83a7df3070395ea1ac6902f5cd062b8f2b028075c030"
+dependencies = [
+ "byteorder",
+ "tinyvec",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1861,6 +1871,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-dts"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8999514e21da3afc9b9a858eb80718a71227605c4a45fce5001ca086c277f06"
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2203,6 +2219,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "ruaac"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc45b4c3b8c69502aa5ed9c9f08370b9063d9a45e8f0d62c67657db51526871e"
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2524,29 +2546,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "symphonia-codec-aac"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c"
-dependencies = [
- "lazy_static",
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-vorbis"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73d90b4fcf796137cc683c538282804ff9629f8ad9dbfd881fcbba331ac4e986"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
 name = "symphonia-common"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2696,6 +2695,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "to_method"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2813,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "velo"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "futures-util",
@@ -2833,30 +2838,33 @@ dependencies = [
 
 [[package]]
 name = "velo-audio"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cpal",
+ "lewton",
  "log",
+ "oxideav-dts",
+ "ruaac",
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
- "symphonia-codec-aac",
- "symphonia-codec-vorbis",
  "symphonia-core",
  "symphonia-opus",
  "velo-core",
  "velo-demux",
+ "zvidlib-ac3-decoder",
+ "zvidlib-core",
 ]
 
 [[package]]
 name = "velo-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "velo-demux"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "log",
  "matroska-demuxer",
@@ -2866,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "velo-render"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -2879,7 +2887,7 @@ dependencies = [
 
 [[package]]
 name = "velo-video"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cros-codecs",
  "log",
@@ -3766,3 +3774,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "zocket",
 ]
+
+[[package]]
+name = "zvidlib-ac3-decoder"
+version = "0.5.1016"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ec90fdedd8946e2beabfdfc624ba317e96403b1b416b99ede503f8b7e4f8f45"
+dependencies = [
+ "zvidlib-core",
+]
+
+[[package]]
+name = "zvidlib-core"
+version = "0.5.1016"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f96d1b2b6298c2336a469bab75cc0792544a6716e615158365a92d69f74abd9b"

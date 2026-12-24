@@ -3,14 +3,16 @@
 use std::fs::File;
 use std::io::BufReader;
 
-use velo_core::{Chapter, Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
-use matroska_demuxer::{Frame, MatroskaFile, TrackType};
+use matroska_demuxer::{ContentCompAlgo, ContentEncodingValue, Frame, MatroskaFile, TrackEntry, TrackType};
+use velo_core::{Chapter, Codec, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 
 pub struct MkvDemuxer {
     file: MatroskaFile<BufReader<File>>,
     streams: Vec<StreamInfo>,
     /// Matroska track number -> index in `streams`.
     track_map: Vec<(u64, usize)>,
+    /// Bytes every packet of a stream starts with, which the file leaves out.
+    stripped: Vec<Vec<u8>>,
     /// Nanoseconds per Matroska tick.
     tick_ns: u64,
     duration: Option<Micros>,
@@ -32,6 +34,12 @@ fn codec_of(id: &str) -> Codec {
         "A_FLAC" => Codec::Flac,
         "A_MPEG/L3" => Codec::Mp3,
         "A_MPEG/L2" => Codec::Mp2,
+        // Also with a kind behind it, as in "A_AC3/BSID9".
+        id if id.starts_with("A_AC3") => Codec::Ac3,
+        id if id.starts_with("A_EAC3") => Codec::Eac3,
+        // DTS Express has no core to decode.
+        "A_DTS/EXPRESS" => Codec::Unknown,
+        id if id.starts_with("A_DTS") => Codec::Dts,
         id if id.starts_with("A_AAC") => Codec::Aac,
         id if id.starts_with("A_PCM") => Codec::Pcm,
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::SubRip,
@@ -39,6 +47,29 @@ fn codec_of(id: &str) -> Codec {
         "S_TEXT/WEBVTT" => Codec::WebVtt,
         _ => Codec::Unknown,
     }
+}
+
+/// The start of every packet that was cut off to save space; older versions of
+/// mkvmerge did so with AC-3 and DTS.
+fn stripped(t: &TrackEntry) -> Vec<u8> {
+    let encodings = t.content_encodings().unwrap_or_default();
+    let found = encodings.iter().filter(|e| e.scope() & 1 != 0).find_map(|e| match e.encoding() {
+        ContentEncodingValue::Compression(c) if c.algo() == ContentCompAlgo::Stripping => c.settings(),
+        _ => None,
+    });
+    found.map(<[u8]>::to_vec).unwrap_or_default()
+}
+
+/// How the samples of a PCM track are written.
+fn pcm_format(id: &str, bits: u16) -> PcmFormat {
+    PcmFormat { bits, big_endian: id == "A_PCM/INT/BIG", float: id == "A_PCM/FLOAT/IEEE", signed: bits > 8 }
+}
+
+/// FLAC decoders want the stream information alone, without the mark of a
+/// file and the header before it.
+pub(crate) fn flac_info(p: &[u8]) -> Vec<u8> {
+    let info = p.strip_prefix(b"fLaC").and_then(|p| p.get(4..38));
+    info.unwrap_or(p).to_vec()
 }
 
 impl MkvDemuxer {
@@ -53,6 +84,7 @@ impl MkvDemuxer {
 
         let mut streams = Vec::new();
         let mut track_map = Vec::new();
+        let mut start_bytes = Vec::new();
         let mut video_track = None;
         for t in file.tracks() {
             let kind = match t.track_type() {
@@ -64,7 +96,12 @@ impl MkvDemuxer {
             let codec = codec_of(t.codec_id());
             let private = t.codec_private().map(<[u8]>::to_vec);
             let extradata = match (codec, private) {
+                (Codec::Pcm, _) => {
+                    let bits = t.audio().and_then(|a| a.bit_depth()).map_or(16, |b| b.get() as u16);
+                    Extradata::Pcm(pcm_format(t.codec_id(), bits))
+                }
                 (_, None) => Extradata::None,
+                (Codec::Flac, Some(p)) => Extradata::Raw(flac_info(&p)),
                 (Codec::H264, Some(p)) => Extradata::Avcc(p),
                 (Codec::Hevc, Some(p)) => Extradata::Hvcc(p),
                 (Codec::Av1, Some(p)) => Extradata::Av1c(p),
@@ -103,12 +140,14 @@ impl MkvDemuxer {
                 pixel_aspect,
             });
             track_map.push((t.track_number().get(), index));
+            start_bytes.push(stripped(t));
         }
 
         Ok(Self {
             file,
             streams,
             track_map,
+            stripped: start_bytes,
             tick_ns,
             duration,
             video_track,
@@ -139,6 +178,10 @@ impl MkvDemuxer {
             };
             let pts = self.to_us(self.frame.timestamp);
             let is_video = Some(self.frame.track) == self.video_track;
+            let mut data = std::mem::take(&mut self.frame.data);
+            if !self.stripped[stream].is_empty() {
+                data.splice(..0, self.stripped[stream].iter().copied());
+            }
             return Ok(Some(Packet {
                 stream,
                 pts,
@@ -146,7 +189,7 @@ impl MkvDemuxer {
                 duration: self.frame.duration.map(|d| self.to_us(d)).unwrap_or(0),
                 // Audio frames are all independently decodable.
                 keyframe: !is_video || self.frame.is_keyframe.unwrap_or(false),
-                data: std::mem::take(&mut self.frame.data),
+                data,
             }));
         }
     }

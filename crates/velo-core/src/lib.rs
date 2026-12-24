@@ -22,6 +22,10 @@ pub enum Codec {
     /// MPEG audio layer 2, the sound of older broadcasts.
     Mp2,
     Mp3,
+    /// Dolby Digital and Dolby Digital Plus.
+    Ac3,
+    Eac3,
+    Dts,
     Pcm,
     /// Text subtitles.
     SubRip,
@@ -41,7 +45,11 @@ impl Codec {
 
 impl fmt::Display for Codec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::Ac3 => f.write_str("AC-3"),
+            Self::Eac3 => f.write_str("E-AC-3"),
+            other => fmt::Debug::fmt(other, f),
+        }
     }
 }
 
@@ -64,8 +72,19 @@ pub enum Extradata {
     Av1c(Vec<u8>),
     /// MPEG-4 AudioSpecificConfig (AAC).
     AudioSpecificConfig(Vec<u8>),
+    /// How samples that are not compressed are written.
+    Pcm(PcmFormat),
     /// Anything else, passed to the decoder as-is.
     Raw(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub bits: u16,
+    pub big_endian: bool,
+    pub float: bool,
+    /// Whether silence is 0 and not half of the range.
+    pub signed: bool,
 }
 
 #[derive(Debug, Clone)]

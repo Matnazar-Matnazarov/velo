@@ -1,5 +1,5 @@
 //! What containers without headers leave to be read from the streams
-//! themselves: picture size (H.264, HEVC) and sound frames (AAC, MP3).
+//! themselves: picture size (H.264, HEVC) and sound frames (AAC, MP3, AC-3, DTS).
 
 /// Reads bits, most significant first. Past the end everything is an error.
 struct Bits {
@@ -230,7 +230,8 @@ pub struct AudioFrame {
     pub rate: u32,
     pub channels: u16,
     pub samples: u32,
-    /// MPEG audio layer; 0 for AAC.
+    /// MPEG audio layer; for AC-3 the version of its format, which is above 10
+    /// for E-AC-3; else 0.
     pub layer: u8,
     /// MPEG-4 AudioSpecificConfig (AAC only).
     pub config: [u8; 2],
@@ -302,6 +303,70 @@ pub fn mpeg_audio(b: &[u8]) -> Option<AudioFrame> {
     Some(AudioFrame { size, header: 0, rate, channels, samples, layer, config: [0; 2] })
 }
 
+/// Header of an AC-3 or E-AC-3 frame at the start of `b`. Frames that add to
+/// the one before them have no samples of their own.
+pub fn ac3(b: &[u8]) -> Option<AudioFrame> {
+    const KBITS: [usize; 19] =
+        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
+    const RATES: [u32; 3] = [48000, 44100, 32000];
+    if b.len() < 8 || b[..2] != [0x0b, 0x77] {
+        return None;
+    }
+    let version = b[5] >> 3;
+    let index = (b[4] >> 6) as usize;
+    let (size, rate, samples, mode, low);
+    if version <= 10 {
+        let kbits = *KBITS.get((b[4] & 0x3f) as usize / 2)?;
+        size = match index {
+            0 => kbits * 4,
+            // Words of 16 bits, rounded down, and one more in some frames.
+            1 => (kbits * 96_000 / 44_100 + (b[4] & 1) as usize) * 2,
+            _ => kbits * 6,
+        };
+        rate = *RATES.get(index)? >> version.saturating_sub(8);
+        samples = 1536;
+        mode = b[6] >> 5;
+        // Mixing levels lie between the mode and the low effects bit.
+        let levels = [mode & 1 == 1 && mode != 1, mode & 4 != 0, mode == 2].iter().filter(|&&l| l).count() * 2;
+        low = u16::from_be_bytes([b[6], b[7]]) >> (12 - levels) & 1;
+    } else if version <= 16 {
+        size = ((b[2] as usize & 7) << 8 | b[3] as usize) * 2 + 2;
+        let blocks = (b[4] >> 4 & 3) as usize;
+        rate = if index == 3 { *RATES.get(blocks)? / 2 } else { RATES[index] };
+        let main = b[2] >> 6 != 1 && b[2] >> 3 & 7 == 0;
+        samples = if main { 256 * if index == 3 { 6 } else { [1, 2, 3, 6][blocks] } } else { 0 };
+        mode = b[4] >> 1 & 7;
+        low = b[4] as u16 & 1;
+    } else {
+        return None;
+    }
+    if size < 8 {
+        return None;
+    }
+    let channels = [2, 1, 2, 3, 3, 4, 4, 5][mode as usize] + low;
+    Some(AudioFrame { size, header: 0, rate, channels, samples, layer: version, config: [0; 2] })
+}
+
+/// Header of a DTS core frame at the start of `b`.
+pub fn dts(b: &[u8]) -> Option<AudioFrame> {
+    const RATES: [u32; 16] = [0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 0, 0];
+    if b.len() < 12 || b[..4] != [0x7f, 0xfe, 0x80, 0x01] {
+        return None;
+    }
+    let mut b = Bits { data: b[..12].to_vec(), at: 39 };
+    let samples = (b.bits(7)? + 1) * 32;
+    let size = b.bits(14)? as usize + 1;
+    let mode = b.bits(6)? as usize;
+    let rate = RATES[b.bits(4)? as usize];
+    b.skip(15);
+    let low = b.bits(2)?;
+    if size < 96 || rate == 0 {
+        return None;
+    }
+    let channels = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8].get(mode).copied()? + matches!(low, 1 | 2) as u16;
+    Some(AudioFrame { size, header: 0, rate, channels, samples, layer: 0, config: [0; 2] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +414,32 @@ mod tests {
         assert!(mpeg_audio(&[0xff, 0xfb, 0xf0, 0x00]).is_none(), "no such bit rate");
     }
 
+    #[test]
+    fn ac3_frames() {
+        // 48 kHz, 448 kbit/s, 5.1.
+        let h = ac3(&[0x0b, 0x77, 0, 0, 0x1e, 0x40, 0xe1, 0]).unwrap();
+        assert_eq!((h.size, h.rate, h.channels, h.samples, h.layer), (1792, 48000, 6, 1536, 8));
+        // 44.1 kHz, 192 kbit/s, stereo, the longer of the two sizes.
+        let h = ac3(&[0x0b, 0x77, 0, 0, 0x55, 0x40, 0x40, 0]).unwrap();
+        assert_eq!((h.size, h.rate, h.channels), (836, 44100, 2));
+        // E-AC-3, 768 bytes, six blocks, 5.1; then one that adds channels to it.
+        let h = ac3(&[0x0b, 0x77, 0x01, 0x7f, 0x3f, 0x80, 0, 0]).unwrap();
+        assert_eq!((h.size, h.rate, h.channels, h.samples, h.layer), (768, 48000, 6, 1536, 16));
+        assert_eq!(ac3(&[0x0b, 0x77, 0x41, 0x7f, 0x3f, 0x80, 0, 0]).unwrap().samples, 0);
+        assert!(ac3(&[0x0b, 0x77, 0, 0, 0xde, 0x40, 0, 0]).is_none(), "no such rate");
+        assert!(ac3(&[0x0b, 0x77]).is_none());
+    }
+
+    #[test]
+    fn dts_frames() {
+        // 512 samples, 1006 bytes, 5 channels and low effects, 48 kHz.
+        let bits = format!("{:032b}1{:05b}0{:07b}{:014b}{:06b}{:04b}{:015b}10{:09b}", 0x7ffe_8001u32, 31, 15, 1005, 9, 13, 0, 0);
+        let b: Vec<u8> = bits.as_bytes().chunks(8).map(|c| c.iter().fold(0, |a, b| a << 1 | (b - b'0'))).collect();
+        let h = dts(&b).unwrap();
+        assert_eq!((h.size, h.rate, h.channels, h.samples), (1006, 48000, 6, 512));
+        assert!(dts(&b[..11]).is_none());
+    }
+
     /// Whatever the bytes, no panic and no absurd size.
     #[test]
     fn nonsense_is_harmless() {
@@ -370,6 +461,14 @@ mod tests {
             }
             adts(&b);
             mpeg_audio(&b);
+            for sync in [&[0x0b, 0x77][..], &[0x7f, 0xfe, 0x80, 0x01]] {
+                if b.len() >= sync.len() {
+                    b[..sync.len()].copy_from_slice(sync);
+                }
+                for h in [ac3(&b), dts(&b)].into_iter().flatten() {
+                    assert!((8..=16384).contains(&h.size) && h.rate > 0 && (1..=9).contains(&h.channels));
+                }
+            }
         }
     }
 }

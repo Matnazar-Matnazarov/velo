@@ -102,6 +102,8 @@ pub struct Table {
     cts_shift: i64,
     /// Duration of the whole track, which gives that of the last sample.
     duration: u64,
+    /// Neighbours given out as one, at most.
+    join: u32,
 }
 
 /// The run `sample` is in.
@@ -178,7 +180,7 @@ impl Table {
         });
 
         let mut table =
-            Self { len, sizes, chunks, chunk_runs, times, offsets, sync, dts_shift: 0, cts_shift: 0, duration };
+            Self { len, sizes, chunks, chunk_runs, times, offsets, sync, dts_shift: 0, cts_shift: 0, duration, join: 1 };
         // The earliest picture is shown at 0. Negative offsets are taken out
         // of the decode times instead, as FFmpeg does. Within a run the first
         // sample is the earliest one.
@@ -187,6 +189,30 @@ impl Table {
         table.dts_shift = lowest.saturating_sub(earliest);
         table.cts_shift = -lowest;
         table
+    }
+
+    /// When the first picture is shown according to the tables, in ticks,
+    /// before it is moved to 0.
+    pub fn earliest(&self) -> i64 {
+        -self.cts_shift.saturating_add(self.dts_shift)
+    }
+
+    /// For sound that is not compressed: a sample is a few bytes (`size`,
+    /// whatever the file says), so up to `count` are read at once.
+    pub fn joined(mut self, size: u32, count: u32) -> Self {
+        self.sizes = Sizes::Same(size);
+        self.join = count.max(1);
+        self
+    }
+
+    /// How many samples go together from `i` on: neighbours in one chunk.
+    fn together(&self, i: u32) -> u32 {
+        if self.join == 1 {
+            return 1;
+        }
+        let r = run(&self.chunk_runs, i, |r| r.sample);
+        let left = r.per_chunk - (i - r.sample) % r.per_chunk;
+        left.min(self.join).min(self.len - i)
     }
 
     fn raw_dts(&self, i: u32) -> i64 {
@@ -391,7 +417,14 @@ impl Samples {
             };
             t.chunks.get(chunk).saturating_add(before)
         });
-        let s = t.get(i, offset);
+        let mut s = t.get(i, offset);
+        let n = t.together(i);
+        if n > 1 {
+            s.size = s.size.saturating_mul(n);
+            let last = t.get(i + n - 1, 0);
+            s.duration = (last.dts - s.dts + last.duration as i64).try_into().unwrap_or(0);
+            self.cursor = i + n;
+        }
         self.place = Some(s.after());
         Some(s)
     }

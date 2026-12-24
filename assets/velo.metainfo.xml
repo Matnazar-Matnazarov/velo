@@ -12,6 +12,7 @@
     <p>Velo plays H.264, HEVC, VP8, VP9 and AV1 video in MP4, MKV, WebM and transport streams. It decodes on the graphics card where it can and shows the pictures without copying them, so it needs little processor time and memory.</p>
     <ul>
       <li>Pictures over the seek bar, chapters and exact frame stepping</li>
+      <li>AAC, AC-3, DTS, Opus, FLAC and more, with surround sound mixed to stereo</li>
       <li>Audio and subtitle tracks, SRT and WebVTT files</li>
       <li>Speed from 0.25 to 3 times with the pitch kept, A-B repeat</li>
       <li>Playlist of the folder, and resuming where you stopped</li>
@@ -27,6 +28,7 @@
   </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-25"/>
     <release version="0.1.1" date="2026-12-25"/>
     <release version="0.1.0" date="2026-12-24"/>
   </releases>

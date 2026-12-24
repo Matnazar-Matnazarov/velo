@@ -115,7 +115,9 @@ impl Pipeline {
                 Ok(dec) => {
                     audio_info = Some(a.clone());
                     no_sound = None;
-                    if let Some(sink) = open_audio(a) {
+                    // As it comes out: HE-AAC has twice the rate of the file.
+                    let out = StreamInfo { sample_rate: dec.rate, ..a.clone() };
+                    if let Some(sink) = open_audio(&out) {
                         audio = Some(Audio { stream: a.index, decoder: dec, sink });
                     }
                     break;
@@ -167,7 +169,8 @@ impl Pipeline {
                 let mut seek_at: Option<std::time::Instant> = None;
                 // Media time the user asked for; earlier audio is cut so sound
                 // starts exactly where the picture does.
-                let mut audio_from: Micros = Micros::MIN;
+                // What encoders need for a start comes before 0.
+                let mut audio_from: Micros = 0;
                 let mut skip_until: Micros = Micros::MIN;
                 // Decode errors since the last picture, the latest one, and
                 // whether this file has produced any picture at all.
@@ -824,7 +827,7 @@ mod damaged_files {
     #[test]
     fn never_crash_or_hang() {
         // The CPU decoders also get their turn on computers with a GPU.
-        const FILES: [(&str, Mode); 14] = [
+        const FILES: [(&str, Mode); 20] = [
             ("h264_high.mp4", Mode::Auto),
             ("h264_high.mkv", Mode::Auto),
             ("h264_base.mp4", Mode::Auto),
@@ -839,6 +842,12 @@ mod damaged_files {
             ("h264_base.mp4", Mode::Cpu),
             ("av1.mkv", Mode::Cpu),
             ("h264.ts", Mode::Cpu),
+            ("film_ac3.mkv", Mode::Cpu),
+            ("film_eac3.mp4", Mode::Cpu),
+            ("film_dts.ts", Mode::Cpu),
+            ("film_dts.mkv", Mode::Cpu),
+            ("film_flac.mp4", Mode::Cpu),
+            ("film_pcm.mov", Mode::Cpu),
         ];
         let seeds: u64 = std::env::var("VELO_DAMAGE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
         // A few files at a time: enough to be quick, not so many that a slow

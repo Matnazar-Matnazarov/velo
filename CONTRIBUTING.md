@@ -16,7 +16,7 @@ What helps most:
 
 ## Building
 
-Rust 1.92 or newer and `nasm`, and on Linux:
+Rust 1.95 or newer and `nasm`, and on Linux:
 
 ```sh
 sudo pacman -S nasm clang libva mesa alsa-lib                                               # Arch
