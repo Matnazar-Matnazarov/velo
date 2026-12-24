@@ -7,9 +7,14 @@ GPU-rendered UI. No FFmpeg, no GTK/Qt.
 - H.264, HEVC (8/10-bit), VP8, VP9 on the GPU; H.264 and AV1 (rav1d) on the CPU
 - AAC, Opus, Vorbis, FLAC, MP3; sound card is the master clock
 - Playback speed 0.25x-3x with pitch kept, SRT/WebVTT subtitles
-- Folder playlist with repeat (off, all, one, stop at the end), shuffle and a
-  list panel; files that cannot be played are passed over
-- A-B loop, frame stepping, chapters, saving the current picture (camera button:
+- Folder playlist with repeat (off, all, one, stop at the end) and shuffle; the
+  list shows a picture, the length and the size of every video, and plays a
+  short silent piece of the one under the pointer. Files that cannot be played
+  are passed over
+- A-B range: marks on the seek bar that can be dragged, with the frames between
+  them shown above it
+- Interface in Uzbek, Russian and English (settings, first tab)
+- Frame stepping, chapters, saving the current picture (camera button:
   PNG in `Pictures/Velo` and on the clipboard)
 - Audio track choice; subtitles from files or inside MKV/MP4, with delay and size
 - Aspect ratio, zoom, rotation (phone videos turn by themselves), brightness,
@@ -41,7 +46,7 @@ See [the design](docs/design/2026-12-21-velo-design.md).
 | R | repeat: next in folder, all, one, stop at the end |
 | X | shuffle |
 | Tab | list of videos |
-| B | A-B loop: set start, set end, clear |
+| B, A-B button | A-B range: set start, set end, clear. Drag the marks to change it, click its frames to go there. B counts as the end of the video: "repeat one" loops the range, other modes go on to the next video and drop it |
 | , / . | previous / next frame |
 | Ctrl+← / → | previous / next chapter |
 | A | next audio track |

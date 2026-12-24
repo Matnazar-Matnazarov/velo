@@ -2,15 +2,18 @@
 
 mod clock;
 mod inhibit;
+mod lang;
 mod library;
 mod mpris;
 mod osd;
 mod pipeline;
 mod playlist;
 mod portal;
+mod scale;
 mod settings;
 mod shot;
 mod subs;
+mod thumbs;
 mod tracks;
 mod welcome;
 
@@ -31,10 +34,12 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use clock::Clock;
-use osd::{Flash, Hit, Osd, Row, Setting, View};
+use lang::{Lang, fill, t};
+use osd::{Cover, Flash, Hit, Osd, Row, STRIP, Setting, View};
 use pipeline::{Output, Pipeline};
 use playlist::{After, Playlist, Repeat};
 use settings::{LONG_STEPS, SHORT_STEPS, SUB_SIZES, SeekMode, Settings, VOLUME_STEPS};
+use thumbs::{Key as Thumb, Made, Shelf, Thumbs};
 use tracks::SubTracks;
 
 /// A seek may take this long before Auto mode lands on a keyframe instead.
@@ -43,17 +48,14 @@ const SEEK_BUDGET_MS: f64 = 350.0;
 const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 /// The ones offered in the settings panel.
 const SPEED_CHOICES: [f64; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
-const ASPECTS: [(&str, Aspect); 5] = [
-    ("Asl", Aspect::Fit),
-    ("To\u{2018}la", Aspect::Fill),
-    ("Cho\u{2018}zish", Aspect::Stretch),
-    ("16:9", Aspect::Ratio(16.0 / 9.0)),
-    ("4:3", Aspect::Ratio(4.0 / 3.0)),
-];
+const ASPECTS: [Aspect; 5] =
+    [Aspect::Fit, Aspect::Fill, Aspect::Stretch, Aspect::Ratio(16.0 / 9.0), Aspect::Ratio(4.0 / 3.0)];
 /// Picture adjustments offered, in percent.
 const BRIGHTNESS: [i32; 5] = [-20, -10, 0, 10, 20];
 const CONTRAST: [i32; 5] = [80, 90, 100, 115, 130];
 const SATURATION: [i32; 5] = [0, 50, 100, 130, 160];
+/// Shortest A-B range.
+const MIN_RANGE: Micros = 200_000;
 /// Subtitle delay changes offered, in milliseconds; 0 resets.
 const DELAYS: [i64; 5] = [-500, -100, 0, 100, 500];
 const ZOOM: std::ops::RangeInclusive<f32> = 0.25..=8.0;
@@ -82,6 +84,24 @@ enum Wake {
     Opened(Vec<PathBuf>, bool),
     /// A screenshot was written, or why not.
     Shot(Result<shot::Saved, String>),
+    /// A cover, a frame of the A-B range or a picture of a preview.
+    Made(Made),
+}
+
+fn aspect_names() -> [&'static str; ASPECTS.len()] {
+    [t().aspect_fit, t().aspect_fill, t().aspect_stretch, "16:9", "4:3"]
+}
+
+fn size_names() -> [&'static str; SUB_SIZES.len()] {
+    [t().size_small, t().size_medium, t().size_large, t().size_huge]
+}
+
+fn percent(v: f32) -> String {
+    format!("{:.0}", v * 100.0)
+}
+
+fn seconds(t: Micros) -> String {
+    format!("{:+.1}", t as f64 / 1e6)
 }
 
 /// `/home/me/x` as `~/x`.
@@ -142,6 +162,11 @@ struct Player {
     /// Videos in the current file's folder, and their names for display.
     playlist: Playlist,
     names: Vec<String>,
+    thumbs: Thumbs,
+    /// Pictures made so far.
+    shelf: Shelf,
+    /// Size of the preview picture; `None` until the first one is there.
+    preview: Option<(u32, u32)>,
     /// Direction and wrapping of the move through the playlist that led to
     /// this file: if it cannot be played, the move goes on past it.
     advancing: Option<(isize, bool)>,
@@ -155,6 +180,8 @@ struct Player {
     audio_track: Option<usize>,
     /// Loop points: start, and end once it is set.
     loop_ab: Option<(Micros, Option<Micros>)>,
+    /// Playback stopped at the end of the A-B range; playing on starts at A.
+    range_done: bool,
     /// Placement and tone of the picture.
     view: velo_render::View,
     /// Turn the file itself asks for, in quarters.
@@ -246,6 +273,7 @@ impl Player {
         self.stepping = false;
         self.stepped = false;
         self.ended = false;
+        self.range_done = false;
         self.clock.reset_to(to);
         if let Some(m) = &self.mpris {
             m.seeked(to);
@@ -298,7 +326,7 @@ impl Player {
                         return None;
                     }
                     // Playing already: say so and carry on.
-                    self.osd.flash(Flash::Text(format!("Xato: {e}")));
+                    self.osd.flash(Flash::Text(fill(t().error, &[&e])));
                     self.window().request_redraw();
                 }
             }
@@ -417,8 +445,8 @@ impl Player {
     }
 
     fn toggle_pause(&mut self) {
-        if self.ended {
-            self.seek_to(0);
+        if self.ended || self.range_done {
+            self.seek_to(self.range_start());
             self.clock.resume();
         } else {
             if self.stepped {
@@ -480,6 +508,8 @@ impl Player {
         self.rapid_seek = false;
         self.broken = None;
         self.loop_ab = None;
+        self.osd.marking = None;
+        self.range_done = false;
         self.frame_time = DEFAULT_FRAME;
         self.last_pts = None;
         self.finish_at = None;
@@ -536,7 +566,7 @@ impl Player {
         if let Err(e) = self.start_file(path.clone()) {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             log::warn!("{}: {e}", path.display());
-            self.show_welcome(Some(format!("{name} ochilmadi: {e}")));
+            self.show_welcome(Some(fill(t().cannot_open, &[&name, &e])));
         }
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -600,8 +630,8 @@ impl Player {
 
     fn load_subtitles(&mut self, path: &std::path::Path) {
         let text = match self.subs.load(path) {
-            Some(name) => format!("Subtitr: {name}"),
-            None => "Subtitr o\u{2018}qilmadi".into(),
+            Some(name) => fill(t().subtitle, &[&name]),
+            None => t().subtitle_unreadable.into(),
         };
         self.osd.flash(Flash::Text(text));
     }
@@ -616,9 +646,9 @@ impl Player {
     }
 
     fn resume_position(&mut self) {
-        if let Some(t) = self.positions.get(&self.path) {
-            self.seek_to(t);
-            self.osd.flash(Flash::Text(format!("Davom ettirilmoqda  {}", osd::format_time(t))));
+        if let Some(at) = self.positions.get(&self.path) {
+            self.seek_to(at);
+            self.osd.flash(Flash::Text(fill(t().resuming, &[&osd::format_time(at)])));
             self.osd.poke();
         }
     }
@@ -630,7 +660,7 @@ impl Player {
         while self.failures < self.playlist.len().max(1) {
             let Some(path) = self.playlist.neighbour(dir, wrap) else {
                 if self.pipeline.is_some() {
-                    self.osd.flash(Flash::Text(if dir > 0 { "Oxirgi video".into() } else { "Birinchi video".into() }));
+                    self.osd.flash(Flash::Text(if dir > 0 { t().last_video } else { t().first_video }.into()));
                     return false;
                 }
                 break;
@@ -644,7 +674,7 @@ impl Player {
                 Err(e) => {
                     log::warn!("{name}: {e}");
                     self.failures += 1;
-                    self.failure = Some(format!("{name} ochilmadi: {e}"));
+                    self.failure = Some(fill(t().cannot_open, &[&name, &e]));
                 }
             }
         }
@@ -664,14 +694,20 @@ impl Player {
         moved
     }
 
-    /// The video has finished.
-    fn on_end(&mut self) {
-        if let Some((a, Some(_))) = self.loop_ab {
-            self.seek_to(a);
-            return;
+    /// Where playing again starts: A while an A-B range is set.
+    fn range_start(&self) -> Micros {
+        match self.loop_ab {
+            Some((a, Some(_))) => a,
+            _ => 0,
         }
+    }
+
+    /// The video has finished, or playback has reached B: the end of an A-B
+    /// range counts as the end of the video, so the repeat mode decides what
+    /// follows. Going on to another video drops the range.
+    fn on_end(&mut self) {
         match self.playlist.after_end(self.settings.repeat) {
-            After::Replay => self.seek_to(0),
+            After::Replay => self.seek_to(self.range_start()),
             After::Play(_) => {
                 self.advance(1, self.settings.repeat == Repeat::All);
             }
@@ -681,7 +717,7 @@ impl Player {
 
     /// The file opened but not one picture could be decoded.
     fn on_broken(&mut self, e: String) {
-        let why = format!("{} ochilmadi: {e}", self.title);
+        let why = fill(t().cannot_open, &[&self.title, &e]);
         self.failures += 1;
         match self.advancing {
             Some((dir, wrap)) => {
@@ -707,27 +743,49 @@ impl Player {
         self.settings.shuffle = on;
         self.settings.save();
         self.playlist.set_shuffle(on);
-        self.osd.flash(Flash::Text(if on { "Aralash ijro yoqildi".into() } else { "Aralash ijro o\u{2018}chirildi".into() }));
+        self.osd.flash(Flash::Text(if on { t().shuffle_on } else { t().shuffle_off }.into()));
         self.osd.poke();
     }
 
-    /// Sets the loop start, then its end, then clears both.
+    /// Sets the start of the A-B range, then its end, then clears both.
     fn mark_loop(&mut self) {
-        let t = self.shown_pts;
+        let now = self.shown_pts;
+        let time = osd::format_time;
         let (points, text) = match self.loop_ab {
-            None => (Some((t, None)), format!("A: {}", osd::format_time(t))),
-            // Too short to loop, or before A: start again from here.
-            Some((a, None)) if t < a + 200_000 => (Some((t, None)), format!("A: {}", osd::format_time(t))),
-            Some((a, None)) => {
-                (Some((a, Some(t))), format!("A-B takror: {} \u{2013} {}", osd::format_time(a), osd::format_time(t)))
+            // Too short, or before A: start again from here.
+            Some((a, None)) if now >= a + MIN_RANGE => {
+                let (from, to) = (time(a), time(now));
+                let looping = self.settings.repeat == Repeat::One;
+                let text = if looping { fill(t().range_loop, &[&from, &to]) } else { format!("A\u{2013}B: {from} \u{2013} {to}") };
+                (Some((a, Some(now))), text)
             }
-            Some(_) => (None, "A-B takror o\u{2018}chirildi".into()),
+            None | Some((_, None)) => (Some((now, None)), format!("A: {}", time(now))),
+            Some(_) => (None, t().range_off.into()),
         };
         self.loop_ab = points;
+        self.range_done = false;
         self.osd.flash(Flash::Text(text));
         self.osd.poke();
         if let Some((a, Some(_))) = points {
             self.seek_to(a);
+        }
+    }
+
+    /// Moves the mark held by the pointer to `x`; the picture follows it.
+    fn drag_mark(&mut self, x: f32, force: bool) {
+        let (Some(end), Some((a, b)), Some(d)) = (self.osd.marking, self.loop_ab, self.duration()) else { return };
+        let to = (d as f64 * self.osd.seek_fraction(x) as f64) as Micros;
+        let to = match (end, b) {
+            (true, _) => to.max(a + MIN_RANGE),
+            (false, Some(b)) => to.min(b - MIN_RANGE).max(0),
+            (false, None) => to,
+        };
+        self.loop_ab = Some(if end { (a, Some(to)) } else { (to, b) });
+        let now = Instant::now();
+        if force || now - self.last_scrub >= SCRUB_EVERY {
+            self.last_scrub = now;
+            self.seek_to(to);
+            self.shown_pts = to;
         }
     }
 
@@ -760,16 +818,16 @@ impl Player {
             chapters.iter().rev().find(|c| c.start < now - 3_000_000)
         };
         let text = match (to, chapters.is_empty()) {
-            (_, true) => "Boblar yo\u{2018}q".into(),
-            (None, _) if dir > 0 => "Oxirgi bob".into(),
+            (_, true) => t().no_chapters.into(),
+            (None, _) if dir > 0 => t().last_chapter.into(),
             (Some(c), _) if !c.title.is_empty() => c.title.clone(),
-            (c, _) => format!("Bob: {}", osd::format_time(c.map_or(0, |c| c.start))),
+            (c, _) => fill(t().chapter, &[&osd::format_time(c.map_or(0, |c| c.start))]),
         };
         let to = to.map(|c| c.start).or((dir < 0 && !chapters.is_empty()).then_some(0));
         self.osd.flash(Flash::Text(text));
         self.osd.poke();
-        if let Some(t) = to {
-            self.seek_to(t);
+        if let Some(to) = to {
+            self.seek_to(to);
         }
     }
 
@@ -778,10 +836,10 @@ impl Player {
         let text = match p.set_audio(stream) {
             Ok(()) => {
                 let i = p.info.audio_tracks.iter().position(|s| s.index == stream).unwrap_or(0);
-                format!("Audio: {}", tracks::name(&p.info.audio_tracks[i], i))
+                fill(t().audio, &[&tracks::name(&p.info.audio_tracks[i], i)])
             }
             Err(e) => {
-                self.osd.flash(Flash::Text(format!("Audio: {e}")));
+                self.osd.flash(Flash::Text(fill(t().audio, &[&e])));
                 return;
             }
         };
@@ -794,7 +852,7 @@ impl Player {
         let Some(p) = &self.pipeline else { return };
         let all = &p.info.audio_tracks;
         if all.len() < 2 {
-            self.osd.flash(Flash::Text(if all.is_empty() { "Audio yo\u{2018}q".into() } else { "Bitta audio trek bor".into() }));
+            self.osd.flash(Flash::Text(if all.is_empty() { t().no_audio } else { t().one_audio }.into()));
             return;
         }
         let i = all.iter().position(|s| Some(s.index) == self.audio_track).map_or(0, |i| (i + 1) % all.len());
@@ -808,32 +866,31 @@ impl Player {
             self.view.zoom = 1.0;
             self.view.pan = (0.0, 0.0);
         }
-        self.osd.flash(Flash::Text(format!("Masshtab {:.0}%", self.view.zoom * 100.0)));
+        self.osd.flash(Flash::Text(fill(t().zoom, &[&percent(self.view.zoom)])));
     }
 
     fn cycle_aspect(&mut self) {
-        let i = ASPECTS.iter().position(|a| a.1 == self.view.aspect).unwrap_or(0);
-        let (name, aspect) = ASPECTS[(i + 1) % ASPECTS.len()];
-        self.view.aspect = aspect;
-        self.osd.flash(Flash::Text(format!("Nisbat: {name}")));
+        let i = ASPECTS.iter().position(|&a| a == self.view.aspect).map_or(0, |i| (i + 1) % ASPECTS.len());
+        self.view.aspect = ASPECTS[i];
+        self.osd.flash(Flash::Text(fill(t().aspect, &[&aspect_names()[i]])));
     }
 
     fn rotate(&mut self) {
         self.view.quarters = (self.view.quarters + 1) % 4;
         let turned = (self.view.quarters + 4 - self.file_quarters) % 4;
-        self.osd.flash(Flash::Text(format!("Burish {}\u{00b0}", turned as u32 * 90)));
+        self.osd.flash(Flash::Text(fill(t().turned, &[&(turned as u32 * 90)])));
     }
 
     fn delay_subtitles(&mut self, ms: i64) {
         self.subs.delay = if ms == 0 { 0 } else { self.subs.delay + ms * 1000 };
-        self.osd.flash(Flash::Text(format!("Subtitr kechikishi {:+.1} s", self.subs.delay as f64 / 1e6)));
+        self.osd.flash(Flash::Text(fill(t().subtitle_delay, &[&seconds(self.subs.delay)])));
     }
 
     fn screenshot(&mut self) {
         let proxy = self.proxy.clone();
         match self.renderer.as_mut().and_then(Renderer::capture) {
             Some(s) => shot::save(s, &self.path, self.shown_pts, move |r| drop(proxy.send_event(Wake::Shot(r)))),
-            None => self.osd.flash(Flash::Text("Kadrni rasmga olib bo\u{2018}lmadi".into())),
+            None => self.osd.flash(Flash::Text(t().shot_failed.into())),
         }
     }
 
@@ -900,7 +957,7 @@ impl Player {
         if self.pipeline.is_some() {
             self.seek_to(pos);
         }
-        self.osd.flash(Flash::Text(format!("Tezlik {}", osd::format_speed(speed))));
+        self.osd.flash(Flash::Text(fill(t().speed, &[&osd::format_speed(speed)])));
         self.osd.poke();
     }
 
@@ -914,7 +971,7 @@ impl Player {
         if (next - cur).abs() > 1e-3 {
             self.set_speed(next);
         } else {
-            self.osd.flash(Flash::Text(format!("Tezlik {}", osd::format_speed(cur))));
+            self.osd.flash(Flash::Text(fill(t().speed, &[&osd::format_speed(cur)])));
         }
     }
 
@@ -931,7 +988,7 @@ impl Player {
         let secs = |s: &u32| if *s >= 60 && s % 60 == 0 { format!("{}m", s / 60) } else { format!("{s}s") };
         let row = |id, title: &str, options: Vec<String>, selected| Row { id, title: title.into(), options, selected };
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let percent = |v: &[i32], sign: bool| {
+        let numbers = |v: &[i32], sign: bool| {
             v.iter().map(|n| if sign && *n != 0 { format!("{n:+}") } else { format!("{n}") }).collect::<Vec<_>>()
         };
         let s = &self.settings;
@@ -940,33 +997,40 @@ impl Player {
             0 => vec![
                 row(
                     Setting::Repeat,
-                    "Video tugagach  R",
+                    t().when_over,
                     Repeat::ALL.iter().map(|r| r.label().into()).collect(),
                     Repeat::ALL.iter().position(|&r| r == s.repeat),
                 ),
                 row(
                     Setting::Speed,
-                    "Tezlik  [ ]",
+                    t().speed_row,
                     SPEED_CHOICES.iter().map(|&v| osd::format_speed(v)).collect(),
                     SPEED_CHOICES.iter().position(|v| (v - self.clock.speed()).abs() < 1e-3),
                 ),
                 row(
                     Setting::SeekShort,
-                    "Sakrash  \u{2190} \u{2192}",
+                    t().seek_short,
                     SHORT_STEPS.iter().map(secs).collect(),
                     SHORT_STEPS.iter().position(|&v| v == s.seek_short),
                 ),
                 row(
                     Setting::SeekLong,
-                    "Uzoq sakrash  Shift / J L",
+                    t().seek_long,
                     LONG_STEPS.iter().map(secs).collect(),
                     LONG_STEPS.iter().position(|&v| v == s.seek_long),
                 ),
                 row(
                     Setting::SeekMode,
-                    "Sakrash rejimi",
+                    t().seek_mode,
                     SeekMode::ALL.iter().map(|m| m.label().into()).collect(),
                     SeekMode::ALL.iter().position(|&m| m == s.seek_mode),
+                ),
+                row(
+                    Setting::Language,
+                    // Readable in whatever language the player is in now.
+                    "Til \u{00b7} Язык \u{00b7} Language",
+                    std::iter::once(t().language_auto).chain(Lang::ALL.map(Lang::name)).map(String::from).collect(),
+                    Some(s.language.map_or(0, |l| l as usize + 1)),
                 ),
             ],
             1 => {
@@ -974,32 +1038,32 @@ impl Player {
                 vec![
                     row(
                         Setting::Aspect,
-                        "Ekranga joylash  Z",
-                        ASPECTS.iter().map(|a| a.0.into()).collect(),
-                        ASPECTS.iter().position(|a| a.1 == self.view.aspect),
+                        t().aspect_row,
+                        strings(&aspect_names()),
+                        ASPECTS.iter().position(|&a| a == self.view.aspect),
                     ),
                     row(
                         Setting::Rotation,
-                        "Burish  T",
+                        t().rotation_row,
                         strings(&["0\u{00b0}", "90\u{00b0}", "180\u{00b0}", "270\u{00b0}"]),
                         Some(((self.view.quarters + 4 - self.file_quarters) % 4) as usize),
                     ),
                     row(
                         Setting::Brightness,
-                        "Yorqinlik",
-                        percent(&BRIGHTNESS, true),
+                        t().brightness,
+                        numbers(&BRIGHTNESS, true),
                         BRIGHTNESS.iter().position(|&v| near(tone.brightness, v)),
                     ),
                     row(
                         Setting::Contrast,
-                        "Kontrast, %",
-                        percent(&CONTRAST, false),
+                        t().contrast,
+                        numbers(&CONTRAST, false),
                         CONTRAST.iter().position(|&v| near(tone.contrast, v)),
                     ),
                     row(
                         Setting::Saturation,
-                        "Rang to\u{2018}yinganligi, %",
-                        percent(&SATURATION, false),
+                        t().saturation,
+                        numbers(&SATURATION, false),
                         SATURATION.iter().position(|&v| near(tone.saturation, v)),
                     ),
                 ]
@@ -1008,14 +1072,14 @@ impl Player {
                 let all = self.pipeline.as_ref().map_or(&[][..], |p| &p.info.audio_tracks);
                 let mut v = vec![row(
                     Setting::VolumeStep,
-                    "Ovoz qadami  \u{2191} \u{2193}",
+                    t().volume_step,
                     VOLUME_STEPS.iter().map(|v| format!("{v}%")).collect(),
                     VOLUME_STEPS.iter().position(|&v| v == s.volume_step),
                 )];
                 if !all.is_empty() {
                     v.push(row(
                         Setting::AudioTrack,
-                        "Audio trek  A",
+                        t().audio_track,
                         all.iter().enumerate().map(|(i, t)| tracks::short_name(t, i)).collect(),
                         all.iter().position(|t| Some(t.index) == self.audio_track),
                     ));
@@ -1023,20 +1087,20 @@ impl Player {
                 v
             }
             _ => {
-                let mut names = vec!["O\u{2018}chiq".to_string()];
+                let mut names = vec![t().off.to_string()];
                 names.extend(self.subs.names());
                 vec![
-                    row(Setting::SubTrack, "Subtitr  V", names, Some(self.subs.selected().map_or(0, |i| i + 1))),
+                    row(Setting::SubTrack, t().subtitle_row, names, Some(self.subs.selected().map_or(0, |i| i + 1))),
                     row(
                         Setting::SubSize,
-                        "Hajmi",
-                        SUB_SIZES.iter().map(|v| v.1.into()).collect(),
-                        SUB_SIZES.iter().position(|v| v.0 == s.sub_size),
+                        t().size,
+                        strings(&size_names()),
+                        SUB_SIZES.iter().position(|&v| v == s.sub_size),
                     ),
-                    row(Setting::SubBox, "Orqa fon", vec!["Fonsiz".into(), "Qora fon".into()], Some(s.sub_box as usize)),
+                    row(Setting::SubBox, t().background, strings(&[t().background_none, t().background_black]), Some(s.sub_box as usize)),
                     row(
                         Setting::SubDelay,
-                        &format!("Kechikish  G H: {:+.1} s", self.subs.delay as f64 / 1e6),
+                        &fill(t().delay_row, &[&seconds(self.subs.delay)]),
                         DELAYS.iter().map(|&d| if d == 0 { "0".into() } else { format!("{:+.1}", d as f64 / 1e3) }).collect(),
                         (self.subs.delay == 0).then_some(2),
                     ),
@@ -1054,11 +1118,15 @@ impl Player {
             Setting::SeekLong => self.settings.seek_long = pick(&LONG_STEPS, i),
             Setting::SeekMode => self.settings.seek_mode = pick(&SeekMode::ALL, i),
             Setting::VolumeStep => self.settings.volume_step = pick(&VOLUME_STEPS, i),
-            Setting::SubSize => self.settings.sub_size = pick(&SUB_SIZES, i).0,
+            Setting::SubSize => self.settings.sub_size = pick(&SUB_SIZES, i),
             Setting::SubBox => self.settings.sub_box = i == 1,
+            Setting::Language => {
+                self.settings.language = (i as usize).checked_sub(1).and_then(|i| Lang::ALL.get(i)).copied();
+                lang::set(self.settings.language);
+            }
             Setting::Repeat => return self.set_repeat(pick(&Repeat::ALL, i)),
             Setting::Speed => return self.set_speed(pick(&SPEED_CHOICES, i)),
-            Setting::Aspect => return self.view.aspect = pick(&ASPECTS, i).1,
+            Setting::Aspect => return self.view.aspect = pick(&ASPECTS, i),
             Setting::Rotation => return self.view.quarters = (self.file_quarters + i) % 4,
             Setting::Brightness => return self.view.tone.brightness = pick(&BRIGHTNESS, i) as f32 / 100.0,
             Setting::Contrast => return self.view.tone.contrast = pick(&CONTRAST, i) as f32 / 100.0,
@@ -1095,23 +1163,22 @@ impl Player {
                 self.decoder,
                 if zero_copy { ", zero-copy" } else { "" }
             ),
-            format!(
-                "Kadrlar: {:.2} fps faylda, {:.1} ekranda, {} kechikkan",
-                1e6 / frame,
-                self.meter.fps,
-                self.meter.late_total
+            fill(
+                t().info_frames,
+                &[&format!("{:.2}", 1e6 / frame), &format!("{:.1}", self.meter.fps), &self.meter.late_total],
             ),
         ];
         if let Some(a) = p.info.audio_tracks.iter().find(|a| Some(a.index) == self.audio_track) {
-            lines.push(format!("Audio: {} {} Hz, {} kanal", a.codec, a.sample_rate, a.channels));
+            lines.push(fill(t().info_audio, &[&a.codec, &a.sample_rate, &a.channels]));
         }
         if let Some(r) = &self.renderer {
             lines.push(format!("GPU: {}", r.adapter_name()));
         }
         let ms = self.shown_pts / 1000;
-        lines.push(format!("Vaqt: {}.{:03}, tezlik {}", osd::format_time(self.shown_pts), ms % 1000, osd::format_speed(self.clock.speed())));
+        let time = format!("{}.{:03}", osd::format_time(self.shown_pts), ms % 1000);
+        lines.push(fill(t().info_time, &[&time, &osd::format_speed(self.clock.speed())]));
         if let Some(c) = osd::chapter_at(&p.info.chapters, self.shown_pts) {
-            lines.push(format!("Bob: {}", c.title));
+            lines.push(fill(t().chapter, &[&c.title]));
         }
         lines
     }
@@ -1122,13 +1189,13 @@ impl Player {
 
     fn volume_by(&mut self, d: f32) {
         let v = self.clock.change_volume(d);
-        self.osd.flash(Flash::Text(format!("Ovoz {:.0}%", v * 100.0)));
+        self.osd.flash(Flash::Text(fill(t().volume, &[&percent(v)])));
     }
 
     fn toggle_mute(&mut self) {
         let m = self.clock.toggle_mute();
         let v = self.clock.volume();
-        self.osd.flash(Flash::Text(if m { "Ovoz o\u{2018}chirildi".into() } else { format!("Ovoz {:.0}%", v * 100.0) }));
+        self.osd.flash(Flash::Text(if m { t().muted.into() } else { fill(t().volume, &[&percent(v)]) }));
     }
 
     fn scrub(&mut self, x: f32, force: bool) {
@@ -1307,6 +1374,10 @@ impl Player {
             self.scrub(x, false);
             return;
         }
+        if self.osd.marking.is_some() {
+            self.drag_mark(x, false);
+            return;
+        }
         if self.osd.adjusting_volume {
             let f = self.osd.volume_fraction(x);
             self.clock.set_volume(f);
@@ -1401,6 +1472,13 @@ impl Player {
             Hit::Shuffle => self.set_shuffle(!self.settings.shuffle),
             Hit::List => self.osd.toggle_list(self.playlist.at(), self.playlist.len()),
             Hit::Shot => self.screenshot(),
+            Hit::Range => self.mark_loop(),
+            Hit::Mark(end) => self.osd.marking = Some(end),
+            Hit::Strip => {
+                if let (Some((a, Some(b))), Some(f)) = (self.loop_ab, self.osd.strip_fraction(x)) {
+                    self.seek_to(a + ((b - a) as f64 * f as f64) as Micros);
+                }
+            }
             Hit::Item(i) => {
                 if self.playlist.at() != Some(i)
                     && let Some(p) = self.playlist.items().get(i).cloned()
@@ -1440,6 +1518,17 @@ impl Player {
             }
         }
         self.osd.adjusting_volume = false;
+        if self.osd.marking.is_some() {
+            if let Some((x, _)) = self.osd.pointer {
+                self.drag_mark(x, true);
+            }
+            self.osd.marking = None;
+            self.osd.poke();
+            // The new range from its start.
+            if let Some((a, _)) = self.loop_ab {
+                self.seek_to(a);
+            }
+        }
         if std::mem::take(&mut self.panning) {
             self.press = None;
             return;
@@ -1463,6 +1552,10 @@ impl Player {
             w.paint(&mut self.painter, size);
             return;
         }
+        let rows = if self.osd.settings_open { self.rows() } else { Vec::new() };
+        self.osd.arrange(size, self.names.len(), &rows);
+        let covers = self.covers();
+        let strip = self.strip();
         let view = View {
             size,
             position: self.shown_pts,
@@ -1473,11 +1566,14 @@ impl Player {
             fullscreen,
             title: &self.title,
             subtitle: &self.subtitle,
-            rows: if self.osd.settings_open { self.rows() } else { Vec::new() },
+            rows,
             repeat: self.settings.repeat,
             shuffle: self.settings.shuffle,
             list: &self.names,
             list_at: self.playlist.at(),
+            covers,
+            preview: self.previewed_item().zip(self.preview),
+            strip,
             chapters: self.pipeline.as_ref().map_or(&[], |p| &p.info.chapters),
             loop_ab: self.loop_ab,
             info: self.info(),
@@ -1487,6 +1583,82 @@ impl Player {
             caption: self.subs.at(self.shown_pts),
         };
         self.osd.paint(&mut self.painter, &view);
+    }
+
+    /// What is known about the playlist items in view.
+    fn covers(&mut self) -> Vec<Cover> {
+        let items = self.playlist.items().get(self.osd.visible_items()).unwrap_or_default();
+        items
+            .iter()
+            .map(|p| {
+                let key = Thumb::Cover(p.clone());
+                let facts = self.shelf.facts(p);
+                Cover {
+                    tile: self.shelf.get(&key),
+                    broken: self.shelf.failed(&key),
+                    duration: facts.and_then(|f| f.duration),
+                    size: facts.map(|f| f.size),
+                }
+            })
+            .collect()
+    }
+
+    /// Frames wanted of the A-B range; none while a mark is being moved.
+    fn strip_keys(&self) -> Option<[Thumb; STRIP]> {
+        let Some((a, Some(b))) = self.loop_ab.filter(|_| self.osd.marking.is_none()) else { return None };
+        Some(osd::strip_times((a, b)).map(|at| Thumb::Frame(self.path.clone(), at)))
+    }
+
+    fn strip(&mut self) -> [Option<usize>; STRIP] {
+        self.strip_keys().map_or([None; STRIP], |keys| keys.map(|k| self.shelf.get(&k)))
+    }
+
+    /// The playlist item under the pointer.
+    fn previewed_item(&self) -> Option<usize> {
+        match self.osd.hover {
+            Hit::Item(i) if self.osd.list_open && i < self.playlist.len() => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Asks for the pictures the controls need and do not have yet.
+    fn order_thumbs(&mut self) {
+        if self.welcome.is_some() || self.pipeline.is_none() {
+            self.thumbs.want(Vec::new());
+            self.thumbs.play(None);
+            self.preview = None;
+            return;
+        }
+        let items = self.playlist.items().get(self.osd.visible_items()).unwrap_or_default();
+        let covers = items.iter().map(|p| Thumb::Cover(p.clone()));
+        let mut wanted: Vec<Thumb> = covers.chain(self.strip_keys().into_iter().flatten()).collect();
+        wanted.retain(|k| self.shelf.missing(k));
+        self.thumbs.want(wanted);
+        let video = self.previewed_item().and_then(|i| self.playlist.items().get(i));
+        if self.thumbs.play(video.map(PathBuf::as_path)) {
+            self.preview = None;
+        }
+    }
+
+    fn on_made(&mut self, m: Made) {
+        match m {
+            Made::Tile { key, rgba, facts } => {
+                if let (Some(slot), Some(rgba)) = (self.shelf.put(key, rgba.is_some(), facts), rgba) {
+                    self.painter.set_tile(slot, rgba);
+                }
+            }
+            Made::Preview { path, size, rgba } => {
+                // One from before the pointer moved on may still arrive.
+                if self.thumbs.playing() != Some(path.as_path()) {
+                    return;
+                }
+                self.painter.set_preview(size, rgba);
+                self.preview = Some(size);
+            }
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 }
 
@@ -1502,7 +1674,7 @@ impl ApplicationHandler<Wake> for Player {
         {
             eprintln!("velo: {}: {e}", path.display());
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            failed = Some(format!("{name} ochilmadi: {e}"));
+            failed = Some(fill(t().cannot_open, &[&name, &e]));
         }
         // Fit the video into 80 % of the screen, keeping its aspect ratio.
         let (mut w, mut h) = match &self.pipeline {
@@ -1603,14 +1775,14 @@ impl ApplicationHandler<Wake> for Player {
                 let text = match r {
                     Ok(s) => {
                         log::info!("screenshot: {}", s.path.display());
-                        let copied = if s.copied { " va nusxalandi" } else { "" };
                         let dir = s.path.parent().unwrap_or(&s.path).display().to_string();
-                        format!("Kadr saqlandi{copied}: {}", tilde(dir))
+                        fill(if s.copied { t().shot_copied } else { t().shot_saved }, &[&tilde(dir)])
                     }
-                    Err(e) => format!("Rasm saqlanmadi: {e}"),
+                    Err(e) => fill(t().shot_unsaved, &[&e]),
                 };
                 self.osd.flash(Flash::Text(text));
             }
+            Wake::Made(m) => self.on_made(m),
             Wake::Frames => {}
         }
     }
@@ -1622,6 +1794,9 @@ impl ApplicationHandler<Wake> for Player {
                 if let Some(r) = &mut self.renderer {
                     r.resize(s.width, s.height);
                 }
+                let size = self.logical_size();
+                let rows = if self.osd.settings_open { self.rows() } else { Vec::new() };
+                self.osd.arrange(size, self.names.len(), &rows);
                 self.window().request_redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
@@ -1775,25 +1950,33 @@ impl Player {
             self.schedule(event_loop);
             return;
         }
-        // At the end go on as the repeat mode says; not while the seek bar is
-        // being dragged, which may pass the end by accident.
-        if self.ended && !ended_before && !self.osd.scrubbing {
+        // At the end go on as the repeat mode says; not while the seek bar or
+        // a mark is being dragged, which may pass the end by accident.
+        if self.ended && !ended_before && !self.osd.scrubbing && self.osd.marking.is_none() {
             self.on_end();
             if !self.ended {
                 self.schedule(event_loop);
                 return;
             }
         }
-        // Playing across the end of the A-B loop (seeking past it is allowed).
-        if let Some((a, Some(b))) = self.loop_ab
+        // Playing across the end of the A-B range (seeking past it is allowed).
+        if let Some((_, Some(b))) = self.loop_ab
             && !seeking_before
+            && self.osd.marking.is_none()
             && !self.clock.paused()
             && shown_before < b
             && self.shown_pts >= b
         {
-            self.seek_to(a);
-            self.schedule(event_loop);
-            return;
+            let generation = self.generation;
+            let file = self.path.clone();
+            self.on_end();
+            if self.generation != generation || self.path != file || self.pipeline.is_none() {
+                self.schedule(event_loop);
+                return;
+            }
+            // Nothing follows: stay on the last picture of the range.
+            self.clock.pause();
+            self.range_done = true;
         }
         // Publish at once when play state flips or a seek has landed.
         let landed = (seeking_before && self.seek_target.is_none()) || (self.stepped && self.shown_pts != shown_before);
@@ -1806,6 +1989,7 @@ impl Player {
             self.saved_at = Instant::now();
             self.remember_position();
         }
+        self.order_thumbs();
         let (redraw, ui) = self.osd.tick(paused, Instant::now());
         if redraw {
             window.request_redraw();
@@ -1956,6 +2140,9 @@ fn main() {
         welcome: None,
         playlist: Playlist::default(),
         names: Vec::new(),
+        thumbs: Thumbs::new(event_loop.create_proxy(), mode),
+        shelf: Shelf::default(),
+        preview: None,
         advancing: None,
         failures: 0,
         failure: None,
@@ -1963,6 +2150,7 @@ fn main() {
         subs: SubTracks::default(),
         audio_track: None,
         loop_ab: None,
+        range_done: false,
         view: velo_render::View::default(),
         file_quarters: 0,
         stepping: false,
@@ -1980,6 +2168,7 @@ fn main() {
         saved_at: Instant::now(),
         log_stats: std::env::var_os("VELO_STATS").is_some(),
     };
+    lang::set(player.settings.language);
     player.playlist.set_shuffle(player.settings.shuffle);
     if let Err(e) = event_loop.run_app(&mut player) {
         eprintln!("velo: {e}");

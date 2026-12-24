@@ -6,6 +6,7 @@ use std::sync::mpsc::Receiver;
 
 use velo_core::{Micros, StreamInfo};
 
+use crate::lang::{fill, t};
 use crate::subs::{Cue, Subtitles};
 
 /// `Ruscha dublyaj (rus)`, `rus` or `Trek 2`.
@@ -14,7 +15,7 @@ pub fn name(s: &StreamInfo, i: usize) -> String {
         (Some(t), Some(l)) if !t.is_empty() => format!("{t} ({l})"),
         (Some(t), None) if !t.is_empty() => t.clone(),
         (_, Some(l)) => l.clone(),
-        _ => format!("Trek {}", i + 1),
+        _ => fill(t().track, &[&(i + 1)]),
     }
 }
 
@@ -100,9 +101,9 @@ impl SubTracks {
 
     fn describe(&self) -> String {
         match self.selected() {
-            Some(i) => format!("Subtitr: {}", self.tracks[i].subs.name),
-            None if self.tracks.is_empty() => "Subtitr yo\u{2018}q".into(),
-            None => "Subtitr o\u{2018}chirildi".into(),
+            Some(i) => fill(t().subtitle, &[&self.tracks[i].subs.name]),
+            None if self.tracks.is_empty() => t().subtitle_none.into(),
+            None => t().subtitle_off.into(),
         }
     }
 

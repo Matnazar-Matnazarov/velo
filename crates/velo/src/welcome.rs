@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use velo_core::Micros;
 use velo_render::ui::{Color, Painter, Rect, rgba};
 
+use crate::lang::{fill, t};
 use crate::osd::format_time;
 
 const CARD_W: f32 = 440.0;
@@ -126,13 +127,13 @@ impl Welcome {
         let o = l.open;
         let a = if hover == Hit::Open { 1.0 } else { 0.88 };
         p.rect(o, o.h / 2.0, accent(a));
-        let label = if self.picking { "Tanlanmoqda…" } else { "Videoni ochish" };
+        let label = if self.picking { t().choosing } else { t().open_video };
         let lw = p.measure(label, 15.0);
         p.text(o.x + (o.w - lw) / 2.0, o.y + 30.0, label, 15.0, white(1.0));
 
         let hint = match &self.error {
             Some(e) => e.as_str(),
-            None => "yoki faylni shu yerga tashlang  ·  Ctrl+O  ·  Ctrl+N yangi oyna",
+            None => t().welcome_hint,
         };
         let color = if self.error.is_some() { rgba(0xff8a7a, 1.0) } else { white(0.5) };
         let hw = p.measure(hint, 12.5).min(w - 32.0);
@@ -142,7 +143,7 @@ impl Welcome {
             return;
         }
         let x = l.rows[0].x;
-        p.text(x + 4.0, l.recent_label_y, "So\u{2018}nggi videolar", 12.5, white(0.5));
+        p.text(x + 4.0, l.recent_label_y, t().recent, 12.5, white(0.5));
         for (i, (r, e)) in l.rows.iter().zip(&self.recent).enumerate() {
             if hover == Hit::Recent(i) {
                 p.rect(*r, 10.0, white(0.08));
@@ -158,7 +159,7 @@ impl Welcome {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let right = match e.resume {
-                Some(t) => format!("{}  dan", format_time(t)),
+                Some(at) => fill(t().resume_from, &[&format_time(at)]),
                 None => String::new(),
             };
             let rw = if right.is_empty() { 0.0 } else { p.measure(&right, 12.0) + 12.0 };

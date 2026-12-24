@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::lang::t;
 use crate::library;
 
 /// What happens when a video ends.
@@ -35,19 +36,19 @@ impl Repeat {
     /// Short name, for the settings panel.
     pub fn label(self) -> &'static str {
         match self {
-            Repeat::Next => "Ketma-ket",
-            Repeat::All => "Hammasi",
-            Repeat::One => "Bittasi",
-            Repeat::Stop => "To\u{2018}xtash",
+            Repeat::Next => t().repeat_next,
+            Repeat::All => t().repeat_all,
+            Repeat::One => t().repeat_one,
+            Repeat::Stop => t().repeat_stop,
         }
     }
 
     pub fn describe(self) -> &'static str {
         match self {
-            Repeat::Next => "Ketma-ket ijro",
-            Repeat::All => "Hammasini takrorlash",
-            Repeat::One => "Bitta videoni takrorlash",
-            Repeat::Stop => "Video tugagach to\u{2018}xtash",
+            Repeat::Next => t().then_next,
+            Repeat::All => t().then_all,
+            Repeat::One => t().then_one,
+            Repeat::Stop => t().then_stop,
         }
     }
 

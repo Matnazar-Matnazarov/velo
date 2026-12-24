@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::lang::{Lang, t};
 use crate::playlist::Repeat;
 
 /// How seeks by keyboard land.
@@ -31,9 +32,9 @@ impl SeekMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            SeekMode::Auto => "Avto",
-            SeekMode::Precise => "Aniq",
-            SeekMode::Fast => "Tez",
+            SeekMode::Auto => t().seek_auto,
+            SeekMode::Precise => t().seek_exact,
+            SeekMode::Fast => t().seek_fast,
         }
     }
 }
@@ -41,8 +42,8 @@ impl SeekMode {
 pub const SHORT_STEPS: [u32; 5] = [3, 5, 10, 15, 30];
 pub const LONG_STEPS: [u32; 5] = [10, 30, 60, 120, 300];
 pub const VOLUME_STEPS: [u32; 3] = [2, 5, 10];
-/// Subtitle size in percent of the normal one, with its name.
-pub const SUB_SIZES: [(u32, &str); 4] = [(75, "Kichik"), (100, "O\u{2018}rta"), (130, "Katta"), (170, "Ulkan")];
+/// Subtitle sizes in percent of the normal one.
+pub const SUB_SIZES: [u32; 4] = [75, 100, 130, 170];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -61,11 +62,13 @@ pub struct Settings {
     pub sub_size: u32,
     /// Dark box behind subtitles instead of an outline.
     pub sub_box: bool,
+    /// Language of the interface; `None` follows the system.
+    pub language: Option<Lang>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false }
+        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false, language: None }
     }
 }
 
@@ -83,7 +86,9 @@ impl Settings {
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut s = Self::default();
+        // A file that does not mention the language is from when there was
+        // only Uzbek: whoever has it is used to that.
+        let mut s = Self { language: Some(Lang::Uz), ..Self::default() };
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -111,6 +116,7 @@ impl Settings {
                         s.repeat = r;
                     }
                 }
+                "language" => s.language = Lang::ALL.into_iter().find(|l| l.key() == v),
                 "shuffle" => s.shuffle = v == "yes",
                 "sub_box" => s.sub_box = v == "yes",
                 "sub_size" => s.sub_size = v.parse().ok().filter(|n| (50..=300).contains(n)).unwrap_or(s.sub_size),
@@ -123,7 +129,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         format!(
             "# velo settings\nseek_short = {}\nseek_long = {}\nseek_mode = {}\nvolume_step = {}\nvolume = {:.2}\n\
-             repeat = {}\nshuffle = {}\nsub_size = {}\nsub_box = {}\n",
+             repeat = {}\nshuffle = {}\nsub_size = {}\nsub_box = {}\nlanguage = {}\n",
             self.seek_short,
             self.seek_long,
             self.seek_mode.key(),
@@ -132,7 +138,8 @@ impl Settings {
             self.repeat.key(),
             if self.shuffle { "yes" } else { "no" },
             self.sub_size,
-            if self.sub_box { "yes" } else { "no" }
+            if self.sub_box { "yes" } else { "no" },
+            self.language.map_or("auto", Lang::key)
         )
     }
 
@@ -160,8 +167,10 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true };
+        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true, language: Some(Lang::Ru) };
         assert_eq!(Settings::parse(&s.to_text()), s);
+        let s = Settings::default();
+        assert_eq!(Settings::parse(&s.to_text()), s, "follows the system");
     }
 
     #[test]
@@ -173,5 +182,6 @@ mod tests {
         assert_eq!(s.repeat, Repeat::Next);
         assert_eq!(s.sub_size, 100);
         assert_eq!(s.seek_long, 15);
+        assert_eq!(s.language, Some(Lang::Uz), "a file from before there was a choice");
     }
 }

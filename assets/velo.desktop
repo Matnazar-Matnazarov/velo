@@ -3,8 +3,10 @@ Type=Application
 Name=Velo
 GenericName=Video Player
 GenericName[uz]=Video pleyer
+GenericName[ru]=Видеоплеер
 Comment=Fast, light video player
 Comment[uz]=Tez va yengil video pleyer
+Comment[ru]=Быстрый и лёгкий видеоплеер
 Exec=velo %F
 Icon=velo
 Terminal=false
@@ -17,4 +19,5 @@ Actions=new-window;
 [Desktop Action new-window]
 Name=New Window
 Name[uz]=Yangi oyna
+Name[ru]=Новое окно
 Exec=velo
