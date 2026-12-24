@@ -13,11 +13,7 @@ fn state_file() -> Option<PathBuf> {
 }
 
 fn state_path(name: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("velo").join(name))
+    Some(crate::desktop::state()?.join("velo").join(name))
 }
 
 fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {

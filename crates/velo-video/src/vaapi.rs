@@ -2,9 +2,8 @@
 //! GPU does the reconstruction).
 //!
 //! Pictures live in surfaces the VA driver allocates itself (desktop Mesa's
-//! GBM cannot allocate NV12) and are copied out with `vaGetImage`, which the
-//! GPU does; the renderer turns NV12 into RGB. (A zero-copy DMA-BUF path is
-//! a later step.)
+//! GBM cannot allocate NV12). The renderer gets them as DMA-BUFs, without a
+//! copy, or else through `vaGetImage`.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -123,30 +122,6 @@ fn new_inner(codec: Codec, display: &Rc<Display>) -> Result<Inner> {
     })
 }
 
-/// Parameter sets and NAL length size from an `hvcC` record.
-fn parse_hvcc(rec: &[u8]) -> Result<(usize, Vec<u8>)> {
-    let bad = || Error::Malformed("hvcC record".into());
-    if rec.len() < 23 {
-        return Err(bad());
-    }
-    let len_size = (rec[21] & 3) as usize + 1;
-    let mut out = Vec::new();
-    let mut i = 23;
-    for _ in 0..rec[22] {
-        i += 1; // array type
-        let n = u16::from_be_bytes([*rec.get(i).ok_or_else(bad)?, *rec.get(i + 1).ok_or_else(bad)?]) as usize;
-        i += 2;
-        for _ in 0..n {
-            let len = u16::from_be_bytes([*rec.get(i).ok_or_else(bad)?, *rec.get(i + 1).ok_or_else(bad)?]) as usize;
-            i += 2;
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(rec.get(i..i + len).ok_or_else(bad)?);
-            i += len;
-        }
-    }
-    Ok((len_size, out))
-}
-
 impl Vaapi {
     pub fn new(stream: &StreamInfo) -> Result<Self> {
         let display = Display::open().ok_or_else(|| Error::Unsupported("no VA-API display".into()))?;
@@ -165,7 +140,7 @@ impl Vaapi {
                 (Some(n), ps)
             }
             Extradata::Hvcc(r) => {
-                let (n, ps) = parse_hvcc(r)?;
+                let (n, ps) = nal::parse_hvcc(r)?;
                 (Some(n), ps)
             }
             _ => (None, Vec::new()),
@@ -203,7 +178,6 @@ impl Vaapi {
         self
     }
 
-    /// Copies decoded pictures out of the GPU buffers.
     /// Hands the surface to the renderer as DMA-BUFs: no pixels are copied.
     fn export(&self, surface: &Surface<()>, pts: i64, w: u32, h: u32, ten_bit: bool) -> Result<VideoFrame> {
         let d = surface

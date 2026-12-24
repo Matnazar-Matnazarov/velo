@@ -41,8 +41,7 @@ impl Lang {
     }
 
     fn of_system() -> Lang {
-        let set = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
-        Self::of_locale(&["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(set).unwrap_or_default())
+        Self::of_locale(&crate::desktop::locale())
     }
 }
 

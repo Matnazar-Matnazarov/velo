@@ -12,3 +12,6 @@ bytemuck = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 pollster = "0.4"
 fontdue = { version = "0.9", default-features = false, features = ["simd"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["dx12"] }

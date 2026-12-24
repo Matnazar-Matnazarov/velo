@@ -511,7 +511,10 @@ mod track_tests {
             let cues: Vec<_> = p.cues.try_iter().filter(|(i, _)| *i == first).map(|(_, c)| c).collect();
             let text: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
             assert_eq!(text, ["Salom dunyo", "Ikkinchi\nqator"], "{name}");
-            assert!((cues[0].start - 500_000).abs() < 2_000 && (cues[0].end - 2_000_000).abs() < 2_000, "{name}");
+            // Older versions of FFmpeg start the pictures and the text of an
+            // MP4 file 23 ms later, as long as AAC takes to begin.
+            let near = |t: Micros, to: Micros| (t - to).abs() < 30_000;
+            assert!(near(cues[0].start, 500_000) && near(cues[0].end, 2_000_000), "{name}: {:?}", cues[0]);
             // Without a sound device there is nothing to switch.
             assert!(p.set_audio(p.info.audio_tracks[1].index).is_err());
             assert!(p.set_audio(99).is_err());
@@ -758,8 +761,8 @@ mod damaged_files {
     }
 
     /// Plays to the end, seeking once on the way.
-    fn play(path: PathBuf) -> Result<(), String> {
-        let Ok(p) = Pipeline::start(path, Mode::Auto, |_| None, || {}) else { return Ok(()) };
+    fn play(path: PathBuf, mode: Mode) -> Result<(), String> {
+        let Ok(p) = Pipeline::start(path, mode, |_| None, || {}) else { return Ok(()) };
         let mut generation = 0;
         let mut frames = 0;
         loop {
@@ -781,22 +784,30 @@ mod damaged_files {
         }
     }
 
+    /// Like `play`, but a decoder that never returns is reported too.
+    fn play_watched(path: PathBuf, mode: Mode) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| play(path, mode));
+            let _ = tx.send(r.unwrap_or_else(|_| Err("panic while opening".into())));
+        });
+        rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| Err("never returned".into()))
+    }
+
     /// Plays damaged copies of one file; what went wrong, if anything.
-    fn try_damaged(name: &str, seeds: u64) -> Vec<String> {
+    fn try_damaged(name: &str, mode: Mode, seeds: u64) -> Vec<String> {
         let Ok(original) = std::fs::read(format!("/var/tmp/velo-fixtures/{name}")) else {
             eprintln!("skip {name}: fixture missing");
             return Vec::new();
         };
-        let dir = std::env::temp_dir().join(format!("velo-damaged-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("velo-damaged-{}-{mode:?}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         let mut bad = Vec::new();
         for seed in 0..seeds {
             std::fs::write(&path, damage(&original, seed)).unwrap();
-            let file = path.clone();
-            let r = std::panic::catch_unwind(|| play(file)).unwrap_or_else(|_| Err("panic while opening".into()));
-            if let Err(e) = r {
-                bad.push(format!("{name} seed {seed}: {e}"));
+            if let Err(e) = play_watched(path.clone(), mode) {
+                bad.push(format!("{name} {mode:?} seed {seed}: {e}"));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -805,16 +816,22 @@ mod damaged_files {
 
     #[test]
     fn never_crash_or_hang() {
-        const FILES: [&str; 9] = [
-            "h264_high.mp4",
-            "h264_high.mkv",
-            "h264_base.mp4",
-            "hevc.mp4",
-            "hevc10.mkv",
-            "vp9.webm",
-            "av1.mkv",
-            "h264.ts",
-            "hevc.m2ts",
+        // The CPU decoders also get their turn on computers with a GPU.
+        const FILES: [(&str, Mode); 14] = [
+            ("h264_high.mp4", Mode::Auto),
+            ("h264_high.mkv", Mode::Auto),
+            ("h264_base.mp4", Mode::Auto),
+            ("hevc.mp4", Mode::Auto),
+            ("hevc10.mkv", Mode::Auto),
+            ("vp9.webm", Mode::Auto),
+            ("av1.mkv", Mode::Auto),
+            ("h264.ts", Mode::Auto),
+            ("hevc.m2ts", Mode::Auto),
+            ("h264_high.mp4", Mode::Cpu),
+            ("h264_high.mkv", Mode::Cpu),
+            ("h264_base.mp4", Mode::Cpu),
+            ("av1.mkv", Mode::Cpu),
+            ("h264.ts", Mode::Cpu),
         ];
         let seeds: u64 = std::env::var("VELO_DAMAGE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
         // A few files at a time: enough to be quick, not so many that a slow
@@ -823,8 +840,8 @@ mod damaged_files {
         let bad: Vec<String> = std::thread::scope(|s| {
             let work = || {
                 let mut bad = Vec::new();
-                while let Some(name) = FILES.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    bad.extend(try_damaged(name, seeds));
+                while let Some((name, mode)) = FILES.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    bad.extend(try_damaged(name, *mode, seeds));
                 }
                 bad
             };

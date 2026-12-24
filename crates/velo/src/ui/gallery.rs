@@ -3,6 +3,9 @@
 //! ```sh
 //! VELO_UI_SHOTS=/tmp/ui cargo test --release -p velo gallery -- --ignored
 //! ```
+//!
+//! `VELO_UI_LANG=en` chooses the language, and `VELO_UI_BACKDROP=frame.png`
+//! (8-bit RGB, 1475x830) puts a real picture behind the controls.
 
 use super::*;
 use crate::lang::{self, Lang, t};
@@ -10,8 +13,33 @@ use velo_render::ui::{Icon, TILE};
 
 const MIN: Micros = 60_000_000;
 
-/// Something like a film: bright, dark and colourful parts.
+/// Size and RGBA pixels.
+type Pixels = ((u32, u32), Vec<u8>);
+
+/// The picture to lay behind the controls, as large as it is.
+fn film() -> Option<&'static Pixels> {
+    static FILM: std::sync::OnceLock<Option<Pixels>> = std::sync::OnceLock::new();
+    FILM.get_or_init(read_film).as_ref()
+}
+
+fn read_film() -> Option<Pixels> {
+    let path = std::env::var_os("VELO_UI_BACKDROP")?;
+    let mut r = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap())).read_info().unwrap();
+    let mut rgb = vec![0; r.output_buffer_size().unwrap()];
+    let info = r.next_frame(&mut rgb).unwrap();
+    let rgba = rgb.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+    Some(((info.width, info.height), rgba))
+}
+
+/// [`film`] at another size, or a drawn one without it.
 fn backdrop((w, h): (u32, u32)) -> Vec<u8> {
+    let Some(&((fw, fh), ref rgba)) = film() else { return drawn((w, h)) };
+    let at = |x: u32, y: u32| ((y * fh / h * fw + x * fw / w) * 4) as usize;
+    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| rgba[at(x, y)..][..4].to_vec()).collect()
+}
+
+/// Something like a film: bright, dark and colourful parts.
+fn drawn((w, h): (u32, u32)) -> Vec<u8> {
     let mut v = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -34,8 +62,14 @@ fn save(name: &str, p: &mut Painter, (w, h): (f32, f32)) {
     let dir = std::path::PathBuf::from(std::env::var_os("VELO_UI_SHOTS").expect("VELO_UI_SHOTS=folder"));
     std::fs::create_dir_all(&dir).unwrap();
     let size = ((w * p.scale) as u32, (h * p.scale) as u32);
-    let Some(s) = velo_render::draw_offscreen(p, size) else { return eprintln!("skip: no GPU") };
-    let mut e = png::Encoder::new(std::fs::File::create(dir.join(format!("{name}.png"))).unwrap(), s.width, s.height);
+    match velo_render::draw_offscreen(p, size) {
+        Some(s) => write(&dir.join(format!("{name}.png")), &s),
+        None => eprintln!("skip: no GPU"),
+    }
+}
+
+fn write(path: &std::path::Path, s: &velo_render::Shot) {
+    let mut e = png::Encoder::new(std::fs::File::create(path).unwrap(), s.width, s.height);
     e.set_color(png::ColorType::Rgb);
     e.write_header().unwrap().write_image_data(&s.rgb).unwrap();
 }
@@ -43,13 +77,16 @@ fn save(name: &str, p: &mut Painter, (w, h): (f32, f32)) {
 /// Draws the controls over the backdrop after `set` has arranged them.
 fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
     let names: Vec<String> =
-        (1..=40).map(|i| format!("Kosmosga sayohat {i:02} qism - Uzoq yulduzlar sari 1080p.mkv")).collect();
-    let chapters = [0, 14, 33, 61].map(|m| Chapter { start: m * MIN, title: format!("Bob {m}") });
-    let mut p = Painter::new();
-    p.scale = 1.25;
-    p.set_preview((512, 288), backdrop((512, 288)));
-    p.set_tile(0, backdrop(TILE));
-    p.preview(Rect::new(0.0, 0.0, size.0, size.1), 0.0, 1.0);
+        (1..=40).map(|i| format!("Journey into space {i:02} - Towards the far stars 1080p.mkv")).collect();
+    let chapters = [0, 14, 33, 61].map(|m| Chapter { start: m * MIN, title: format!("Chapter {m}") });
+    let painter = || {
+        let mut p = Painter::new();
+        p.scale = 1.25;
+        p.set_preview((512, 288), backdrop((512, 288)));
+        p.set_tile(0, backdrop(TILE));
+        p
+    };
+    let whole = Rect::new(0.0, 0.0, size.0, size.1);
     let mut o = Osd::new();
     let mut v = View {
         size,
@@ -77,8 +114,29 @@ fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
             size: Some((1920, 1080)),
         })
         .collect();
-    o.paint(&mut p, &v);
-    save(name, &mut p, size);
+    let Some(&((w, h), ref film)) = film().filter(|(s, _)| *s == ((size.0 * 1.25) as u32, (size.1 * 1.25) as u32)) else {
+        let mut p = painter();
+        p.preview(whole, 0.0, 1.0);
+        o.paint(&mut p, &v);
+        return save(name, &mut p, size);
+    };
+    // Pictures for the drawing are small, so a sharp film is put behind it
+    // afterwards: what differs between black and white below is see-through.
+    let mut over = |behind| {
+        let mut p = painter();
+        p.rect(whole, 0.0, behind);
+        o.paint(&mut p, &v);
+        velo_render::draw_offscreen(&mut p, (w, h))
+    };
+    let (Some(mut dark), Some(light)) = (over([0.0, 0.0, 0.0, 1.0]), over(white(1.0))) else { return eprintln!("skip: no GPU") };
+    let behind = film.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]);
+    for ((d, l), f) in dark.rgb.iter_mut().zip(&light.rgb).zip(behind) {
+        let through = l.saturating_sub(*d) as u32;
+        *d = (*d as u32 + through * f as u32 / 255).min(255) as u8;
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os("VELO_UI_SHOTS").expect("VELO_UI_SHOTS=folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir.join(format!("{name}.png")), &dark);
 }
 
 fn over(o: &mut Osd, r: Rect) {
@@ -88,10 +146,11 @@ fn over(o: &mut Osd, r: Rect) {
 #[test]
 #[ignore = "writes pictures to look at"]
 fn gallery() {
-    lang::set(Some(Lang::Uz));
+    let chosen = std::env::var("VELO_UI_LANG").unwrap_or_default();
+    lang::set(Lang::ALL.into_iter().find(|l| l.key() == chosen).or(Some(Lang::Uz)));
     let hd = (1180.0, 664.0);
     shot("bar", hd, |o, v| {
-        v.caption = Some("Salom! Bu subtitr matni.");
+        v.caption = Some("This land is full of dragons.");
         over(o, layout(hd, true).seek);
         v.peek = Some((0, 16.0 / 9.0));
     });
@@ -169,7 +228,7 @@ fn gallery() {
         p.set_tile(0, backdrop(TILE));
         let recent = (0..n)
             .map(|i| welcome::Entry {
-                path: format!("/home/men/Videos/Kosmosga sayohat {i} qism.mkv").into(),
+                path: format!("/home/me/Videos/Journey into space {i}.mkv").into(),
                 resume: (i % 2 == 0).then_some((i + 1) * 9 * MIN),
             })
             .collect();

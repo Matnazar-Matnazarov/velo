@@ -2,6 +2,8 @@
 //! that points at one is still alive. Separate from `gpu.rs` because
 //! `ZERO_COPY` is process-wide.
 
+#![cfg(target_os = "linux")]
+
 use std::collections::{HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;

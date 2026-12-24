@@ -216,8 +216,8 @@ mod tests {
             vec![(Setting::SeekShort, 5), (Setting::AudioTrack, 7), (Setting::Contrast, 0), (Setting::SeekMode, 3)];
         let l = o.settings_layout();
         for (r, (id, n)) in o.rows.clone().into_iter().enumerate() {
-            for i in 0..n {
-                let (x, y) = l.rows[r][i].center();
+            for (i, choice) in l.rows[r].iter().enumerate().take(n) {
+                let (x, y) = choice.center();
                 assert_eq!(o.hit(x, y), Hit::Choice(id, i as u8));
             }
         }

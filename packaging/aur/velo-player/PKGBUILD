@@ -1,0 +1,42 @@
+# Maintainer: Matnazar Matnazarov <https://github.com/Matnazar-Matnazarov>
+pkgname=velo-player
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast, light video player in Rust, without FFmpeg"
+arch=(x86_64)
+url="https://github.com/Matnazar-Matnazarov/velo"
+license=(MIT)
+depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libva libxkbcommon vulkan-icd-loader wayland)
+makedepends=(cargo clang mesa nasm)
+optdepends=(
+  'intel-media-driver: decoding on Intel graphics'
+  'libva-mesa-driver: decoding on AMD graphics'
+  'wl-clipboard: copying pictures on Wayland'
+  'xclip: copying pictures on X11'
+)
+# The program is called velo, like that of the e-mail client.
+conflicts=(velo)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=(SKIP)
+options=(!lto !debug)
+
+prepare() {
+  cd "velo-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "velo-$pkgver"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p velo
+}
+
+package() {
+  cd "velo-$pkgver"
+  install -Dm755 target/release/velo "$pkgdir/usr/bin/velo"
+  install -Dm644 assets/velo.desktop "$pkgdir/usr/share/applications/velo.desktop"
+  install -Dm644 assets/velo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/velo.svg"
+  install -Dm644 assets/velo.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.matnazar_matnazarov.velo.metainfo.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

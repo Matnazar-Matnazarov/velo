@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Matnazar-Matnazarov/velo"
-rust-version = "1.90"
+rust-version = "1.92"
 
 [workspace.dependencies]
 velo-core = { path = "crates/velo-core" }
@@ -15,6 +15,7 @@ velo-demux = { path = "crates/velo-demux" }
 velo-audio = { path = "crates/velo-audio" }
 thiserror = "2"
 log = "0.4"
+windows = "0.62"
 
 # cros-libva 0.0.12 does not build against libva >= 2.23 headers; see vendor/README.md.
 [patch.crates-io]
@@ -24,6 +25,6 @@ cros-codecs = { path = "vendor/cros-codecs" }
 # Smaller and faster: the decoders cross many crate boundaries. Panics still
 # unwind, which the decode thread relies on to report a crash.
 [profile.release]
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true

@@ -164,10 +164,17 @@ pub enum ColorSpace {
 /// copying pixels to the CPU. Cleared again if an import ever fails.
 pub static ZERO_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What a DMA-BUF is known by. Other systems have none, so there no
+/// [`DmaBufPlane`] can ever be made.
+#[cfg(unix)]
+pub type DmaBufFd = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+pub type DmaBufFd = std::convert::Infallible;
+
 /// One plane of a picture in GPU memory, shared as a Linux DMA-BUF.
 #[derive(Debug)]
 pub struct DmaBufPlane {
-    pub fd: std::os::fd::OwnedFd,
+    pub fd: DmaBufFd,
     pub offset: u64,
     pub pitch: u64,
     /// DRM format modifier (memory tiling).

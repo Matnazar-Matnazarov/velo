@@ -1,99 +1,204 @@
+<div align="center">
+
+<img src="assets/velo.svg" width="96" alt="">
+
 # Velo
 
-A video player for Linux in pure Rust: GPU decode (VA-API, zero-copy into
-Vulkan) when the hardware can, pure-Rust CPU decoders when it cannot,
-GPU-rendered UI. No FFmpeg, no GTK/Qt.
+**A fast, light video player for Linux and Windows, written in Rust.**<br>
+No FFmpeg, no GTK, no Qt.
 
-- H.264, HEVC (8/10-bit), VP8, VP9 on the GPU; H.264 and AV1 (rav1d) on the CPU
-- MP4, MOV, MKV, WebM and MPEG transport streams (`.ts`, `.m2ts`)
-- AAC, Opus, Vorbis, FLAC, MP3, MP2; sound card is the master clock
-- Volume up to 200 % (keys and wheel) without crackling
-- A picture of the place under the pointer on the seek bar
-- Playback speed 0.25x-3x with pitch kept, SRT/WebVTT subtitles
-- Folder playlist with repeat (off, all, one, stop at the end) and shuffle; the
-  list shows a picture, the length and the size of every video, and plays a
-  short silent piece of the one under the pointer. Files that cannot be played
-  are passed over
-- A-B range: marks on the seek bar that can be dragged, with the frames between
-  them shown above it
-- Everything within reach: playback in the middle of the control bar, volume on
-  the left, tools on the right, and a menu under the right mouse button
-- Start screen with the recent videos: picture, length and how far you were
-- Light: skips the graphics drivers of cards you do not have, sends pictures to
-  the GPU only while the window is drawn, and reads the index of long MP4 files
-  without spreading it out in memory
-- Interface in Uzbek, Russian and English (settings, last tab)
-- Frame stepping, chapters, saving the current picture (camera button:
-  PNG in `Pictures/Velo` and on the clipboard)
-- Audio track choice; subtitles from files or inside MKV/MP4, with delay and size
-- Aspect ratio, zoom, rotation (phone videos turn by themselves), brightness,
-  contrast, saturation
-- Resume where you left off
-- Keeps the screen on while playing, and only then
-- Several windows at once (each its own process), MPRIS (media keys, playerctl)
+[![check](https://github.com/Matnazar-Matnazarov/velo/actions/workflows/check.yml/badge.svg)](https://github.com/Matnazar-Matnazarov/velo/actions/workflows/check.yml)
+[![release](https://img.shields.io/github/v/release/Matnazar-Matnazarov/velo)](https://github.com/Matnazar-Matnazarov/velo/releases/latest)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-See [the design](docs/design/2026-12-21-velo-design.md).
+[Install](#install) · [Features](#features) · [Keys](#keys) · [How it works](#how-it-works) · [Contributing](CONTRIBUTING.md)
+
+<img src="docs/images/player.png" alt="Velo playing a film, with its controls at the bottom">
+
+</div>
+
+## Why Velo
+
+- **Light.** About a quarter of the memory of VLC or mpv for the same film.
+- **No broken pictures.** After a seek or in a damaged file, Velo waits for the
+  next clean picture instead of showing grey and green blocks.
+- **Straight from the graphics card.** On Linux a decoded picture is shown from
+  the memory it was decoded into, without a copy.
+- **Everything within reach.** Playback in the middle, volume on the left, tools
+  on the right, and the rest under the right mouse button.
+
+The same 1080p H.264 film, playing in a visible window:
+
+| | Memory | CPU (of one core) |
+| --- | ---: | ---: |
+| **Velo 0.1.0** | **47 MB** | **8–9 %** |
+| mpv 0.42.0, `--hwdec=auto` | 196 MB | 11–12 % |
+| VLC 3.0.24 | 202 MB | 13 % ¹ |
+
+<sub>One computer: Arch Linux, niri (Wayland), Intel UHD Graphics, VA-API. Memory is the proportional set size (PSS), CPU the mean of 10 seconds. ¹ VLC ran in a larger window (1600×1003 instead of 1280×720), so its CPU time is not quite comparable. Other hardware will give other numbers.</sub>
 
 ## Install
 
+### Arch Linux
+
 ```sh
-./scripts/install.sh   # ~/.local/bin/velo, desktop entry and icon; no root
+git clone --depth 1 https://github.com/Matnazar-Matnazarov/velo
+cd velo/packaging/aur/velo-player-bin   # ready-made; velo-player builds it on your computer
+makepkg -si
 ```
+
+It is not in the AUR yet, so `yay` does not find it.
+
+### Debian, Ubuntu, Fedora, openSUSE
+
+Take the `.deb` or `.rpm` from the [latest release](https://github.com/Matnazar-Matnazarov/velo/releases/latest):
+
+```sh
+sudo apt install ./velo-player_*_amd64.deb   # Debian 12, Ubuntu 24.04 and newer
+sudo dnf install ./velo-player-*.x86_64.rpm  # Fedora
+```
+
+There is also a `.tar.gz` for everything else with glibc 2.36 or newer. It needs
+`libva` and `alsa-lib`.
+
+### Windows 10 and 11
+
+Run `velo-…-setup.exe` from the [latest release](https://github.com/Matnazar-Matnazarov/velo/releases/latest),
+or unpack the `.zip`. No administrator rights are needed. The program is not
+signed, so SmartScreen may ask first: *More info*, *Run anyway*.
+
+HEVC and VP9 need Microsoft's *HEVC Video Extensions* and *VP9 Video Extensions*
+from the Store, which many computers already have.
+
+### From source
+
+Needs Rust 1.92 or newer and `nasm`; on Linux also `clang`, `libva`, `libgbm` and `alsa-lib` with their headers
+([the packages](CONTRIBUTING.md#building)).
+
+```sh
+git clone https://github.com/Matnazar-Matnazarov/velo
+cd velo
+./scripts/install.sh        # Linux: into ~/.local, without root
+cargo build --release       # or only build it
+```
+
+## Features
+
+| | |
+| --- | --- |
+| <img src="docs/images/list.webp" alt="The list of videos"> | **Playlist of the folder**<br>Every video with a picture, its length and size. The one under the pointer plays a short silent piece. Repeat and shuffle are at the top. |
+| <img src="docs/images/settings-picture.webp" alt="Settings of the picture"> | **Picture and sound**<br>Aspect, zoom, rotation, brightness, contrast and saturation. Volume up to 200 % without crackling. Speed from 0.25× to 3× with the pitch kept. |
+| <img src="docs/images/menu.webp" alt="The menu"> | **A menu that knows the keys**<br>Everything is under the right mouse button, with its key next to it. |
+| <img src="docs/images/welcome.webp" alt="The start screen"> | **Start screen**<br>Recent videos and how far you were in each. |
+
+Also:
+
+- pictures over the seek bar, chapters, stepping by single frames
+- audio and subtitle tracks, SRT and WebVTT files, subtitle delay and size
+- A-B repeat with marks you can drag and the frames between them
+- the current picture as PNG and on the clipboard
+- media keys: MPRIS on Linux, the media overlay on Windows
+- the interface in English, Uzbek and Russian
+
+### What it plays
+
+| | Linux | Windows |
+| --- | --- | --- |
+| H.264 | GPU, CPU | GPU, CPU |
+| HEVC, 8 and 10 bit | GPU | GPU, with the extension |
+| VP9 | GPU | GPU, with the extension |
+| VP8 | GPU | where Windows has a decoder |
+| AV1 | CPU | GPU with the extension, CPU |
+
+**Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`).<br>
+**Audio:** AAC, Opus, Vorbis, FLAC, MP3, MP2.
+
+Not there yet: ASS styling, AC-3, DTS and PCM sound, network streams, HDR tone mapping.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| Space, K, click | play / pause |
-| Right click, Menu key | menu (↑ / ↓ and Enter work in it) |
-| ← / → | seek short step (settings: 3-30 s) |
-| Shift+← / →, J / L | seek long step (10 s-5 min) |
-| ↑ / ↓, wheel | volume |
-| M | mute |
-| [ / ] , \ | slower / faster, normal speed |
-| 0-9, Home | jump to 0-90 %, start |
-| N / P, PageDown / PageUp | next / previous video in the folder |
-| R | repeat: next in folder, all, one, stop at the end |
-| X | shuffle |
-| Tab | list of videos |
-| B, A-B button | A-B range: set start, set end, clear. Drag the marks to change it, click its frames to go there. B counts as the end of the video: "repeat one" loops the range, other modes go on to the next video and drop it |
-| , / . | previous / next frame |
-| Ctrl+← / → | previous / next chapter |
-| A | next audio track |
-| V, Shift+V | subtitles on / off, next subtitle track |
-| G / H | subtitles earlier / later |
-| Z | aspect: original, fill, stretch, 16:9, 4:3 |
-| Ctrl+wheel, Ctrl+Plus / Minus / 0 | zoom (drag to move the picture) |
-| T | rotate 90° |
-| C | save the current picture and copy it |
-| I | technical details |
-| F1, ? | all keys |
-| S | settings |
-| F, double click | fullscreen (double click on the title: maximize) |
+| <kbd>Space</kbd>, <kbd>K</kbd>, click | play / pause |
+| <kbd>←</kbd> / <kbd>→</kbd> | seek a short step (3–30 s, in the settings) |
+| <kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd>, <kbd>J</kbd> / <kbd>L</kbd> | seek a long step (10 s – 5 min) |
+| <kbd>↑</kbd> / <kbd>↓</kbd>, wheel | volume |
+| <kbd>F</kbd>, double click | fullscreen |
+| <kbd>N</kbd> / <kbd>P</kbd> | next / previous video in the folder |
+| <kbd>Tab</kbd> | list of videos |
+| <kbd>V</kbd> | subtitles on / off |
+| Right click, <kbd>Menu</kbd> | menu |
+| <kbd>F1</kbd>, <kbd>?</kbd> | all keys |
+
+<details>
+<summary>All keys</summary>
+
+| Key | Action |
+| --- | --- |
+| <kbd>M</kbd> | mute |
+| <kbd>[</kbd> / <kbd>]</kbd>, <kbd>\</kbd> | slower / faster, normal speed |
+| <kbd>0</kbd>–<kbd>9</kbd>, <kbd>Home</kbd> | jump to 0–90 %, start |
+| <kbd>PageDown</kbd> / <kbd>PageUp</kbd> | next / previous video |
+| <kbd>R</kbd> | repeat: next in folder, all, one, stop at the end |
+| <kbd>X</kbd> | shuffle |
+| <kbd>B</kbd> | A-B range: set start, set end, clear. B counts as the end of the video: "repeat one" loops the range |
+| <kbd>,</kbd> / <kbd>.</kbd> | previous / next frame |
+| <kbd>Ctrl</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | previous / next chapter |
+| <kbd>A</kbd> | next audio track |
+| <kbd>Shift</kbd>+<kbd>V</kbd> | next subtitle track |
+| <kbd>G</kbd> / <kbd>H</kbd> | subtitles earlier / later |
+| <kbd>Z</kbd> | aspect: original, fill, stretch, 16:9, 4:3 |
+| <kbd>Ctrl</kbd>+wheel, <kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | zoom (drag to move the picture) |
+| <kbd>T</kbd> | rotate by 90° |
+| <kbd>C</kbd> | save the current picture and copy it |
+| <kbd>I</kbd> | technical details |
+| <kbd>S</kbd> | settings |
 | Click on the length | show the time left instead |
-| Ctrl+O | open (Ctrl+Shift+O: in new windows) |
-| Ctrl+N | new window |
-| Q, Ctrl+W, Esc | quit |
+| Double click on the title | maximize |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> | open (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>: in new windows) |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> | new window |
+| <kbd>Q</kbd>, <kbd>Ctrl</kbd>+<kbd>W</kbd>, <kbd>Esc</kbd> | quit |
 
-## Build and test
+</details>
 
-Building needs `nasm`: the AV1 decoder (rav1d) uses hand-written assembly,
-without which it is several times slower.
+## How it works
 
-```sh
-cargo build --release
-./scripts/check.sh   # lints and tests, before a merge
+```mermaid
+flowchart LR
+    file[(File)] --> demux[velo-demux<br>MP4, MKV, TS]
+    demux --> video[velo-video<br>VA-API, Media Foundation,<br>rav1d, rusty_h264]
+    demux --> audio[velo-audio<br>symphonia, cpal]
+    video --> render[velo-render<br>wgpu: Vulkan, Direct3D 12]
+    audio -- master clock --> app[velo<br>window, interface, timing]
+    render --> app
 ```
 
-Tests use short clips made by `scripts/make-fixtures.sh` (needs ffmpeg, test-time only).
+The sound card is the clock that pictures follow. The interface is drawn on the
+graphics card together with the video, only when something changes: a paused
+player uses no processor time. Files are read with Rust parsers and tested
+against hundreds of damaged ones.
 
-Longer checks:
+| Crate | |
+| --- | --- |
+| [`velo`](crates/velo) | the window, the interface, playback and what the desktop offers |
+| [`velo-render`](crates/velo-render) | pictures and interface on the graphics card |
+| [`velo-video`](crates/velo-video) | video decoders and the choice between them |
+| [`velo-audio`](crates/velo-audio) | audio decoders, output, speed without a change of pitch |
+| [`velo-demux`](crates/velo-demux) | containers |
+| [`velo-core`](crates/velo-core) | the types they share |
 
-```sh
-# pictures of the interface in many states, to look at without opening a window
-VELO_UI_SHOTS=/tmp/ui cargo test --release -p velo gallery -- --ignored
-# every video in a folder: start, seek around, play to the end
-VELO_CHECK_DIR=~/Videos cargo test --release -p velo check_library -- --ignored --nocapture
-# more damaged-file cases (default 30 per format)
-VELO_DAMAGE_SEEDS=100 cargo test --release -p velo never_crash_or_hang
-```
+The [design document](docs/design/2026-12-21-velo-design.md) tells why it is built this way.
+
+## Contributing
+
+Bug reports, translations and code are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+A new language is one column in [`lang.rs`](crates/velo/src/lang.rs).
+
+## License
+
+[MIT](LICENSE). The interface uses the [Inter](https://rsms.me/inter/) typeface
+(OFL 1.1); `vendor/` holds ChromiumOS code (BSD 3-Clause). Releases come with the
+licenses of every part.
+
+The film in the pictures is [*Sintel*](https://durian.blender.org), © Blender Foundation,
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), cropped.

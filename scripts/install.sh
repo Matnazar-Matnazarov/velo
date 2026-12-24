@@ -10,7 +10,5 @@ install -Dm755 "$target/release/velo" "$HOME/.local/bin/velo"
 install -Dm644 assets/velo.desktop "$HOME/.local/share/applications/velo.desktop"
 install -Dm644 assets/velo.svg "$HOME/.local/share/icons/hicolor/scalable/apps/velo.svg"
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
-# Leftovers from when the player was called kino.
-rm -f "$HOME/.local/bin/kino" "$HOME/.local/share/applications/kino.desktop"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 echo "installed: $HOME/.local/bin/velo"

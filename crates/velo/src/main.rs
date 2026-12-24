@@ -1,14 +1,15 @@
 //! velo — a pure-Rust video player.
 
+// No console window next to the player on Windows; see `desktop::prepare`.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod clock;
-mod inhibit;
+mod desktop;
 mod lang;
 mod library;
-mod mpris;
 mod pipeline;
 mod playlist;
-mod portal;
 mod scale;
 mod settings;
 mod shot;
@@ -68,6 +69,7 @@ fn bench(path: PathBuf, mode: velo_video::Mode, seconds: f64) {
 }
 
 fn main() {
+    desktop::prepare();
     if let Some((name, value)) = velo_render::loader_setting() {
         // SAFETY: nothing else runs yet that could read the environment.
         unsafe { std::env::set_var(name, value) };
@@ -85,6 +87,10 @@ fn main() {
             Some("--cpu") => mode = velo_video::Mode::Cpu,
             Some("--gpu") => mode = velo_video::Mode::Gpu,
             Some("-h" | "--help") => usage(),
+            Some("-V" | "--version") => {
+                println!("velo {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             _ => paths.push(PathBuf::from(a)),
         }
     }
