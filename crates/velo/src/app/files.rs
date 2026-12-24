@@ -1,0 +1,298 @@
+use super::*;
+
+impl Player {
+    /// Starts playing `path` in the existing window (or before it exists).
+    /// The previous file's position is remembered first.
+    pub(super) fn start_file(&mut self, path: PathBuf) -> Result<(), String> {
+        self.remember_position();
+        // Stop the old decoder and sound before opening the new ones.
+        self.pipeline = None;
+        let muted = self.clock.muted();
+        let volume = if self.window.is_some() { self.clock.volume() } else { self.settings.volume };
+        let speed = self.clock.speed();
+        self.clock = Clock::new();
+        self.clock.set_speed(speed);
+
+        let (proxy, hungry) = (self.proxy.clone(), self.hungry.clone());
+        hungry.store(true, Ordering::SeqCst);
+        let mut audio_out = None;
+        let open_audio = |a: &velo_core::StreamInfo| match velo_audio::AudioOutput::open(a.sample_rate) {
+            Ok(o) => {
+                let sink = o.sink();
+                audio_out = Some(o);
+                Some(sink)
+            }
+            Err(e) => {
+                log::warn!("no sound: {e}");
+                None
+            }
+        };
+        let pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
+            if hungry.swap(false, Ordering::SeqCst) {
+                let _ = proxy.send_event(Wake::Frames);
+            }
+        })?;
+        if let Some(o) = audio_out {
+            self.clock.attach_audio(o);
+        }
+        self.clock.set_volume(volume);
+        if muted {
+            self.clock.toggle_mute();
+        }
+
+        self.path = path;
+        self.generation = 0;
+        self.next = None;
+        self.seek_target = None;
+        self.started = false;
+        self.ended = false;
+        self.shown_pts = 0;
+        self.seek_cost = None;
+        self.seek_started = None;
+        self.rapid_seek = false;
+        self.broken = None;
+        self.loop_ab = None;
+        self.osd.marking = None;
+        self.range_done = false;
+        self.frame_time = DEFAULT_FRAME;
+        self.last_pts = None;
+        self.finish_at = None;
+        self.stepping = false;
+        self.stepped = false;
+        self.meter = Meter::new();
+        self.saved_at = Instant::now();
+        self.decoder = pipeline.info.decoder;
+        self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
+        self.subs.open(&self.path, &pipeline.info.subtitle_tracks);
+        // Shape and tone carry over to the next file; the rest is per video.
+        self.file_quarters = (pipeline.info.video.rotation / 90) as u8;
+        self.view = velo_render::View {
+            aspect: self.view.aspect,
+            tone: self.view.tone,
+            quarters: self.file_quarters,
+            pixel_aspect: pipeline.info.video.pixel_aspect,
+            ..Default::default()
+        };
+        self.playlist.open(&self.path);
+        let file_name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.names = self.playlist.items().iter().map(file_name).collect();
+
+        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let v = &pipeline.info.video;
+        let engine = if pipeline.info.decoder.contains("vaapi") { "GPU" } else { "CPU" };
+        let mut sub = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
+        if let (Some(i), n) = (self.playlist.at(), self.playlist.len())
+            && n > 1
+        {
+            sub.push_str(&format!("  \u{00b7}  {} / {n}", i + 1));
+        }
+        self.subtitle = sub;
+        self.title = name.clone();
+        self.url = std::fs::canonicalize(&self.path).map(|p| format!("file://{}", p.display())).unwrap_or_default();
+        if let Some(w) = &self.window {
+            w.set_title(&format!("{name} \u{2014} velo"));
+        }
+        self.pipeline = Some(pipeline);
+        self.welcome = None;
+        self.recent.touch(&self.path);
+        if self.window.is_some() {
+            self.resume_position();
+            self.publish(true);
+        }
+        Ok(())
+    }
+
+    /// Opens `path` here; on failure shows the start screen with the reason.
+    pub(super) fn open_here(&mut self, path: PathBuf) {
+        self.remember_position();
+        self.advancing = None;
+        self.failures = 0;
+        if let Err(e) = self.start_file(path.clone()) {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            log::warn!("{}: {e}", path.display());
+            self.show_welcome(Some(fill(t().cannot_open, &[&name, &e])));
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn show_welcome(&mut self, error: Option<String>) {
+        self.pipeline = None;
+        self.osd.close_panels();
+        if let Some(r) = &mut self.renderer {
+            r.forget_video();
+        }
+        self.title.clear();
+        self.subtitle.clear();
+        let recent = self
+            .recent
+            .existing(welcome::MAX)
+            .into_iter()
+            .map(|path| welcome::Entry { resume: self.positions.get(&path), path })
+            .collect();
+        self.welcome = Some(welcome::Welcome { recent, error, ..Default::default() });
+        if let Some(w) = &self.window {
+            w.set_title("Velo");
+            w.set_cursor_visible(true);
+        }
+    }
+
+    /// Shows the system file chooser; the answer arrives as `Wake::Opened`.
+    pub(super) fn pick_files(&mut self, new_windows: bool) {
+        if let Some(w) = &mut self.welcome {
+            if w.picking {
+                return;
+            }
+            w.picking = true;
+        }
+        let proxy = self.proxy.clone();
+        portal::pick_videos(move |files| drop(proxy.send_event(Wake::Opened(files, new_windows))));
+    }
+
+    pub(super) fn on_opened(&mut self, files: Vec<PathBuf>, new_windows: bool) {
+        if let Some(w) = &mut self.welcome {
+            w.picking = false;
+        }
+        let (subs, videos): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|p| subs::is_subtitle(p));
+        if let Some(sub) = subs.first()
+            && self.pipeline.is_some()
+        {
+            self.load_subtitles(sub);
+        }
+        let mut videos = videos.into_iter();
+        let here = if new_windows && self.pipeline.is_some() { None } else { videos.next() };
+        for extra in videos {
+            spawn_window(Some(&extra));
+        }
+        if let Some(p) = here {
+            self.open_here(p);
+        }
+    }
+
+    pub(super) fn load_subtitles(&mut self, path: &std::path::Path) {
+        let text = match self.subs.load(path) {
+            Some(name) => fill(t().subtitle, &[&name]),
+            None => t().subtitle_unreadable.into(),
+        };
+        self.osd.flash(Flash::Text(text));
+    }
+
+    pub(super) fn remember_position(&mut self) {
+        if self.pipeline.is_some() && self.started {
+            let d = self.duration();
+            let pos = if self.ended { d.unwrap_or(0) } else { self.shown_pts };
+            self.positions.set(&self.path.clone(), pos, d);
+            self.positions.save();
+        }
+    }
+
+    pub(super) fn resume_position(&mut self) {
+        if let Some(at) = self.positions.get(&self.path) {
+            self.seek_to(at);
+            self.osd.flash(Flash::Text(fill(t().resuming, &[&ui::format_time(at)])));
+            self.osd.poke();
+        }
+    }
+
+    /// Plays the next (`1`) or previous (`-1`) video, passing over files that
+    /// cannot be opened. Past the last one it wraps when `wrap` is set.
+    pub(super) fn advance(&mut self, dir: isize, wrap: bool) -> bool {
+        self.remember_position();
+        while self.failures < self.playlist.len().max(1) {
+            let Some(path) = self.playlist.neighbour(dir, wrap) else {
+                if self.pipeline.is_some() {
+                    self.osd.flash(Flash::Text(if dir > 0 { t().last_video } else { t().first_video }.into()));
+                    return false;
+                }
+                break;
+            };
+            // Move even if it fails, so the next try is the one after it.
+            self.playlist.open(&path);
+            self.advancing = Some((dir, wrap));
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match self.start_file(path) {
+                Ok(()) => return true,
+                Err(e) => {
+                    log::warn!("{name}: {e}");
+                    self.failures += 1;
+                    self.failure = Some(fill(t().cannot_open, &[&name, &e]));
+                }
+            }
+        }
+        let why = self.failure.take();
+        self.show_welcome(why);
+        false
+    }
+
+    pub(super) fn step_playlist(&mut self, dir: isize) -> bool {
+        self.failures = 0;
+        let moved = self.advance(dir, self.settings.repeat == Repeat::All);
+        if moved && self.seek_target.is_none() {
+            // Unless resuming already says something.
+            self.osd.flash(Flash::Text(self.title.clone()));
+        }
+        self.osd.poke();
+        moved
+    }
+
+    /// The video has finished, or playback has reached B: the end of an A-B
+    /// range counts as the end of the video, so the repeat mode decides what
+    /// follows. Going on to another video drops the range.
+    pub(super) fn on_end(&mut self) {
+        match self.playlist.after_end(self.settings.repeat) {
+            After::Replay => self.seek_to(self.range_start()),
+            After::Play(_) => {
+                self.advance(1, self.settings.repeat == Repeat::All);
+            }
+            After::Stop => self.osd.poke(),
+        }
+    }
+
+    /// The file opened but not one picture could be decoded.
+    pub(super) fn on_broken(&mut self, e: String) {
+        let why = fill(t().cannot_open, &[&self.title, &e]);
+        self.failures += 1;
+        match self.advancing {
+            Some((dir, wrap)) => {
+                self.failure = Some(why);
+                self.pipeline = None;
+                self.advance(dir, wrap);
+            }
+            None => self.show_welcome(Some(why)),
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn set_repeat(&mut self, r: Repeat) {
+        self.settings.repeat = r;
+        self.settings.save();
+        self.osd.flash(Flash::Text(r.describe().into()));
+        self.osd.poke();
+    }
+
+    pub(super) fn set_shuffle(&mut self, on: bool) {
+        self.settings.shuffle = on;
+        self.settings.save();
+        self.playlist.set_shuffle(on);
+        self.osd.flash(Flash::Text(if on { t().shuffle_on } else { t().shuffle_off }.into()));
+        self.osd.poke();
+    }
+}
+
+/// Starts another Velo window (a separate process, so windows never stall
+/// each other), optionally opening `file`.
+pub fn spawn_window(file: Option<&std::path::Path>) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("velo"));
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(f) = file {
+        cmd.arg(f);
+    }
+    if let Err(e) = cmd.stdin(std::process::Stdio::null()).spawn() {
+        log::warn!("new window: {e}");
+    }
+}

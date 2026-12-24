@@ -115,7 +115,6 @@ texts! {
     aspect: "Nisbat: {}", "Формат: {}", "Aspect: {}";
     turned: "Burish {}°", "Поворот {}°", "Rotation {}°";
     speed: "Tezlik {}", "Скорость {}", "Speed {}";
-    volume: "Ovoz {}%", "Громкость {}%", "Volume {}%";
     muted: "Ovoz o‘chirildi", "Звук выключен", "Muted";
     subtitle: "Subtitr: {}", "Субтитры: {}", "Subtitles: {}";
     subtitle_unreadable: "Subtitr o‘qilmadi", "Не удалось прочитать субтитры", "Cannot read these subtitles";
@@ -134,11 +133,14 @@ texts! {
     tab_picture: "Rasm", "Картинка", "Picture";
     tab_sound: "Ovoz", "Звук", "Sound";
     tab_subtitles: "Subtitr", "Субтитры", "Subtitles";
+    tab_general: "Umumiy", "Общие", "General";
     when_over: "Video tugagach  R", "Когда видео закончится  R", "When a video ends  R";
     repeat_next: "Ketma-ket", "Подряд", "Next";
     repeat_all: "Hammasi", "Все", "All";
     repeat_one: "Bittasi", "Одно", "One";
     repeat_stop: "To‘xtash", "Стоп", "Stop";
+    order_row: "Tartib  X", "Порядок  X", "Order  X";
+    in_order: "Nomi bo‘yicha", "По имени", "By name";
     speed_row: "Tezlik  [ ]", "Скорость  [ ]", "Speed  [ ]";
     seek_short: "Sakrash  ← →", "Перемотка  ← →", "Skip  ← →";
     seek_long: "Uzoq sakrash  Shift / J L", "Длинная перемотка  Shift / J L", "Long skip  Shift / J L";
@@ -167,7 +169,7 @@ texts! {
     background: "Orqa fon", "Фон", "Background";
     background_none: "Fonsiz", "Без фона", "None";
     background_black: "Qora fon", "Чёрный", "Black";
-    delay_row: "Kechikish  G H: {} s", "Задержка  G H: {} с", "Delay  G H: {} s";
+    delay_row: "Kechikish, s  G H", "Задержка, с  G H", "Delay, s  G H";
 
     // What happens at the end, in full.
     then_next: "Ketma-ket ijro", "Воспроизведение подряд", "Play in order";
@@ -196,7 +198,20 @@ texts! {
     shot_button: "Kadrni rasmga olish (C)", "Сохранить кадр (C)", "Save this frame (C)";
     settings_button: "Sozlamalar (S)", "Настройки (S)", "Settings (S)";
     fullscreen: "To‘liq ekran (F)", "Во весь экран (F)", "Fullscreen (F)";
+    speed_button: "Tezlik ([ ])", "Скорость ([ ])", "Speed ([ ])";
+    subtitles_button: "Subtitrlar (V: yoqish, o‘chirish)", "Субтитры (V: вкл., выкл.)", "Subtitles (V: on, off)";
+    show_remaining: "Qolgan vaqtni ko‘rsatish", "Показать оставшееся время", "Show the time left";
+    show_length: "Davomiyligini ko‘rsatish", "Показать длительность", "Show the length";
     windowed: "Oynaga qaytish (F)", "Вернуться в окно (F)", "Leave fullscreen (F)";
+
+    // Menu of the right button; the rest of its names are above.
+    new_window: "Yangi oyna", "Новое окно", "New window";
+    menu_list: "Videolar ro‘yxati", "Список видео", "List of videos";
+    menu_range: "A–B oraliq", "Отрезок A–B", "A–B range";
+    menu_shot: "Kadrni saqlash", "Сохранить кадр", "Save this frame";
+    menu_fullscreen: "To‘liq ekran", "Во весь экран", "Fullscreen";
+    menu_info: "Texnik ma’lumot", "Технические сведения", "Technical details";
+    quit: "Chiqish", "Выход", "Quit";
 
     // Playlist and help.
     list: "Ro‘yxat", "Список", "List";
@@ -215,7 +230,7 @@ texts! {
 }
 
 /// Keys and what they do.
-const HELP: [(&str, [&str; 3]); 26] = [
+const HELP: [(&str, [&str; 3]); 27] = [
     ("Space, K", ["ijro / pauza", "играть / пауза", "play / pause"]),
     ("← →", ["qisqa sakrash", "перемотка", "skip"]),
     ("Shift+← →, J L", ["uzoq sakrash", "длинная перемотка", "long skip"]),
@@ -240,6 +255,7 @@ const HELP: [(&str, [&str; 3]); 26] = [
     ("S", ["sozlamalar", "настройки", "settings"]),
     ("F", ["to‘liq ekran", "во весь экран", "fullscreen"]),
     ("Ctrl+O, Ctrl+N", ["ochish, yangi oyna", "открыть, новое окно", "open, new window"]),
+    ("Right click", ["menyu", "меню", "menu"]),
     ("F1, ?", ["shu yordam", "эта справка", "this help"]),
     ("Q, Esc", ["chiqish", "выход", "quit"]),
 ];
@@ -297,13 +313,13 @@ mod tests {
             &["seek_auto", "seek_exact", "seek_fast"],
             &["size_small", "size_medium", "size_large", "size_huge"],
             &["background_none", "background_black"],
-            &["tab_playback", "tab_picture", "tab_sound", "tab_subtitles"],
+            &["in_order", "shuffle"],
             // Next to 16:9 and 4:3.
             &["aspect_fit", "aspect_fill", "aspect_stretch", "off", "off"],
         ];
         let mut cut = Vec::new();
         for names in groups {
-            let room = crate::osd::option_room(names.len());
+            let room = crate::ui::option_room(names.len());
             for word in names.iter().flat_map(|n| column(n)) {
                 let width = velo_render::ui::word_width(word, 12.5);
                 if width > room {
@@ -312,7 +328,15 @@ mod tests {
             }
         }
         for word in column("language_auto").into_iter().chain(Lang::ALL.map(Lang::name)) {
-            assert!(velo_render::ui::word_width(word, 12.5) <= crate::osd::option_room(Lang::ALL.len() + 1), "{word}");
+            assert!(velo_render::ui::word_width(word, 12.5) <= crate::ui::option_room(Lang::ALL.len() + 1), "{word}");
+        }
+        let tabs = ["tab_playback", "tab_picture", "tab_sound", "tab_subtitles", "tab_general"];
+        assert_eq!(tabs.len(), crate::ui::TABS);
+        for word in tabs.iter().flat_map(|n| column(n)) {
+            let (width, room) = (velo_render::ui::word_width(word, 13.0), crate::ui::tab_room());
+            if width > room {
+                cut.push((word, width, room));
+            }
         }
         assert!(cut.is_empty(), "{cut:?}");
     }

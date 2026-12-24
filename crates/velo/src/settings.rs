@@ -62,13 +62,15 @@ pub struct Settings {
     pub sub_size: u32,
     /// Dark box behind subtitles instead of an outline.
     pub sub_box: bool,
+    /// Show the time left instead of the length.
+    pub remaining: bool,
     /// Language of the interface; `None` follows the system.
     pub language: Option<Lang>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false, language: None }
+        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false, remaining: false, language: None }
     }
 }
 
@@ -118,6 +120,7 @@ impl Settings {
                 }
                 "language" => s.language = Lang::ALL.into_iter().find(|l| l.key() == v),
                 "shuffle" => s.shuffle = v == "yes",
+                "remaining" => s.remaining = v == "yes",
                 "sub_box" => s.sub_box = v == "yes",
                 "sub_size" => s.sub_size = v.parse().ok().filter(|n| (50..=300).contains(n)).unwrap_or(s.sub_size),
                 _ => {}
@@ -129,7 +132,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         format!(
             "# velo settings\nseek_short = {}\nseek_long = {}\nseek_mode = {}\nvolume_step = {}\nvolume = {:.2}\n\
-             repeat = {}\nshuffle = {}\nsub_size = {}\nsub_box = {}\nlanguage = {}\n",
+             repeat = {}\nshuffle = {}\nsub_size = {}\nsub_box = {}\nremaining = {}\nlanguage = {}\n",
             self.seek_short,
             self.seek_long,
             self.seek_mode.key(),
@@ -139,6 +142,7 @@ impl Settings {
             if self.shuffle { "yes" } else { "no" },
             self.sub_size,
             if self.sub_box { "yes" } else { "no" },
+            if self.remaining { "yes" } else { "no" },
             self.language.map_or("auto", Lang::key)
         )
     }
@@ -167,7 +171,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true, language: Some(Lang::Ru) };
+        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true, remaining: true, language: Some(Lang::Ru) };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let s = Settings::default();
         assert_eq!(Settings::parse(&s.to_text()), s, "follows the system");

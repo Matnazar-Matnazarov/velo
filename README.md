@@ -16,13 +16,19 @@ GPU-rendered UI. No FFmpeg, no GTK/Qt.
   are passed over
 - A-B range: marks on the seek bar that can be dragged, with the frames between
   them shown above it
-- Interface in Uzbek, Russian and English (settings, first tab)
+- Everything within reach: playback in the middle of the control bar, volume on
+  the left, tools on the right, and a menu under the right mouse button
+- Start screen with the recent videos: picture, length and how far you were
+- Light: skips the graphics drivers of cards you do not have, sends pictures to
+  the GPU only while the window is drawn, and reads the index of long MP4 files
+  without spreading it out in memory
+- Interface in Uzbek, Russian and English (settings, last tab)
 - Frame stepping, chapters, saving the current picture (camera button:
   PNG in `Pictures/Velo` and on the clipboard)
 - Audio track choice; subtitles from files or inside MKV/MP4, with delay and size
 - Aspect ratio, zoom, rotation (phone videos turn by themselves), brightness,
   contrast, saturation
-- Resume where you left off, recent videos on the start screen
+- Resume where you left off
 - Keeps the screen on while playing, and only then
 - Several windows at once (each its own process), MPRIS (media keys, playerctl)
 
@@ -38,7 +44,8 @@ See [the design](docs/design/2026-12-21-velo-design.md).
 
 | Key | Action |
 | --- | --- |
-| Space, K, right click | play / pause |
+| Space, K, click | play / pause |
+| Right click, Menu key | menu (↑ / ↓ and Enter work in it) |
 | ← / → | seek short step (settings: 3-30 s) |
 | Shift+← / →, J / L | seek long step (10 s-5 min) |
 | ↑ / ↓, wheel | volume |
@@ -62,7 +69,8 @@ See [the design](docs/design/2026-12-21-velo-design.md).
 | I | technical details |
 | F1, ? | all keys |
 | S | settings |
-| F, double click | fullscreen |
+| F, double click | fullscreen (double click on the title: maximize) |
+| Click on the length | show the time left instead |
 | Ctrl+O | open (Ctrl+Shift+O: in new windows) |
 | Ctrl+N | new window |
 | Q, Ctrl+W, Esc | quit |
@@ -82,6 +90,8 @@ Tests use short clips made by `scripts/make-fixtures.sh` (needs ffmpeg, test-tim
 Longer checks:
 
 ```sh
+# pictures of the interface in many states, to look at without opening a window
+VELO_UI_SHOTS=/tmp/ui cargo test --release -p velo gallery -- --ignored
 # every video in a folder: start, seek around, play to the end
 VELO_CHECK_DIR=~/Videos cargo test --release -p velo check_library -- --ignored --nocapture
 # more damaged-file cases (default 30 per format)

@@ -5,6 +5,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+pub use crate::icons::Icon;
+
 const FONT: &[u8] = include_bytes!("../assets/ui.ttf");
 const ATLAS: u32 = 1024;
 
@@ -12,8 +14,8 @@ const ATLAS: u32 = 1024;
 /// picture that moves (a preview playing) in the top right corner.
 const IMAGES: (u32, u32) = (2048, 1024);
 /// Size of a tile in pixels.
-pub const TILE: (u32, u32) = (160, 120);
-const TILE_COLUMNS: u32 = 9;
+pub const TILE: (u32, u32) = (256, 144);
+const TILE_COLUMNS: u32 = 6;
 /// How many tiles there is room for.
 pub const TILES: usize = (TILE_COLUMNS * (IMAGES.1 / TILE.1)) as usize;
 const PREVIEW_AT: (u32, u32) = (1536, 0);
@@ -70,6 +72,8 @@ enum Kind {
     Ring = 4,
     /// Part of the picture atlas with rounded corners.
     Image = 5,
+    /// Rounded box whose edge fades out over `extra` on both sides.
+    Shadow = 6,
 }
 
 #[repr(C)]
@@ -95,7 +99,11 @@ struct Glyph {
 
 fn font() -> &'static fontdue::Font {
     static SHARED: std::sync::OnceLock<fontdue::Font> = std::sync::OnceLock::new();
-    SHARED.get_or_init(|| fontdue::Font::from_bytes(FONT, Default::default()).expect("embedded font is valid"))
+    SHARED.get_or_init(|| {
+        // Substitutions are for shaping text by glyph number, which is not done here.
+        let settings = fontdue::FontSettings { load_substitutions: false, ..Default::default() };
+        fontdue::Font::from_bytes(FONT, settings).expect("embedded font is valid")
+    })
 }
 
 /// Whether the built-in font can show `c`.
@@ -111,7 +119,6 @@ pub fn word_width(s: &str, size: f32) -> f32 {
 /// Collects shapes and text for one frame.
 pub struct Painter {
     insts: Vec<Inst>,
-    font: fontdue::Font,
     glyphs: HashMap<(char, u32), Option<Glyph>>,
     /// Pixels to upload to the atlas before drawing: (x, y, w, h, data).
     pending: Vec<(u32, u32, u32, u32, Vec<u8>)>,
@@ -132,10 +139,8 @@ impl Default for Painter {
 
 impl Painter {
     pub fn new() -> Self {
-        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).expect("embedded font is valid");
         Self {
             insts: Vec::with_capacity(256),
-            font,
             glyphs: HashMap::new(),
             pending: Vec::new(),
             shelf: (1, 1, 0),
@@ -179,15 +184,30 @@ impl Painter {
         self.push(r, color, radius, Kind::Ring, width, [0.0; 4]);
     }
 
+    /// Soft shadow of a box `r` with corners of `radius`, reaching `blur` out.
+    pub fn shadow(&mut self, r: Rect, radius: f32, blur: f32, color: Color) {
+        self.push(r, color, radius, Kind::Shadow, blur, [0.0; 4]);
+    }
+
+    /// `icon` in a square of `size` around a point.
+    pub fn icon(&mut self, icon: Icon, (cx, cy): (f32, f32), size: f32, color: Color) {
+        let px = (size * self.scale).round().max(1.0) as u32;
+        let Some(g) = self.glyph(icon.letter(), px) else { return };
+        // On whole pixels, so it is as sharp as it was drawn.
+        let at = |c: f32| (c * self.scale - g.w / 2.0).round() / self.scale;
+        let r = Rect::new(at(cx), at(cy), g.w / self.scale, g.h / self.scale);
+        self.push(r, color, 0.0, Kind::Glyph, 0.0, g.uv);
+    }
+
     /// Triangle filling `r`, pointing right (`dir` = 1) or left (`dir` = -1).
     pub fn triangle(&mut self, r: Rect, dir: f32, color: Color) {
         self.push(r, color, 0.0, Kind::Triangle, dir, [0.0; 4]);
     }
 
     /// Vertical fade: `top * color.a` at the top edge to `bottom * color.a`
-    /// at the bottom edge.
-    pub fn gradient(&mut self, r: Rect, color: Color, top: f32, bottom: f32) {
-        self.push(r, color, 0.0, Kind::Gradient, top, [0.0; 4]);
+    /// at the bottom edge, in a box with corners of `radius`.
+    pub fn gradient(&mut self, r: Rect, radius: f32, color: Color, top: f32, bottom: f32) {
+        self.push(r, color, radius, Kind::Gradient, top, [0.0; 4]);
         if let Some(last) = self.insts.last_mut() {
             last.params[3] = bottom;
         }
@@ -235,10 +255,15 @@ impl Painter {
         if let Some(g) = self.glyphs.get(&(c, px)) {
             return *g;
         }
-        let (m, bitmap) = self.font.rasterize(c, px as f32);
-        
-        let g = if m.width > 0 && m.height > 0 {
-            let (w, h) = (m.width as u32, m.height as u32);
+        let ((w, h), (ox, oy), advance, bitmap) = match Icon::of_letter(c) {
+            Some(icon) => ((px, px), (0.0, 0.0), px as f32, icon.rasterize(px)),
+            None => {
+                let (m, bitmap) = font().rasterize(c, px as f32);
+                let at = (m.xmin as f32, -(m.height as f32 + m.ymin as f32));
+                ((m.width as u32, m.height as u32), at, m.advance_width, bitmap)
+            }
+        };
+        let g = if w > 0 && h > 0 {
             let (mut x, mut y, mut row_h) = self.shelf;
             if x + w + 1 > ATLAS {
                 x = 1;
@@ -260,12 +285,12 @@ impl Painter {
                 uv: [x as f32 / a, y as f32 / a, (x + w) as f32 / a, (y + h) as f32 / a],
                 w: w as f32,
                 h: h as f32,
-                ox: m.xmin as f32,
-                oy: -(m.height as f32 + m.ymin as f32),
-                advance: m.advance_width,
+                ox,
+                oy,
+                advance,
             })
         } else {
-            Some(Glyph { uv: [0.0; 4], w: 0.0, h: 0.0, ox: 0.0, oy: 0.0, advance: m.advance_width })
+            Some(Glyph { uv: [0.0; 4], w: 0.0, h: 0.0, ox: 0.0, oy: 0.0, advance })
         };
         self.glyphs.insert((c, px), g);
         g
@@ -280,7 +305,7 @@ impl Painter {
         let mut prev = None;
         for c in s.chars() {
             if let Some(p) = prev {
-                w += self.font.horizontal_kern(p, c, px as f32).unwrap_or(0.0);
+                w += font().horizontal_kern(p, c, px as f32).unwrap_or(0.0);
             }
             w += if c.is_ascii_digit() { digit } else { self.glyph(c, px).map_or(0.0, |g| g.advance) };
             prev = Some(c);
@@ -302,7 +327,7 @@ impl Painter {
         let mut prev = None;
         for c in s.chars() {
             if let Some(p) = prev {
-                pen += self.font.horizontal_kern(p, c, px as f32).unwrap_or(0.0);
+                pen += font().horizontal_kern(p, c, px as f32).unwrap_or(0.0);
             }
             let Some(g) = self.glyph(c, px) else { continue };
             let adv = if c.is_ascii_digit() { digit } else { g.advance };
@@ -379,7 +404,8 @@ fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     // One pixel of margin for anti-aliasing (none for glyphs and pictures,
     // whose texture coordinates are exact).
-    let pad = select(1.0, 0.0, i.params.y == 1.0 || i.params.y == 5.0);
+    let exact = i.params.y == 1.0 || i.params.y == 5.0;
+    let pad = select(select(1.0, i.params.z, i.params.y == 6.0), 0.0, exact);
     let p = i.rect.xy - vec2<f32>(pad) + corner * (i.rect.zw + vec2<f32>(2.0 * pad));
     var o: Out;
     let ndc = p * screen.size.z / screen.size.xy * 2.0 - 1.0;
@@ -424,13 +450,17 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
         let inside = min(min(edge(q, pa, pb), edge(q, pb, pc)), edge(q, pc, pa));
         a = clamp(0.5 + inside * px, 0.0, 1.0);
     } else if kind == 3.0 {
-        a = mix(o.params.z, o.params.w, o.t);
+        a = mix(o.params.z, o.params.w, o.t) * clamp(0.5 - sd_rrect(o.local, o.half, o.params.x) * px, 0.0, 1.0);
     } else if kind == 4.0 {
         let d = abs(length(o.local) - (o.params.x - o.params.z * 0.5)) - o.params.z * 0.5;
         a = clamp(0.5 - d * px, 0.0, 1.0);
     } else if kind == 5.0 {
         rgb = textureSampleLevel(images, filtered, o.uv, 0.0).rgb;
         a = clamp(0.5 - sd_rrect(o.local, o.half, o.params.x) * px, 0.0, 1.0);
+    } else if kind == 6.0 {
+        let d = sd_rrect(o.local, o.half, o.params.x) / o.params.z;
+        let f = clamp(0.5 - 0.5 * d, 0.0, 1.0);
+        a = f * f;
     } else {
         let d = sd_rrect(o.local, o.half, o.params.x);
         a = clamp(0.5 - d * px, 0.0, 1.0);
@@ -444,9 +474,14 @@ fn fs(o: Out) -> @location(0) vec4<f32> {
 pub struct UiPipeline {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
     screen: wgpu::Buffer,
+    /// What `screen` holds.
+    screen_is: [f32; 4],
     atlas: wgpu::Texture,
-    images: wgpu::Texture,
+    /// The picture atlas; as small as can be until there is a picture.
+    images: Option<wgpu::Texture>,
+    samplers: [wgpu::Sampler; 2],
     instances: wgpu::Buffer,
     capacity: usize,
 }
@@ -498,22 +533,8 @@ impl UiPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let make = |label, (width, height), format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
-        let atlas = make("ui atlas", (ATLAS, ATLAS), wgpu::TextureFormat::R8Unorm);
-        // Pictures are gamma-encoded like everything else drawn here.
-        let images = make("ui images", IMAGES, wgpu::TextureFormat::Rgba8Unorm);
+        let atlas = Self::make_texture(device, "ui atlas", (ATLAS, ATLAS), wgpu::TextureFormat::R8Unorm);
+        let none = Self::make_texture(device, "ui images", (1, 1), wgpu::TextureFormat::Rgba8Unorm);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ui"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -526,23 +547,8 @@ impl UiPipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ui"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: screen.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas.create_view(&Default::default())),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&images.create_view(&Default::default())),
-                },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&filtered) },
-            ],
-        });
+        let samplers = [sampler, filtered];
+        let bind = Self::make_bind(device, &layout, &screen, &atlas, &none, &samplers);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ui"),
             bind_group_layouts: &[Some(&layout)],
@@ -580,7 +586,59 @@ impl UiPipeline {
         });
         let capacity = 512;
         let instances = Self::make_instances(device, capacity);
-        Self { pipeline, bind, screen, atlas, images, instances, capacity }
+        Self {
+            pipeline,
+            bind,
+            layout,
+            screen,
+            screen_is: [0.0; 4],
+            atlas,
+            images: None,
+            samplers,
+            instances,
+            capacity,
+        }
+    }
+
+    fn make_texture(
+        device: &wgpu::Device,
+        label: &str,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn make_bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        screen: &wgpu::Buffer,
+        atlas: &wgpu::Texture,
+        images: &wgpu::Texture,
+        samplers: &[wgpu::Sampler; 2],
+    ) -> wgpu::BindGroup {
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: screen.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(atlas)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samplers[0]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view(images)) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&samplers[1]) },
+            ],
+        })
     }
 
     fn make_instances(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
@@ -619,22 +677,34 @@ impl UiPipeline {
         for (x, y, w, h, data) in painter.pending.drain(..) {
             write(&self.atlas, (x, y, w, h), 1, &data);
         }
-        for (x, y, w, h, data) in painter.images.drain(..) {
-            write(&self.images, (x, y, w, h), 4, &data);
+        if !painter.images.is_empty() {
+            // Eight megabytes, so only made for those who look at pictures.
+            // They are gamma-encoded like everything else drawn here.
+            let images = self.images.get_or_insert_with(|| {
+                let t = Self::make_texture(device, "ui images", IMAGES, wgpu::TextureFormat::Rgba8Unorm);
+                self.bind = Self::make_bind(device, &self.layout, &self.screen, &self.atlas, &t, &self.samplers);
+                t
+            });
+            for (x, y, w, h, data) in painter.images.drain(..) {
+                write(images, (x, y, w, h), 4, &data);
+            }
         }
-        let s = painter.scale;
-        let screen = [size.0 as f32, size.1 as f32, s, 0.0];
-        queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&screen));
+        if painter.insts.is_empty() {
+            return;
+        }
+        let screen = [size.0 as f32, size.1 as f32, painter.scale, 0.0];
+        if self.screen_is != screen {
+            self.screen_is = screen;
+            queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&screen));
+        }
         if painter.insts.len() > self.capacity {
             self.capacity = painter.insts.len().next_power_of_two();
             self.instances = Self::make_instances(device, self.capacity);
         }
-        if !painter.insts.is_empty() {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&painter.insts));
-        }
+        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&painter.insts));
     }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, painter: &Painter) {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, painter: &Painter) {
         if painter.insts.is_empty() {
             return;
         }

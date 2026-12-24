@@ -1,0 +1,190 @@
+//! Pictures of the interface, for looking at it without opening a window:
+//!
+//! ```sh
+//! VELO_UI_SHOTS=/tmp/ui cargo test --release -p velo gallery -- --ignored
+//! ```
+
+use super::*;
+use crate::lang::{self, Lang, t};
+use velo_render::ui::{Icon, TILE};
+
+const MIN: Micros = 60_000_000;
+
+/// Something like a film: bright, dark and colourful parts.
+fn backdrop((w, h): (u32, u32)) -> Vec<u8> {
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let hill = 0.62 + 0.08 * (fx * 9.0).sin() + 0.05 * (fx * 23.0).sin();
+            let sun = (1.0 - ((fx - 0.7) * 1.8).hypot(fy - 0.35) * 2.2).max(0.0);
+            let c = if fy > hill {
+                [0.10 + 0.1 * fx, 0.16, 0.20 - 0.1 * fy]
+            } else {
+                [0.95 * fy + 0.25 + sun, 0.45 + 0.25 * fy + sun * 0.8, 0.62 - 0.2 * fy + sun * 0.4]
+            };
+            v.extend(c.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8));
+            v.push(255);
+        }
+    }
+    v
+}
+
+fn save(name: &str, p: &mut Painter, (w, h): (f32, f32)) {
+    let dir = std::path::PathBuf::from(std::env::var_os("VELO_UI_SHOTS").expect("VELO_UI_SHOTS=folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let size = ((w * p.scale) as u32, (h * p.scale) as u32);
+    let Some(s) = velo_render::draw_offscreen(p, size) else { return eprintln!("skip: no GPU") };
+    let mut e = png::Encoder::new(std::fs::File::create(dir.join(format!("{name}.png"))).unwrap(), s.width, s.height);
+    e.set_color(png::ColorType::Rgb);
+    e.write_header().unwrap().write_image_data(&s.rgb).unwrap();
+}
+
+/// Draws the controls over the backdrop after `set` has arranged them.
+fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
+    let names: Vec<String> =
+        (1..=40).map(|i| format!("Kosmosga sayohat {i:02} qism - Uzoq yulduzlar sari 1080p.mkv")).collect();
+    let chapters = [0, 14, 33, 61].map(|m| Chapter { start: m * MIN, title: format!("Bob {m}") });
+    let mut p = Painter::new();
+    p.scale = 1.25;
+    p.set_preview((512, 288), backdrop((512, 288)));
+    p.set_tile(0, backdrop(TILE));
+    p.preview(Rect::new(0.0, 0.0, size.0, size.1), 0.0, 1.0);
+    let mut o = Osd::new();
+    let mut v = View {
+        size,
+        position: 27 * MIN + 14_000_000,
+        duration: Some(83 * MIN),
+        volume: 0.7,
+        title: &names[2],
+        subtitle: "1920\u{00d7}1080  \u{00b7}  H264  \u{00b7}  GPU  \u{00b7}  3 / 40",
+        skip: 5,
+        list: &names,
+        list_at: Some(2),
+        chapters: &chapters,
+        caption_scale: 1.0,
+        speed: 1.0,
+        ..Default::default()
+    };
+    set(&mut o, &mut v);
+    o.arrange(size, true, names.len(), &v.rows);
+    let n = o.visible_items().len();
+    v.covers = (0..n)
+        .map(|i| Cover {
+            tile: (i != 3).then_some(0),
+            broken: i == 3,
+            duration: Some(83 * MIN),
+            size: Some((1920, 1080)),
+        })
+        .collect();
+    o.paint(&mut p, &v);
+    save(name, &mut p, size);
+}
+
+fn over(o: &mut Osd, r: Rect) {
+    o.pointer = Some(r.center());
+}
+
+#[test]
+#[ignore = "writes pictures to look at"]
+fn gallery() {
+    lang::set(Some(Lang::Uz));
+    let hd = (1180.0, 664.0);
+    shot("bar", hd, |o, v| {
+        v.caption = Some("Salom! Bu subtitr matni.");
+        over(o, layout(hd, true).seek);
+        v.peek = Some((0, 16.0 / 9.0));
+    });
+    shot("bar-paused-tooltip", hd, |o, v| {
+        (v.paused, v.speed, v.muted, v.subtitles_on, v.remaining) = (true, 1.25, true, true, true);
+        over(o, layout(hd, true).shot);
+    });
+    shot("menu", hd, |o, _| {
+        o.open_menu((420.0, 120.0));
+        o.pointer = Some((500.0, 240.0));
+    });
+    shot("list", hd, |o, v| {
+        (o.size, v.shuffle, v.repeat) = (hd, true, Repeat::One);
+        o.toggle_list(Some(2), 40);
+        o.pointer = Some((900.0, 250.0));
+        v.preview = Some((1, (512, 288)));
+    });
+    let choices = |id, title: &str, names: &[&str], at| Row {
+        id,
+        title: title.into(),
+        kind: Kind::Choices { names: names.iter().map(|s| s.to_string()).collect(), selected: Some(at) },
+    };
+    let slider = |id, title: &str, at, value: &str| Row {
+        id,
+        title: title.into(),
+        kind: Kind::Slider { at, neutral: 0.5, value: value.into() },
+    };
+    shot("settings-picture", hd, |o, v| {
+        o.toggle_tab(tab::PICTURE);
+        v.rows = vec![
+            choices(
+                Setting::Aspect,
+                t().aspect_row,
+                &[t().aspect_fit, t().aspect_fill, t().aspect_stretch, "16:9", "4:3"],
+                0,
+            ),
+            choices(Setting::Rotation, t().rotation_row, &["0°", "90°", "180°", "270°"], 0),
+            slider(Setting::Brightness, t().brightness, 0.62, "+12"),
+            slider(Setting::Contrast, t().contrast, 0.5, "100"),
+            slider(Setting::Saturation, t().saturation, 0.3, "60"),
+        ];
+    });
+    shot("settings-playback", hd, |o, v| {
+        o.toggle_tab(tab::PLAYBACK);
+        let speeds = ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×", "3×"];
+        v.rows = vec![
+            choices(Setting::Speed, t().speed_row, &speeds, 2),
+            choices(
+                Setting::Repeat,
+                t().when_over,
+                &[t().repeat_next, t().repeat_all, t().repeat_one, t().repeat_stop],
+                0,
+            ),
+            choices(Setting::Shuffle, t().order_row, &[t().in_order, t().shuffle], 0),
+        ];
+    });
+    shot("range", hd, |_, v| {
+        v.loop_ab = Some((20 * MIN, Some(40 * MIN)));
+        v.strip = [Some(0); STRIP];
+        v.info = vec!["Video: 1920×1080 H264, h264/vaapi, zero-copy".into(), "GPU: Intel(R) UHD Graphics".into()];
+    });
+    shot("help", hd, |o, _| o.toggle_help());
+    shot("volume", hd, |o, v| {
+        v.volume = 1.3;
+        o.flash(Flash::Level(Icon::VolumeHigh, 1.3));
+    });
+    shot("narrow", (430.0, 300.0), |_, _| {});
+    shot("smallest", (240.0, 135.0), |_, _| {});
+
+    for (name, size, n) in
+        [("welcome", (1180.0, 720.0), 7), ("welcome-empty", (900.0, 560.0), 0), ("welcome-small", (520.0, 480.0), 8)]
+    {
+        let mut p = Painter::new();
+        p.scale = 1.25;
+        p.set_tile(0, backdrop(TILE));
+        let recent = (0..n)
+            .map(|i| welcome::Entry {
+                path: format!("/home/men/Videos/Kosmosga sayohat {i} qism.mkv").into(),
+                resume: (i % 2 == 0).then_some((i + 1) * 9 * MIN),
+            })
+            .collect();
+        let w = welcome::Welcome { recent, hover: Some(welcome::Hit::Recent(1)), ..Default::default() };
+        let covers = vec![Cover { tile: Some(0), duration: Some(83 * MIN), ..Default::default() }; 8];
+        w.paint(&mut p, size, &covers, true, false);
+        save(name, &mut p, size);
+    }
+    // All icons, large.
+    let mut p = Painter::new();
+    p.scale = 2.0;
+    p.rect(Rect::new(0.0, 0.0, 640.0, 340.0), 0.0, ink(1.0));
+    for (i, icon) in Icon::ALL.into_iter().enumerate() {
+        let at = ((i % 8) as f32 * 78.0 + 45.0, (i / 8) as f32 * 80.0 + 45.0);
+        p.icon(icon, at, 56.0, white(0.95));
+    }
+    save("icons", &mut p, (640.0, 340.0));
+}

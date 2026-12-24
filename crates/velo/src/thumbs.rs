@@ -18,7 +18,8 @@ use velo_render::ui::{PREVIEW_MAX, TILE, TILES, crop};
 use velo_video::Mode;
 use winit::event_loop::EventLoopProxy;
 
-use crate::{Wake, scale};
+use crate::app::Wake;
+use crate::scale;
 
 /// Before every picture there is.
 const ANY: Micros = Micros::MIN / 2;
