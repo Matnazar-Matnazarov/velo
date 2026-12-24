@@ -97,6 +97,7 @@ texts! {
     // Messages.
     error: "Xato: {}", "Ошибка: {}", "Error: {}";
     cannot_open: "{} ochilmadi: {}", "Не удалось открыть {}: {}", "Cannot open {}: {}";
+    no_sound: "Ovozsiz: {}", "Без звука: {}", "No sound: {}";
     resuming: "Davom ettirilmoqda  {}", "Продолжаем с {}", "Resuming at {}";
     last_video: "Oxirgi video", "Это последнее видео", "This is the last video";
     first_video: "Birinchi video", "Это первое видео", "This is the first video";

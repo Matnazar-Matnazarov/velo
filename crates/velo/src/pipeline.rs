@@ -48,6 +48,8 @@ pub struct MediaInfo {
     pub video: StreamInfo,
     /// The audio stream playing at the start.
     pub audio: Option<StreamInfo>,
+    /// Why the video plays without the sound it has.
+    pub no_sound: Option<String>,
     /// Every audio stream, and every subtitle stream that is text.
     pub audio_tracks: Vec<StreamInfo>,
     pub subtitle_tracks: Vec<StreamInfo>,
@@ -107,16 +109,21 @@ impl Pipeline {
         order.sort_by_key(|s| !s.default);
         let mut audio_info = order.first().map(|&s| s.clone());
         let mut audio = None;
+        let mut no_sound = None;
         for a in order {
             match AudioDecoder::new(a) {
                 Ok(dec) => {
                     audio_info = Some(a.clone());
+                    no_sound = None;
                     if let Some(sink) = open_audio(a) {
                         audio = Some(Audio { stream: a.index, decoder: dec, sink });
                     }
                     break;
                 }
-                Err(e) => log::warn!("audio track skipped: {e}"),
+                Err(e) => {
+                    log::warn!("audio track skipped: {e}");
+                    no_sound = Some(e.to_string());
+                }
             }
         }
         let text_codecs: Vec<_> = subtitle_tracks.iter().map(|s| (s.index, s.codec)).collect();
@@ -395,7 +402,7 @@ impl Pipeline {
             })
             .map_err(|e| e.to_string())?;
         let decoder = ready_rx.recv().map_err(|_| "decode thread died".to_string())??;
-        let info = MediaInfo { video, audio: audio_info, audio_tracks, subtitle_tracks, chapters, duration, decoder, keyframes };
+        let info = MediaInfo { video, audio: audio_info, no_sound, audio_tracks, subtitle_tracks, chapters, duration, decoder, keyframes };
 
         Ok(Self { cmd: cmd_tx, frames: out_rx, cues: cue_rx, thread: Some(thread), sink, info })
     }

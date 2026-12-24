@@ -29,6 +29,9 @@ ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a -map 0:s:0 -c:v copy -c:a copy -c
 ffmpeg $q -display_rotation:v:0 -90 -i "$d/h264_high.mp4" -c copy "$d/rotated.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -vf scale=720:576,setsar=64/45 -c:v libx264 -c:a copy "$d/anamorphic.mp4"
 
+# Sound that MP4 files also call "mp4a", as AAC.
+ffmpeg $q -i "$d/h264_high.mp4" -c:v copy -c:a libmp3lame "$d/mp3.mp4"
+
 # Transport streams, the second with the 192-byte packets of cameras and discs.
 ffmpeg $q -i "$d/h264_high.mp4" -c copy "$d/h264.ts"
 ffmpeg $q -i "$d/hevc.mp4" -c copy -mpegts_m2ts_mode 1 "$d/hevc.m2ts"

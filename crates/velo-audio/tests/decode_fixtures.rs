@@ -31,6 +31,8 @@ fn check(name: &str) {
 #[test]
 fn aac_in_mp4() { check("h264_high.mp4") }
 #[test]
+fn mp3_in_mp4() { check("mp3.mp4") }
+#[test]
 fn opus_in_mkv() { check("h264_high.mkv") }
 #[test]
 fn opus_in_webm() { check("vp9.webm") }

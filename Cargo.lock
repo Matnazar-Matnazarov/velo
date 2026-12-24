@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "velo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "env_logger",
  "futures-util",
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "velo-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "log",
@@ -2849,14 +2849,14 @@ dependencies = [
 
 [[package]]
 name = "velo-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "velo-demux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "matroska-demuxer",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "velo-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "velo-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cros-codecs",
  "log",
