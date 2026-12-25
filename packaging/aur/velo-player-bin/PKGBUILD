@@ -1,6 +1,6 @@
 # Maintainer: Matnazar Matnazarov <https://github.com/Matnazar-Matnazarov>
 pkgname=velo-player-bin
-pkgver=0.1.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Fast, light video player in Rust, without FFmpeg (ready-made)"
 arch=(x86_64)
@@ -17,7 +17,7 @@ provides=(velo-player)
 # The program is called velo, like that of the e-mail client.
 conflicts=(velo velo-player)
 source=("$url/releases/download/v$pkgver/velo-$pkgver-linux-x86_64.tar.gz")
-sha256sums=('1d15b296bdd5e460acef310d7d12a8d0f309c1b0043ce181310067316764774d')
+sha256sums=('8985546bac3afc505b71bd22758524a7b86c507710b22b6b5c6a911ab3ec2ea4')
 options=(!strip !debug)
 
 package() {

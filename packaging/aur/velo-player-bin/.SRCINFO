@@ -1,6 +1,6 @@
 pkgbase = velo-player-bin
 	pkgdesc = Fast, light video player in Rust, without FFmpeg (ready-made)
-	pkgver = 0.1.1
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/Matnazar-Matnazarov/velo
 	arch = x86_64
@@ -22,7 +22,7 @@ pkgbase = velo-player-bin
 	conflicts = velo-player
 	options = !strip
 	options = !debug
-	source = https://github.com/Matnazar-Matnazarov/velo/releases/download/v0.1.1/velo-0.1.1-linux-x86_64.tar.gz
-	sha256sums = 1d15b296bdd5e460acef310d7d12a8d0f309c1b0043ce181310067316764774d
+	source = https://github.com/Matnazar-Matnazarov/velo/releases/download/v0.3.0/velo-0.3.0-linux-x86_64.tar.gz
+	sha256sums = 8985546bac3afc505b71bd22758524a7b86c507710b22b6b5c6a911ab3ec2ea4
 
 pkgname = velo-player-bin
