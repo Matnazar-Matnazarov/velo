@@ -98,9 +98,21 @@ impl Pipeline {
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let mut demux = velo_demux::open(&path).map_err(|e| e.to_string())?;
+        let mut demux = velo_demux::open(&path).map_err(|e| match e {
+            // What exactly is wrong with it is of no use to who wants to watch.
+            velo_core::Error::Malformed(why) => {
+                log::warn!("{}: {why}", path.display());
+                crate::lang::t().damaged.to_string()
+            }
+            // A web page saved under the name of a film, for one.
+            velo_core::Error::Unsupported(why) => {
+                log::warn!("{why}");
+                crate::lang::t().no_video.to_string()
+            }
+            e => e.to_string(),
+        })?;
         let streams = demux.streams();
-        let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or("no video stream")?;
+        let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or(crate::lang::t().no_video)?;
         let audio_tracks: Vec<StreamInfo> = streams.iter().filter(|s| s.kind == StreamKind::Audio).cloned().collect();
         let subtitle_tracks: Vec<StreamInfo> =
             streams.iter().filter(|s| s.kind == StreamKind::Subtitle && s.codec.is_text()).cloned().collect();

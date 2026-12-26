@@ -8,6 +8,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrakBox, TrexBox, TrunBox};
 
+use crate::mend::{self, boxes};
 use crate::read_exact_at;
 use crate::samples::{Pieces, Sample, Samples, Table};
 
@@ -92,16 +93,6 @@ fn sound_codec(name: &[u8; 4]) -> Option<Codec> {
         b"dtsc" | b"dtsh" | b"dtsl" => Codec::Dts,
         b"sowt" | b"twos" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" | b"lpcm" | b"ipcm" | b"fpcm" => Codec::Pcm,
         _ => return None,
-    })
-}
-
-/// The boxes in `b`: names and contents.
-fn boxes(mut b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    std::iter::from_fn(move || {
-        let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
-        let found = (b.get(4..8)?, b.get(8..len)?);
-        b = &b[len..];
-        Some(found)
     })
 }
 
@@ -306,6 +297,45 @@ fn parse<T>(c: &mut Contents, read: impl FnOnce(&mut Contents, u64) -> re_mp4::R
         .map_err(|e| Error::Malformed(format!("mp4: {e}")))
 }
 
+/// Reads the index: `raw` is the box, with eight bytes in place of its header.
+/// Also returns the bytes it was read from in the end, as damaged parts are
+/// mended or left out.
+fn index(raw: Vec<u8>) -> Result<(MoovBox, Vec<u8>)> {
+    let read = |raw: Vec<u8>| {
+        let mut c = Contents::new(raw);
+        c.bytes.set_position(8);
+        (parse(&mut c, |c, size| MoovBox::read_box(c, size)), c.bytes.into_inner())
+    };
+    let boxed = |contents: Vec<u8>| [vec![0; 8], contents].concat();
+    let (error, raw) = if mend::is_needed(&raw[8..]) {
+        log::info!("mp4: the header lacks what the decoder needs, looking for it in the pictures");
+        (None, raw)
+    } else {
+        match read(raw) {
+            (Ok(moov), raw) => return Ok((moov, raw)),
+            (Err(e), raw) => (Some(e), raw),
+        }
+    };
+    let (error, mended) = match read(boxed(mend::index(&raw[8..]))) {
+        (Ok(moov), mended) => return Ok((moov, mended)),
+        (Err(e), mended) => (error.unwrap_or(e), mended),
+    };
+    // The other tracks can do without the one that is damaged.
+    let mut left = 0;
+    let rest = mend::without_tracks(&mended[8..], |trak| {
+        let mut c = Contents::new(boxed(trak.to_vec()));
+        c.bytes.set_position(8);
+        let read = parse(&mut c, |c, size| TrakBox::read_box(c, size));
+        left += read.is_ok() as usize;
+        read.inspect_err(|e| log::warn!("track left out: {e}")).is_ok()
+    });
+    if left == 0 {
+        return Err(error);
+    }
+    let (moov, rest) = read(boxed(rest));
+    Ok((moov.map_err(|_| error)?, rest))
+}
+
 /// The boxes of the file, up to one that is damaged or cut off.
 fn top_boxes(file: &File, size: u64) -> impl Iterator<Item = TopBox> + '_ {
     let mut at = 0u64;
@@ -402,17 +432,27 @@ fn opus_head(d: &[u8]) -> Option<(Vec<u8>, u16, u32)> {
     Some((head, channels as u16, if rate == 0 { 48_000 } else { rate }))
 }
 
+/// `size` is that of the file.
+fn read_sample(file: &File, size: u64, s: &Sample) -> Result<Vec<u8>> {
+    // A damaged index can claim any size: check before allocating.
+    if s.offset.saturating_add(s.size as u64) > size {
+        return Err(Error::Malformed("mp4: sample past the end of the file".into()));
+    }
+    let mut data = vec![0u8; s.size as usize];
+    read_exact_at(file, &mut data, s.offset)?;
+    Ok(data)
+}
+
 impl Mp4Demuxer {
     pub fn open(file: File) -> Result<Self> {
         let size = file.metadata()?.len();
         // A damaged file may be full of empty boxes, hence the limit.
-        let mut raw_moov = top_boxes(&file, size)
+        let raw_moov = top_boxes(&file, size)
             .take(100_000)
             .find(|b| &b.name == b"moov")
             .and_then(|b| b.read(&file))
             .ok_or_else(|| Error::Malformed("mp4: no index (moov)".into()))?;
-        let mut moov = parse(&mut raw_moov, |c, size| MoovBox::read_box(c, size))?;
-        let raw_moov = raw_moov.bytes.into_inner();
+        let (mut moov, raw_moov) = index(raw_moov.bytes.into_inner())?;
         // Files recorded in fragments continue the index all over the file.
         let mut fragments: HashMap<u32, Pieces> = HashMap::new();
         if let Some(mvex) = &moov.mvex {
@@ -480,9 +520,12 @@ impl Mp4Demuxer {
             let (extradata, sample_rate, channels) = match content {
                 // Only AAC describes itself there.
                 StsdBoxContent::Mp4a(a) => {
-                    let asc = a.esds.as_ref().filter(|_| codec == Codec::Aac).map(|e| {
+                    let asc = a.esds.as_ref().filter(|_| codec == Codec::Aac).and_then(|e| {
                         let d = &e.es_desc.dec_config.dec_specific;
-                        entry.aac_config().unwrap_or_else(|| aac_config(d.profile, d.freq_index, d.chan_conf))
+                        // There is no kind 0: the file does not say, and the
+                        // decoder goes by the rate and the channels.
+                        let read = (d.profile > 0).then(|| aac_config(d.profile, d.freq_index, d.chan_conf));
+                        entry.aac_config().or(read)
                     });
                     (
                         asc.map_or(Extradata::None, Extradata::AudioSpecificConfig),
@@ -584,6 +627,13 @@ impl Mp4Demuxer {
             if video == Some(index) {
                 picture = shift;
             }
+            let mut samples = samples;
+            if kind == StreamKind::Video && mend::lacks_sets(&streams[index]) {
+                // They are in the first picture, or not far behind it.
+                let mut first = std::iter::from_fn(|| samples.next()).filter(|s| s.sync).take(8);
+                first.any(|s| read_sample(&file, size, &s).is_ok_and(|b| mend::from_keyframe(&mut streams[index], &b)));
+                samples.restart();
+            }
             tracks.push(TrackState { samples, timescale, shift });
         }
         for t in &mut tracks {
@@ -618,12 +668,7 @@ impl Demuxer for Mp4Demuxer {
         let Some(i) = self.next_track() else { return Ok(None) };
         let t = &mut self.tracks[i];
         let Some(s) = t.samples.next() else { return Ok(None) };
-        // A damaged index can claim any size: check before allocating.
-        if s.offset.saturating_add(s.size as u64) > self.size {
-            return Err(Error::Malformed("mp4: sample past the end of the file".into()));
-        }
-        let mut data = vec![0u8; s.size as usize];
-        read_exact_at(&self.file, &mut data, s.offset)?;
+        let data = read_sample(&self.file, self.size, &s)?;
         Ok(Some(Packet {
             stream: i,
             pts: t.time(s.pts()),

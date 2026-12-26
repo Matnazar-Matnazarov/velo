@@ -450,6 +450,11 @@ impl Samples {
         self.place = None;
     }
 
+    /// Continues at the first sample.
+    pub fn restart(&mut self) {
+        self.go(0);
+    }
+
     /// Continues at the last keyframe `wanted` accepts by the time it is
     /// shown at, or at the start.
     pub fn seek_keyframe(&mut self, wanted: impl Fn(i64) -> bool) {

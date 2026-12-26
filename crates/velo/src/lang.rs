@@ -97,6 +97,8 @@ texts! {
     // Messages.
     error: "Xato: {}", "Ошибка: {}", "Error: {}";
     cannot_open: "{} ochilmadi: {}", "Не удалось открыть {}: {}", "Cannot open {}: {}";
+    damaged: "fayl buzilgan yoki to‘liq yuklanmagan", "файл повреждён или загружен не полностью", "the file is damaged or incomplete";
+    no_video: "bu faylda video yo‘q", "в файле нет видео", "there is no video in this file";
     no_sound: "Ovozsiz: {}", "Без звука: {}", "No sound: {}";
     resuming: "Davom ettirilmoqda  {}", "Продолжаем с {}", "Resuming at {}";
     last_video: "Oxirgi video", "Это последнее видео", "This is the last video";
