@@ -1,6 +1,7 @@
 //! Container demuxers: Matroska/WebM and MP4/MOV.
 
 mod bits;
+mod mend;
 mod mkv;
 mod mp4;
 mod samples;

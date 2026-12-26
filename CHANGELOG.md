@@ -2,6 +2,17 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+- Plays MP4 and MKV files whose header lacks the parameter sets of H.264 or
+  HEVC, as when a stream was saved as it came: they are taken from the
+  pictures. Before, such a file "failed to fill whole buffer". `avc3` tracks
+  play for the same reason
+- Sound is no longer missing from MP4 files that do not describe their AAC
+- A damaged track or title in an MP4 file no longer keeps the rest from playing
+- A file that is damaged beyond that, or has no video in it, says so in plain
+  words
+
 ## [0.3.0] - 2026-12-25
 
 - The menu of the right mouse button does things itself: speed, repeat, audio

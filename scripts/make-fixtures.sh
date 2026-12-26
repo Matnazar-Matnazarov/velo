@@ -57,3 +57,10 @@ ffmpeg $q -i "$d/h264_high.mp4" -c copy "$d/h264.ts"
 ffmpeg $q -i "$d/hevc.mp4" -c copy -mpegts_m2ts_mode 1 "$d/hevc.m2ts"
 # Its clock, which has 33 bits, starts over in the middle.
 ffmpeg $q -i "$d/h264_high.mp4" -c:v copy -c:a mp2 -b:a 192k -ac 2 -output_ts_offset 95440 "$d/wrap.ts"
+
+# Parameter sets in front of every keyframe, as streams have them, besides
+# those in the header. The tests take the latter away.
+ffmpeg $q -i "$d/h264.ts" -c copy "$d/inband.mp4"
+ffmpeg $q -i "$d/h264.ts" -c copy -bsf:a aac_adtstoasc -movflags frag_keyframe+empty_moov "$d/inband_fragments.mp4"
+ffmpeg $q -i "$d/h264.ts" -c copy "$d/inband.mkv"
+ffmpeg $q -i "$d/hevc.m2ts" -c copy "$d/inband_hevc.mp4"

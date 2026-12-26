@@ -6,6 +6,8 @@ use std::io::BufReader;
 use matroska_demuxer::{ContentCompAlgo, ContentEncodingValue, Frame, MatroskaFile, TrackEntry, TrackType};
 use velo_core::{Chapter, Codec, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 
+use crate::mend;
+
 pub struct MkvDemuxer {
     file: MatroskaFile<BufReader<File>>,
     streams: Vec<StreamInfo>,
@@ -143,7 +145,7 @@ impl MkvDemuxer {
             start_bytes.push(stripped(t));
         }
 
-        Ok(Self {
+        let mut demuxer = Self {
             file,
             streams,
             track_map,
@@ -153,7 +155,26 @@ impl MkvDemuxer {
             video_track,
             frame: Frame::default(),
             pending: Default::default(),
-        })
+        };
+        demuxer.find_sets();
+        Ok(demuxer)
+    }
+
+    /// Looks for the parameter sets in the first pictures if the header has
+    /// none. What is read for that is given out again.
+    fn find_sets(&mut self) {
+        let Some(video) = self.track_map.iter().find(|(n, _)| Some(*n) == self.video_track).map(|m| m.1) else { return };
+        if !mend::lacks_sets(&self.streams[video]) {
+            return;
+        }
+        for _ in 0..256 {
+            let Ok(Some(p)) = self.read_raw() else { break };
+            let found = p.stream == video && mend::from_keyframe(&mut self.streams[video], &p.data);
+            self.pending.push_back(p);
+            if found {
+                break;
+            }
+        }
     }
 
     fn to_us(&self, ticks: u64) -> Micros {
