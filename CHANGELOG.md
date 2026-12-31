@@ -50,6 +50,9 @@ Versions follow [Semantic Versioning](https://semver.org).
   protection, and recordings of television in `.ts`, MKV, MP4 and MOV
 - Interlaced video is shown without combs on what moves, and keeps every line
   of what does not. The graphics card does this, for pictures that need it only
+- Surround sound uses every speaker of a 5.1 or 7.1 system instead of being
+  mixed down to two
+- Dolby TrueHD plays, without losing a bit, in MKV, MP4 and `.m2ts`
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
 - SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a

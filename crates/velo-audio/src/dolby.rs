@@ -4,7 +4,7 @@ use velo_core::{Error, Result};
 use zvidlib_ac3_decoder::{SoftwareEac3Decoder, parse_ac3_frame_header, parse_eac3_frame_header};
 use zvidlib_core::{AudioDecoder as _, CancellationToken, EncodedAudioSample, Limits, SampleRange};
 
-use crate::mix::{Place, stereo};
+use crate::mix::{Place, Speakers, mix};
 
 /// What a frame says about itself.
 struct Frame {
@@ -46,16 +46,16 @@ fn frame(b: &[u8]) -> Option<Frame> {
 /// The channels of a coding mode in the order the decoder gives them.
 fn places(mode: u8, lfe: bool) -> Vec<Place> {
     let mut v = match mode {
-        1 => vec![Place::CENTRE],
-        3 | 5 | 7 => vec![Place::LEFT, Place::RIGHT, Place::CENTRE],
-        _ => vec![Place::LEFT, Place::RIGHT],
+        1 => vec![Place::Centre],
+        3 | 5 | 7 => vec![Place::Left, Place::Right, Place::Centre],
+        _ => vec![Place::Left, Place::Right],
     };
     if lfe {
-        v.push(Place::LFE);
+        v.push(Place::Low);
     }
     match mode {
-        4 | 5 => v.push(Place::BACK),
-        6 | 7 => v.extend([Place::SIDE_LEFT, Place::SIDE_RIGHT]),
+        4 | 5 => v.push(Place::Back),
+        6 | 7 => v.extend([Place::SideLeft, Place::SideRight]),
         _ => {}
     }
     v
@@ -68,9 +68,10 @@ pub struct Dolby {
 }
 
 impl Dolby {
-    /// Decodes a packet into `out`, left and right. Returns the sample rate.
-    pub fn decode(&mut self, mut data: &[u8], out: &mut Vec<f32>) -> Result<u32> {
-        let mut rate = 0;
+    /// Decodes a packet into `out`, for the speakers in `to` or, if it has no
+    /// more channels, for two. Returns how many it was for and the sample rate.
+    pub fn decode(&mut self, mut data: &[u8], to: Speakers, out: &mut Vec<f32>) -> Result<(usize, u32)> {
+        let (mut rate, mut speakers) = (0, 0);
         while let Some(f) = frame(data) {
             let Some(bytes) = data.get(..f.size).filter(|_| f.size > 0) else { break };
             data = &data[f.size..];
@@ -87,17 +88,24 @@ impl Dolby {
             let sample = EncodedAudioSample { decoded_range: range, data: bytes.to_vec() };
             let got = decoder.decode(&sample, &CancellationToken::new()).map_err(|e| Error::Decode(e.to_string()))?;
             let n = f.channels as usize;
+            let wide = n > 2 || f.lfe;
+            let count = if wide { to.count() } else { 2 };
+            if speakers != 0 && speakers != count {
+                // The rest is of another kind; it is heard from the next packet on.
+                break;
+            }
+            speakers = count;
             let s = &got.samples;
             if n == 1 {
                 out.extend(s.iter().flat_map(|&s| [s, s]));
-            } else if n == 2 && !f.lfe {
+            } else if !wide {
                 out.extend_from_slice(s);
             } else {
-                stereo(out, &places(f.mode, f.lfe), s.len() / n, |c, i| s[i * n + c]);
+                mix(out, &places(f.mode, f.lfe), to, s.len() / n, |c, i| s[i * n + c]);
             }
             rate = f.rate;
         }
-        if rate == 0 { Err(Error::Decode("no AC-3 frame".into())) } else { Ok(rate) }
+        if rate == 0 { Err(Error::Decode("no AC-3 frame".into())) } else { Ok((speakers, rate)) }
     }
 
     pub fn reset(&mut self) {

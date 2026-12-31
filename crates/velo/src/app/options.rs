@@ -1,3 +1,4 @@
+use super::files::open_sound;
 use super::*;
 
 fn aspect_names() -> [&'static str; ASPECTS.len()] {
@@ -41,7 +42,16 @@ fn slider_at(id: Setting, k: f32) -> f32 {
 
 impl Player {
     pub(super) fn set_audio_track(&mut self, stream: usize) {
-        let Some(p) = &self.pipeline else { return };
+        let Some(p) = &mut self.pipeline else { return };
+        // From stereo to surround sound or back: other speakers are needed.
+        let track = p.info.audio_tracks.iter().find(|a| a.index == stream);
+        if let Some((rate, channels)) = track.map(|a| (a.sample_rate, a.channels))
+            && !self.clock.is_heard_as(channels)
+            && let Ok(o) = open_sound(rate, channels, self.proxy.clone())
+        {
+            p.set_sink(Some(o.sink()));
+            self.clock.attach_audio(o);
+        }
         let text = match p.set_audio(stream) {
             Ok(()) => {
                 let i = p.info.audio_tracks.iter().position(|s| s.index == stream).unwrap_or(0);

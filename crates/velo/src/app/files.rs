@@ -18,7 +18,7 @@ impl Player {
         let mut audio_out = None;
         let mut no_device = None;
         let proxy_of_sound = self.proxy.clone();
-        let open_audio = |a: &velo_core::StreamInfo| match open_sound(a.sample_rate, proxy_of_sound) {
+        let open_audio = |a: &velo_core::StreamInfo| match open_sound(a.sample_rate, a.channels, proxy_of_sound) {
             Ok(o) => {
                 let sink = o.sink();
                 audio_out = Some(o);
@@ -125,8 +125,9 @@ impl Player {
             return;
         }
         let (Some(p), Some(stream)) = (&mut self.pipeline, self.audio_track) else { return };
-        let rate = p.info.audio_tracks.iter().find(|a| a.index == stream).map_or(48_000, |a| a.sample_rate);
-        match open_sound(rate, self.proxy.clone()) {
+        let track = p.info.audio_tracks.iter().find(|a| a.index == stream);
+        let (rate, channels) = track.map_or((48_000, 2), |a| (a.sample_rate, a.channels));
+        match open_sound(rate, channels, self.proxy.clone()) {
             Ok(o) => {
                 p.set_sink(Some(o.sink()));
                 if let Err(e) = p.set_audio(stream) {
@@ -363,8 +364,12 @@ pub fn spawn_window(file: Option<&std::path::Path>) {
 }
 
 /// Opens the sound device, which asks for another one when it is gone.
-fn open_sound(rate: u32, proxy: EventLoopProxy<Wake>) -> velo_core::Result<velo_audio::AudioOutput> {
-    velo_audio::AudioOutput::open(rate, move || {
+pub(super) fn open_sound(
+    rate: u32,
+    channels: u16,
+    proxy: EventLoopProxy<Wake>,
+) -> velo_core::Result<velo_audio::AudioOutput> {
+    velo_audio::AudioOutput::open(rate, channels, move || {
         let _ = proxy.send_event(Wake::SoundLost);
     })
 }

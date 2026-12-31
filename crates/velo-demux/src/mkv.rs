@@ -141,6 +141,7 @@ fn codec_of(id: &str) -> Codec {
         // Also with a kind behind it, as in "A_AC3/BSID9".
         id if id.starts_with("A_AC3") => Codec::Ac3,
         id if id.starts_with("A_EAC3") => Codec::Eac3,
+        "A_TRUEHD" => Codec::TrueHd,
         // DTS Express has no core to decode.
         "A_DTS/EXPRESS" => Codec::Unknown,
         id if id.starts_with("A_DTS") => Codec::Dts,

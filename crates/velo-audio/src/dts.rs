@@ -4,18 +4,13 @@
 use oxideav_dts::{CoreStreamDecoder, parse_frame_header};
 use velo_core::{Error, Result};
 
-use crate::mix::{Place, stereo};
+use crate::mix::{Place, Speakers, mix};
 
 const SYNC: [u8; 4] = [0x7f, 0xfe, 0x80, 0x01];
 
 /// The channels of an arrangement (AMODE) in the order they are coded in.
 fn places(mode: u8) -> &'static [Place] {
-    const L: Place = Place::LEFT;
-    const R: Place = Place::RIGHT;
-    const C: Place = Place::CENTRE;
-    const SL: Place = Place::SIDE_LEFT;
-    const SR: Place = Place::SIDE_RIGHT;
-    const B: Place = Place::BACK;
+    use Place::{Back as B, Centre as C, Left as L, Right as R, SideLeft as SL, SideRight as SR};
     match mode {
         0 => &[C],
         1..=4 => &[L, R],
@@ -39,11 +34,12 @@ pub struct Dts {
 }
 
 impl Dts {
-    /// Decodes a packet into `out`, left and right. Returns the sample rate.
-    pub fn decode(&mut self, mut data: &[u8], out: &mut Vec<f32>) -> Result<u32> {
+    /// Decodes a packet into `out`, for the speakers in `to` or, if it has no
+    /// more channels, for two. Returns how many it was for and the sample rate.
+    pub fn decode(&mut self, mut data: &[u8], to: Speakers, out: &mut Vec<f32>) -> Result<(usize, u32)> {
         const RATES: [u32; 16] = [0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 0, 0];
         let bad = |e: &dyn std::fmt::Display| Error::Decode(format!("dts: {e}"));
-        let mut rate = 0;
+        let (mut rate, mut speakers) = (0, 0);
         while data.starts_with(&SYNC) {
             let h = parse_frame_header(data).map_err(|e| bad(&e))?;
             let Some(frame) = data.get(..h.frame_size_bytes as usize).filter(|f| !f.is_empty()) else { break };
@@ -53,20 +49,34 @@ impl Dts {
             if self.inner.as_ref().is_none_or(|d| d.channel_count() != n) {
                 self.inner = Some(CoreStreamDecoder::new(n));
             }
-            let planes = self.inner.as_mut().expect("made above").decode_frame(frame, &h).map_err(|e| bad(&e))?;
-            let samples = planes.iter().map(Vec::len).min().unwrap_or(0);
+            let decoder = self.inner.as_mut().expect("made above");
+            let mut planes = decoder.decode_frame(frame, &h).map_err(|e| bad(&e))?;
             if planes.len() != n {
                 return Err(bad(&"channels missing"));
             }
+            let samples = planes.iter().map(Vec::len).min().unwrap_or(0);
+            let mut places = places.to_vec();
+            // The low effects come apart from the others.
+            let mut low = decoder.take_last_lfe_pcm();
+            if !low.is_empty() {
+                low.resize(samples, 0);
+                planes.push(low);
+                places.push(Place::Low);
+            }
+            let count = if places.len() > 2 { to.count() } else { 2 };
+            if speakers != 0 && speakers != count {
+                break;
+            }
+            speakers = count;
             let at = |c: usize, i: usize| planes[c][i] as f32 / 2_147_483_648.0;
-            match n {
+            match places.len() {
                 1 => out.extend((0..samples).flat_map(|i| [at(0, i); 2])),
                 2 => out.extend((0..samples).flat_map(|i| [at(0, i), at(1, i)])),
-                _ => stereo(out, places, samples, at),
+                _ => mix(out, &places, to, samples, at),
             }
             rate = RATES[h.sfreq_index as usize & 15];
         }
-        if rate == 0 { Err(bad(&"no core")) } else { Ok(rate) }
+        if rate == 0 { Err(bad(&"no core")) } else { Ok((speakers, rate)) }
     }
 
     pub fn reset(&mut self) {

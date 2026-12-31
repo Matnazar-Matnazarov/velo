@@ -16,6 +16,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use velo_core::{Error, Micros, Result};
 
+use crate::mix::{Speakers, mix};
 use crate::resample::Resampler;
 use crate::stretch::Stretch;
 
@@ -298,6 +299,11 @@ impl AudioSink {
         n == missing
     }
 
+    /// What sound with more than two channels is to be mixed for.
+    pub fn speakers(&self) -> Speakers {
+        Speakers::of(self.0.channels)
+    }
+
     /// How long the device takes from here to the ear.
     pub fn delay(&self) -> Micros {
         self.0.delay.load(Ordering::Relaxed)
@@ -357,21 +363,31 @@ pub struct AudioOutput {
     running: std::cell::Cell<bool>,
     /// The device is gone and will not take any more sound.
     lost: Arc<AtomicBool>,
+    /// Whether it was opened for sound with more than two channels. `None` if it
+    /// has no more than two speakers, which makes no difference then.
+    surround: Option<bool>,
 }
 
 impl AudioOutput {
-    /// Opens the default device, at `rate` Hz if it accepts that (no resampling).
+    /// Opens the default device, at `rate` Hz if it accepts that (no resampling),
+    /// for sound with this many channels: with more than two all speakers are
+    /// used, else the system knows best what to do with two of them.
     /// `on_lost` is called once if it goes away, as when headphones are pulled
     /// out or the sound server ends; what is there then has to be opened anew.
-    pub fn open(rate: u32, on_lost: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+    pub fn open(rate: u32, channels: u16, on_lost: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         let lost = Arc::new(AtomicBool::new(false));
         let on_lost = Arc::new(on_lost);
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or_else(|| Error::Unsupported("no audio device".into()))?;
         let def = device.default_output_config().map_err(|e| Error::Unsupported(format!("audio device: {e}")))?;
-        let channels = def.channels().clamp(1, 2);
+        let surround = channels > 2;
+        // ALSA alone has its speakers in another order.
+        let wide = Speakers::of(def.channels() as usize).count() as u16;
+        let many = wide > 2 && host.id().name() != "ALSA";
+        let wide = if surround && many { wide } else { 2 };
+        let narrow = def.channels().clamp(1, 2);
         let fmt = def.sample_format();
-        let try_rate = |r: u32| -> Result<(cpal::Stream, Arc<Shared>)> {
+        let attempt = |r: u32, channels: u16| -> Result<(cpal::Stream, Arc<Shared>)> {
             let config = cpal::StreamConfig { channels, sample_rate: r, buffer_size: cpal::BufferSize::Fixed(r / 20) };
             let shared = Arc::new(Shared::new(r, channels as usize));
             let (lost, on_lost) = (lost.clone(), on_lost.clone());
@@ -392,14 +408,30 @@ impl AudioOutput {
             }?;
             Ok((stream, shared))
         };
-        let (stream, shared) = match try_rate(rate) {
-            Ok(x) => x,
-            Err(e) => {
+        let try_rates = |channels: u16| {
+            attempt(rate, channels).or_else(|e| {
                 log::info!("audio: {rate} Hz not accepted ({e}), resampling to {} Hz", def.sample_rate());
-                try_rate(def.sample_rate())?
-            }
+                attempt(def.sample_rate(), channels)
+            })
         };
-        Ok(Self { stream, shared, running: std::cell::Cell::new(false), lost })
+        let (stream, shared) = if wide > 2 {
+            try_rates(wide).or_else(|e| {
+                log::warn!("audio: {wide} speakers not accepted ({e}), using two");
+                try_rates(narrow)
+            })?
+        } else {
+            try_rates(narrow)?
+        };
+        if surround {
+            log::info!("audio: {channels} channels for {} speakers", shared.channels);
+        }
+        Ok(Self { stream, shared, running: std::cell::Cell::new(false), lost, surround: many.then_some(surround) })
+    }
+
+    /// Whether the device was opened for sound of this kind; if not, it plays it
+    /// all the same, but may leave speakers silent.
+    pub fn is_for(&self, channels: u16) -> bool {
+        self.surround.is_none_or(|s| s == (channels > 2))
     }
 
     /// Whether the device is gone.
@@ -462,13 +494,18 @@ impl AudioOutput {
     }
 }
 
-/// A stereo device nobody hears, which is asked for sound by hand: for tests.
+/// A device nobody hears, which is asked for sound by hand: for tests.
 #[doc(hidden)]
 pub struct ManualDevice(Arc<Shared>);
 
 impl ManualDevice {
+    /// In stereo.
     pub fn new(rate: u32) -> Self {
-        let shared = Shared::new(rate, 2);
+        Self::with_speakers(rate, 2)
+    }
+
+    pub fn with_speakers(rate: u32, speakers: usize) -> Self {
+        let shared = Shared::new(rate, speakers);
         shared.paused.store(false, Ordering::Relaxed);
         Self(Arc::new(shared))
     }
@@ -482,10 +519,10 @@ impl ManualDevice {
     pub fn pull(&self, frames: usize) -> (Option<Micros>, usize) {
         let clock = || self.0.clock.lock().unwrap_or_else(|e| e.into_inner());
         *clock() = None;
-        let mut out = vec![0.0f32; frames * 2];
+        let mut out = vec![0.0f32; frames * self.0.channels];
         self.0.fill(&mut out, Duration::ZERO);
         let start = clock().map(|c| c.pos);
-        (start, out.chunks(2).filter(|f| f.iter().any(|s| *s != 0.0)).count())
+        (start, out.chunks(self.0.channels).filter(|f| f.iter().any(|s| *s != 0.0)).count())
     }
 }
 
@@ -524,10 +561,16 @@ fn map_channels(src: &[f32], sc: usize, dc: usize) -> Cow<'_, [f32]> {
     let frames = src.chunks_exact(sc);
     match (sc, dc) {
         (a, b) if a == b => src.into(),
-        (1, _) => src.iter().flat_map(|&s| std::iter::repeat_n(s, dc)).collect(),
+        (1, _) => src.iter().flat_map(|&s| [s, s].into_iter().chain(std::iter::repeat_n(0.0, dc - 2))).collect(),
         (_, 1) => frames.map(|f| f.iter().sum::<f32>() / sc as f32).collect(),
-        // Decoders give two channels at most, see `mix`.
-        _ => frames.flat_map(|f| [f[0], f[1]]).collect(),
+        // Two for a device with more speakers: the others are silent.
+        (2, _) => frames.flat_map(|f| f.iter().copied().chain(std::iter::repeat_n(0.0, dc - 2))).collect(),
+        // Mixed for another device, which has just been replaced.
+        _ => {
+            let mut out = Vec::new();
+            mix(&mut out, Speakers::of(sc).places(), Speakers::of(dc), src.len() / sc, |c, i| src[i * sc + c]);
+            out.into()
+        }
     }
 }
 
@@ -550,9 +593,35 @@ mod tests {
     }
 
     #[test]
-    fn mono_to_stereo() {
+    fn channels_for_every_device() {
         assert_eq!(*map_channels(&[0.5, -0.5], 1, 2), [0.5, 0.5, -0.5, -0.5]);
         assert_eq!(*map_channels(&[0.5, -0.5], 2, 1), [0.0]);
+        assert_eq!(*map_channels(&[0.5], 1, 6), [0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(*map_channels(&[0.5, -0.5], 2, 4), [0.5, -0.5, 0.0, 0.0]);
+        let six = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        assert_eq!(*map_channels(&six, 6, 8), [0.1, 0.2, 0.3, 0.4, 0.0, 0.0, 0.5, 0.6]);
+        assert_eq!(map_channels(&six, 6, 2).len(), 2);
+    }
+
+    /// Six channels go through resampling and another speed like two.
+    #[test]
+    fn six_speakers_keep_the_time() {
+        for (rate, speed) in [(48_000, 1.0), (44_100, 1.0), (48_000, 1.5)] {
+            let dev = ManualDevice::with_speakers(48_000, 6);
+            let sink = dev.sink();
+            assert_eq!(sink.speakers(), Speakers::of(6));
+            dev.0.speed.store(f32::to_bits(speed), Ordering::Relaxed);
+            dev.0.shape().stretch.set_speed(speed as f64);
+            let packet = vec![0.1f32; 1024 * 6];
+            for i in 0..500i64 {
+                let pts = i * 1024 * 1_000_000 / rate as i64;
+                sink.push(&packet, 6, rate, pts);
+                let queued = dev.0.ring().samples.len() / 6;
+                if let (Some(at), _) = dev.pull(queued) {
+                    assert!((-3_000..70_000).contains(&(pts - at)), "{rate} Hz, {speed}x, packet {i}: {} us", pts - at);
+                }
+            }
+        }
     }
 
     /// Ten minutes of packets on a device with another rate, with times rounded

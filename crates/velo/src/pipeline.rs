@@ -145,12 +145,13 @@ impl Pipeline {
         let mut no_sound = None;
         for a in order {
             match AudioDecoder::new(a) {
-                Ok(dec) => {
+                Ok(mut dec) => {
                     audio_info = Some(a.clone());
                     no_sound = None;
                     // As it comes out: HE-AAC has twice the rate of the file.
                     let out = StreamInfo { sample_rate: dec.rate, ..a.clone() };
                     if let Some(sink) = open_audio(&out) {
+                        dec.speakers = sink.speakers();
                         audio = Some(Audio { stream: a.index, decoder: dec, sink });
                     }
                     break;
@@ -236,7 +237,8 @@ impl Pipeline {
     pub fn set_audio(&self, stream: usize) -> Result<(), String> {
         let info = self.info.audio_tracks.iter().find(|s| s.index == stream).ok_or("no such track")?;
         let sink = self.sink.clone().ok_or("no audio device")?;
-        let decoder = AudioDecoder::new(info).map_err(|e| e.to_string())?;
+        let mut decoder = AudioDecoder::new(info).map_err(|e| e.to_string())?;
+        decoder.speakers = sink.speakers();
         let _ = self.cmd.send(Command::Audio(stream, Box::new(decoder), sink));
         Ok(())
     }

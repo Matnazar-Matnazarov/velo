@@ -487,6 +487,34 @@ pub fn dts(b: &[u8]) -> Option<AudioFrame> {
     Some(AudioFrame { size, header: 0, rate, channels, samples, layer: 0, config: [0; 2] })
 }
 
+/// A unit of TrueHD that tells what the stream is like, at the start of `b`.
+/// One in about a hundred does.
+pub fn truehd(b: &[u8]) -> Option<AudioFrame> {
+    // Channels each of these bits stands for: a pair or one.
+    const PAIRS: u32 = 0b0_0110_0111_1001;
+    let info = b.get(..32).filter(|b| b[4..8] == [0xf8, 0x72, 0x6f, 0xba])?;
+    let size = truehd_size(info)?;
+    let rate = info[8] >> 4;
+    let word = |at: usize| u16::from_be_bytes([info[at], info[at + 1]]) as u32;
+    // Five bits for six channels at most, or thirteen for more.
+    let places = match word(10) & 0x1fff {
+        0 => word(9) >> 7 & 0x1f,
+        all => all,
+    };
+    let channels = (places.count_ones() + (places & PAIRS).count_ones()) as u16;
+    if rate & 7 > 2 || channels == 0 {
+        return None;
+    }
+    let rate_of = if rate & 8 == 0 { 48_000 } else { 44_100 } << (rate & 7);
+    Some(AudioFrame { size, header: 0, rate: rate_of, channels, samples: 40 << (rate & 7), layer: 0, config: [0; 2] })
+}
+
+/// Bytes of the unit of TrueHD at the start of `b`.
+pub fn truehd_size(b: &[u8]) -> Option<usize> {
+    let size = (u16::from_be_bytes([*b.first()?, *b.get(1)?]) & 0xfff) as usize * 2;
+    (size > 4).then_some(size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
