@@ -132,7 +132,8 @@ fn subtitles_that_began_before_a_seek_are_read() {
         let at = last(b, &CUES);
         b.truncate(at);
     };
-    let changes: [(&str, &dyn Fn(&mut Vec<u8>)); 3] = [("tracks.mkv", &whole), ("tracks.mkv", &without_index), ("tracks.mp4", &whole)];
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut Vec<u8>));
+    let changes: [Change; 3] = [("tracks.mkv", &whole), ("tracks.mkv", &without_index), ("tracks.mp4", &whole)];
     for (name, change) in changes {
         let Some(mut d) = open(name, change) else { return };
         let v = video(&*d);

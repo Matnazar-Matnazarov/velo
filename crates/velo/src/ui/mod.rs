@@ -194,8 +194,10 @@ pub struct Osd {
     pub settings_open: bool,
     pub tab: u8,
     pub list_open: bool,
-    /// First item shown in the playlist panel.
+    /// First item shown in the playlist panel, and how far a finger has
+    /// dragged the list towards the next one.
     scroll: usize,
+    dragged: f32,
     pub help_open: bool,
     /// The right-button menu, while it is open.
     pub menu: Option<menu::Menu>,
@@ -230,6 +232,7 @@ impl Osd {
             tab: 0,
             list_open: false,
             scroll: 0,
+            dragged: 0.0,
             help_open: false,
             menu: None,
             window_buttons: true,
@@ -243,6 +246,12 @@ impl Osd {
     /// Shows the controls for a while (pointer moved, key pressed...).
     pub fn poke(&mut self) {
         self.active_until = Instant::now() + IDLE;
+    }
+
+    /// Shows the controls, or hides them if they are there (a tap).
+    pub fn toggle(&mut self) {
+        let now = Instant::now();
+        self.active_until = if self.shown > 0.5 && now < self.active_until { now } else { now + IDLE };
     }
 
     pub fn flash(&mut self, f: Flash) {

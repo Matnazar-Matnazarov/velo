@@ -40,6 +40,9 @@ Versions follow [Semantic Versioning](https://semver.org).
   recordings without an index, and those of browsers now have a length
 - After a seek the subtitles inside a video are there at once, also those that
   began before the place it went to
+- Touch screens: a tap shows the controls, two taps jump back or on, a drag
+  across seeks, one up or down changes the volume, two fingers zoom and holding
+  still opens the menu
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
 - SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a

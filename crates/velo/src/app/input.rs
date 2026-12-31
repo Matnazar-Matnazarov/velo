@@ -208,10 +208,7 @@ impl Player {
                 self.panning = true;
                 p.at = (x, y);
                 self.last_click = None;
-                let (w, h) = self.logical_size();
-                if let Some(r) = &self.renderer {
-                    r.pan(&mut self.view, (2.0 * dx / w, -2.0 * dy / h));
-                }
+                self.pan((dx, dy));
             }
             return;
         }
@@ -240,6 +237,10 @@ impl Player {
             let _ = self.window().drag_resize_window(d);
             return;
         }
+        self.press_at(event_loop, (x, y));
+    }
+
+    pub(super) fn press_at(&mut self, event_loop: &ActiveEventLoop, (x, y): (f32, f32)) {
         if let Some(w) = &self.welcome {
             match w.hit(x, y, self.logical_size(), self.osd.window_buttons) {
                 welcome::Hit::Open => self.pick_files(false),

@@ -11,6 +11,7 @@ mod keys;
 mod options;
 mod overlay;
 mod playback;
+mod touch;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,6 +105,9 @@ struct Player {
     press: Option<Press>,
     /// Release of the second click of a double-click does nothing.
     swallow_release: bool,
+    fingers: touch::Fingers,
+    /// Where playback was when a finger began to seek.
+    swiped_from: Option<Micros>,
     last_scrub: Instant,
     /// Timestamp of the picture on screen.
     shown_pts: Micros,
@@ -257,6 +261,8 @@ impl Player {
             painter: Painter::new(),
             press: None,
             swallow_release: false,
+            fingers: touch::Fingers::new(),
+            swiped_from: None,
             last_scrub: Instant::now(),
             shown_pts: 0,
             pointer_hidden: false,
@@ -504,6 +510,10 @@ impl ApplicationHandler<Wake> for Player {
                 self.on_right_press();
                 self.window().request_redraw();
             }
+            WindowEvent::Touch(t) => {
+                self.on_touch(event_loop, t);
+                self.window().request_redraw();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -528,6 +538,7 @@ impl ApplicationHandler<Wake> for Player {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.mind_fingers(event_loop);
         self.schedule(event_loop);
     }
 }
@@ -626,11 +637,7 @@ impl Player {
             self.pointer_hidden = hide;
             window.set_cursor_visible(!hide);
         }
-        let next = match (video, ui) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        match next {
+        match [video, ui, self.fingers.deadline()].into_iter().flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

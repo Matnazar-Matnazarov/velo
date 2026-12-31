@@ -391,12 +391,17 @@ impl Player {
 
     pub(super) fn scrub(&mut self, x: f32, force: bool) {
         let Some(d) = self.duration() else { return };
+        self.scrub_to((d as f64 * self.osd.seek_fraction(x) as f64) as Micros, force);
+    }
+
+    /// Seeks while something is being dragged: not more often than there is
+    /// time to show a picture, unless `force`d to.
+    pub(super) fn scrub_to(&mut self, t: Micros, force: bool) {
         let now = Instant::now();
         if !force && now - self.last_scrub < SCRUB_EVERY {
             return;
         }
         self.last_scrub = now;
-        let t = (d as f64 * self.osd.seek_fraction(x) as f64) as Micros;
         self.seek_to(t);
         self.shown_pts = t;
     }

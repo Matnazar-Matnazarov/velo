@@ -167,6 +167,20 @@ Not there yet: ASS styling, more than two speakers, TrueHD, network streams.
 
 </details>
 
+<details>
+<summary>On a touch screen</summary>
+
+| Gesture | Action |
+| --- | --- |
+| Tap | show / hide the controls |
+| Two taps on the left, on the right, in the middle | seek back, seek on, play / pause |
+| Drag left or right | seek |
+| Drag up or down | volume |
+| Two fingers | zoom and move the picture; one finger moves it while it is enlarged |
+| Hold | menu |
+
+</details>
+
 ## How it works
 
 ```mermaid

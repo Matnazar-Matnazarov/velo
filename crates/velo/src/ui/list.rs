@@ -94,6 +94,14 @@ impl Osd {
         self.scroll_list(0);
     }
 
+    /// The list follows a finger that has moved down by `by`.
+    pub fn drag_list(&mut self, by: f32) {
+        self.dragged -= by;
+        let items = (self.dragged / ITEM_H).trunc();
+        self.dragged -= items * ITEM_H;
+        self.scroll_list(items as isize);
+    }
+
     pub fn scroll_list(&mut self, by: isize) {
         let last = self.items.saturating_sub(self.list_layout().fit);
         self.scroll = self.scroll.saturating_add_signed(by).min(last);
