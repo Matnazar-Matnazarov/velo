@@ -11,6 +11,9 @@ mod picture;
 pub mod ui;
 mod view;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use picture::Picture;
 use velo_core::VideoFrame;
 
@@ -69,6 +72,9 @@ pub struct Renderer {
     /// Draws in a row that came to nothing.
     failures: u32,
     device: wgpu::Device,
+    /// The driver has given up on the device: after a crash of its own, an
+    /// update, or when the card was taken out.
+    lost: Arc<AtomicBool>,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     picture: Picture,
@@ -143,6 +149,18 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let mark = lost.clone();
+        device.set_device_lost_callback(move |reason, why| {
+            // Also called when the device is let go of at the end.
+            if matches!(reason, wgpu::DeviceLostReason::Unknown) {
+                log::warn!("the graphics device is lost: {why}");
+                mark.store(true, Ordering::Relaxed);
+            }
+        });
+        // An error would end the program otherwise. One picture is not worth
+        // that, and nothing works any more on a device that is lost.
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log::error!("graphics: {e}")));
 
         let caps = surface.get_capabilities(&adapter);
         // Video samples are already gamma-encoded: an sRGB surface would encode them twice.
@@ -172,12 +190,19 @@ impl Renderer {
             make_surface,
             failures: 0,
             device,
+            lost,
             queue,
             config,
             view: View::default(),
             adapter_name,
             has_r16,
         })
+    }
+
+    /// Whether nothing will be drawn any more: another renderer has to take
+    /// over, once this one is dropped.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -242,12 +267,20 @@ impl Renderer {
     /// caller should redraw later.
     pub fn draw(&mut self, overlay: &mut ui::Painter, pre_present: impl FnOnce()) -> bool {
         use wgpu::CurrentSurfaceTexture as T;
+        if self.is_lost() {
+            return false;
+        }
         let frame = match self.surface.get_current_texture() {
             T::Success(t) | T::Suboptimal(t) => t,
             // Nobody sees it; the system asks for a picture when that changes.
             T::Occluded => return true,
             other => {
                 self.failures += 1;
+                // Only now does it get to say that the device is lost.
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                if self.is_lost() {
+                    return false;
+                }
                 if self.failures > 3 {
                     // Not a passing thing: do not use up the CPU with trying.
                     std::thread::sleep(std::time::Duration::from_millis(50));

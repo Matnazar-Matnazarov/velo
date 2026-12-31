@@ -5,11 +5,13 @@
 
 mod context;
 mod files;
+mod graphics;
 mod input;
 mod keys;
 mod options;
 mod overlay;
 mod playback;
+mod touch;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +80,8 @@ pub enum Wake {
     Made(Made),
     /// The sound device is gone.
     SoundLost,
+    /// It is time to try for another graphics device.
+    Graphics,
 }
 
 struct Player {
@@ -101,6 +105,9 @@ struct Player {
     press: Option<Press>,
     /// Release of the second click of a double-click does nothing.
     swallow_release: bool,
+    fingers: touch::Fingers,
+    /// Where playback was when a finger began to seek.
+    swiped_from: Option<Micros>,
     last_scrub: Instant,
     /// Timestamp of the picture on screen.
     shown_pts: Micros,
@@ -147,6 +154,8 @@ struct Player {
     audio_track: Option<usize>,
     /// Failed attempts to find another sound device after one was lost.
     sound_tries: u32,
+    /// The same for the graphics device.
+    graphics_tries: u32,
     /// Loop points: start, and end once it is set.
     loop_ab: Option<(Micros, Option<Micros>)>,
     /// Playback stopped at the end of the A-B range; playing on starts at A.
@@ -252,6 +261,8 @@ impl Player {
             painter: Painter::new(),
             press: None,
             swallow_release: false,
+            fingers: touch::Fingers::new(),
+            swiped_from: None,
             last_scrub: Instant::now(),
             shown_pts: 0,
             pointer_hidden: false,
@@ -281,6 +292,7 @@ impl Player {
             subs: SubTracks::default(),
             audio_track: None,
             sound_tries: 0,
+            graphics_tries: 0,
             loop_ab: None,
             range_done: false,
             view: velo_render::View::default(),
@@ -349,10 +361,9 @@ impl ApplicationHandler<Wake> for Player {
                 return;
             }
         };
-        let size = window.inner_size();
-        match Renderer::new(event_loop.owned_display_handle(), window.clone(), size.width, size.height) {
-            Ok(r) => {
-                if let Some(p) = &self.pipeline {
+        match self.start_graphics(event_loop, &window) {
+            Ok(()) => {
+                if let (Some(p), Some(r)) = (&self.pipeline, &self.renderer) {
                     let audio = p
                         .info
                         .audio
@@ -370,10 +381,6 @@ impl ApplicationHandler<Wake> for Player {
                         r.adapter_name()
                     );
                 }
-                if r.supports_dmabuf() && std::env::var_os("VELO_NO_ZERO_COPY").is_none() {
-                    velo_core::ZERO_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                self.renderer = Some(r);
             }
             Err(e) => {
                 eprintln!("velo: GPU: {e}");
@@ -434,6 +441,7 @@ impl ApplicationHandler<Wake> for Player {
                     w.request_redraw();
                 }
             }
+            Wake::Graphics => self.renew_graphics(event_loop),
             Wake::Frames => {}
         }
     }
@@ -466,7 +474,11 @@ impl ApplicationHandler<Wake> for Player {
                 if let Some(r) = &mut self.renderer
                     && !r.draw(&mut self.painter, || window.pre_present_notify())
                 {
-                    window.request_redraw();
+                    if r.is_lost() {
+                        self.renew_graphics(event_loop);
+                    } else {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -498,6 +510,10 @@ impl ApplicationHandler<Wake> for Player {
                 self.on_right_press();
                 self.window().request_redraw();
             }
+            WindowEvent::Touch(t) => {
+                self.on_touch(event_loop, t);
+                self.window().request_redraw();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -522,6 +538,7 @@ impl ApplicationHandler<Wake> for Player {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.mind_fingers(event_loop);
         self.schedule(event_loop);
     }
 }
@@ -620,11 +637,7 @@ impl Player {
             self.pointer_hidden = hide;
             window.set_cursor_visible(!hide);
         }
-        let next = match (video, ui) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        match next {
+        match [video, ui, self.fingers.deadline()].into_iter().flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

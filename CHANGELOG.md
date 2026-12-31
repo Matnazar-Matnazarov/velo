@@ -28,6 +28,8 @@ Versions follow [Semantic Versioning](https://semver.org).
 - When headphones are pulled out or the sound server starts again, the video
   goes on and so does the sound, on the device that is there then. Before, the
   picture stood still
+- When the graphics driver crashes or is updated, the video goes on at the same
+  place instead of the program ending or the picture standing still
 - A video that was watched before starts right where it was left, without
   showing its beginning first
 - Keeping the pitch at speeds other than 1x takes a twentieth of the processor
@@ -39,6 +41,11 @@ Versions follow [Semantic Versioning](https://semver.org).
   the processor had to decode the rest of the film
 - Seeking in MKV and WebM lands on the nearest keyframe at once, also in
   recordings without an index, and those of browsers now have a length
+- After a seek the subtitles inside a video are there at once, also those that
+  began before the place it went to
+- Touch screens: a tap shows the controls, two taps jump back or on, a drag
+  across seeks, one up or down changes the volume, two fingers zoom and holding
+  still opens the menu
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
 - SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a
