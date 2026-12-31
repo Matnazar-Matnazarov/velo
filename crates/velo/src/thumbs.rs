@@ -98,6 +98,11 @@ impl Shelf {
         self.get(&key)
     }
 
+    /// The pictures are gone from the memory they were in.
+    pub fn forget_pictures(&mut self) {
+        self.tiles.clear();
+    }
+
     pub fn failed(&self, key: &Key) -> bool {
         self.failed.contains(key)
     }

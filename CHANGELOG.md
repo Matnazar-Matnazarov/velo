@@ -25,6 +25,8 @@ Versions follow [Semantic Versioning](https://semver.org).
 - When headphones are pulled out or the sound server starts again, the video
   goes on and so does the sound, on the device that is there then. Before, the
   picture stood still
+- When the graphics driver crashes or is updated, the video goes on at the same
+  place instead of the program ending or the picture standing still
 - A video that was watched before starts right where it was left, without
   showing its beginning first
 - Keeping the pitch at speeds other than 1x takes a twentieth of the processor
