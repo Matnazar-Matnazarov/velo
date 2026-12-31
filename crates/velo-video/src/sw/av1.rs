@@ -155,6 +155,7 @@ impl Av1Cpu {
             color: said.unwrap_or_default().or(self.codes).resolve(h as u32),
             strides: [w * bps, cw * bps, cw * bps],
             planes,
+            interlaced: false,
             gpu: None,
         })
     }

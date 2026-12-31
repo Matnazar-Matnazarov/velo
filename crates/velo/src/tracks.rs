@@ -157,6 +157,7 @@ mod tests {
             rotation: 0,
             pixel_aspect: 1.0,
             codes: Default::default(),
+            interlacing: None,
         }
     }
 

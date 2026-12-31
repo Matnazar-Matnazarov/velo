@@ -150,7 +150,8 @@ pub fn lacks_sets(s: &StreamInfo) -> bool {
 }
 
 /// Completes the colours the container gives with those in the stream, which
-/// count if the two disagree: they were there first.
+/// count if the two disagree: they were there first. Also whether there may be
+/// interlaced pictures.
 pub fn colours(s: &mut StreamInfo) {
     // The first sequence parameter set in the record.
     let found = match &s.extradata {
@@ -160,6 +161,7 @@ pub fn colours(s: &mut StreamInfo) {
     };
     if let Some(size) = found {
         s.codes = size.codes.or(s.codes);
+        s.interlacing = size.interlacing;
     }
 }
 
@@ -215,12 +217,14 @@ pub fn from_keyframe(s: &mut StreamInfo, data: &[u8]) -> bool {
     }
     let sps = if hevc { &sets[1] } else { &sets[0] };
     let Some(first) = sps.first() else { return false };
-    if let Some(Size { width, height, codes, .. }) = if hevc { bits::hevc_size(first) } else { bits::h264_size(first) } {
+    let picture = if hevc { bits::hevc_size(first) } else { bits::h264_size(first) };
+    if let Some(Size { width, height, codes, interlacing, .. }) = picture {
         // What the picture is shown at stays the same.
         let shown = (s.width as f64 * s.pixel_aspect as f64, s.height as f64);
         s.pixel_aspect = velo_core::pixel_aspect((width, height), shown);
         (s.width, s.height) = (width, height);
         s.codes = codes.or(s.codes);
+        s.interlacing = interlacing;
     }
     s.extradata = if lengths.is_none() {
         // Start codes: decoders find the sets on their own.
@@ -308,6 +312,7 @@ mod tests {
             rotation: 0,
             pixel_aspect: 1.0,
             codes: Default::default(),
+            interlacing: None,
         }
     }
 

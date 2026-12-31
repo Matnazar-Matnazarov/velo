@@ -70,6 +70,7 @@ impl VideoDecoder for H264Cpu {
             Ok(Some(f)) => {
                 let (w, h) = (f.width, f.height);
                 self.reorder.push(VideoFrame {
+                    interlaced: false,
                     gpu: None,
                     pts: p.pts,
                     width: w as u32,

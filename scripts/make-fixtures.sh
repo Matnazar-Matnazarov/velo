@@ -90,3 +90,19 @@ ffmpeg $small -vf $as_pq -pix_fmt yuv420p10le -c:v libvpx-vp9 -profile:v 2 $pq "
 ffmpeg $small -vf $as_pq -pix_fmt yuv420p10le -c:v libsvtav1 $pq "$d/color_pq_av1.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -an -c copy $pq "$d/color_said.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -an -c copy $pq "$d/color_said.mkv"
+
+# MPEG-2 in all it is found in, interlaced and not, with what ffmpeg makes of
+# the pictures next to it, and MPEG-1. The first two use every coding tool that
+# ffmpeg can write.
+moving="-f lavfi -i testsrc2=size=352x288:rate=50:duration=4,noise=alls=10:allf=t"
+fields="-vf tinterlace=interleave_top,fieldorder=tff -pix_fmt yuv420p -flags +ildct+ilme"
+tone="-f lavfi -i sine=frequency=440:duration=4:sample_rate=48000"
+pictures() { ffmpeg $q -idct faani -i "$1" -map 0:v -frames:v 40 -fps_mode passthrough -pix_fmt yuv420p -f rawvideo "$2"; }
+ffmpeg $q $moving $tone $tone $fields -map 0 -map 1 -map 2 -c:v mpeg2video -b:v 2M -bf 2 -g 12 -aspect 16:9 \
+  -c:a:0 ac3 -c:a:1 pcm_dvd -ac 2 -f vob "$d/mpeg2.vob"
+ffmpeg $q $moving $tone $fields -c:v mpeg2video -b:v 2M -bf 1 -g 12 -qmax 28 -alternate_scan 1 -intra_vlc 1 \
+  -non_linear_quant 1 -dc 10 -c:a mp2 "$d/mpeg2.ts"
+ffmpeg $q $moving $tone -vf fps=25 -c:v mpeg2video -b:v 2M -bf 2 -g 12 -pix_fmt yuv420p -c:a ac3 "$d/mpeg2.mkv"
+ffmpeg $q $moving $tone -vf fps=25 -c:v mpeg1video -b:v 1M -bf 2 -g 15 -pix_fmt yuv420p -c:a mp2 -f mpeg "$d/mpeg1.mpg"
+ffmpeg $q -i "$d/mpeg2.mkv" -an -c copy "$d/mpeg2.mp4"
+for f in mpeg2.vob mpeg2.ts mpeg2.mkv mpeg2.mp4 mpeg1.mpg; do pictures "$d/$f" "$d/$f.yuv"; done

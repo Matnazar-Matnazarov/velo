@@ -6,30 +6,27 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 
 use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 
-use crate::bits::{ac3, adts, dts, h264_size, hevc_size, mpeg_audio, nal_units};
+use crate::bits::{h264_size, hevc_size, nal_units};
+use crate::mpeg::{
+    Frames, Picture, Pictures, Piecewise, STEP, find_frame, find_key, frame_header, micros, mpeg2_header, stamps,
+    starts_intra,
+};
+use crate::read_full;
 
 const SYNC: u8 = 0x47;
 const CELL: usize = 188;
 /// How much of the start is read to learn about the streams.
 const PROBE: u64 = 12 << 20;
-/// How much is searched for a keyframe before looking further back.
-const STEP: u64 = 2 << 20;
 /// Largest picture kept; more than this means a damaged stream.
 const MAX_UNIT: usize = 32 << 20;
-/// Bytes needed to tell whether a sound frame starts, at most.
-const LONGEST_HEADER: usize = 12;
 /// Stands for a stream whose kind the tables do not give, until its data does.
 const GUESS: Codec = Codec::Pcm;
 /// Timestamps count in 90 kHz and start over after 33 bits (26.5 hours).
 const WRAP: i64 = 1 << 33;
-
-fn micros(ticks: i64) -> Micros {
-    (ticks as i128 * 100 / 9) as Micros
-}
 
 /// `raw` moved by whole turns of the counter to lie closest to `near`.
 fn unwrap(raw: i64, near: i64) -> i64 {
@@ -96,12 +93,7 @@ fn pes_header(b: &[u8]) -> Option<PesHeader> {
     if b.len() < 9 || b[..3] != [0, 0, 1] {
         return None;
     }
-    let stamp = |at: usize| -> Option<i64> {
-        let b = b.get(at..at + 5)?;
-        Some((b[0] as i64 >> 1 & 7) << 30 | (b[1] as i64) << 22 | (b[2] as i64 >> 1) << 15 | (b[3] as i64) << 7 | b[4] as i64 >> 1)
-    };
-    let pts = if b[7] & 0x80 != 0 { stamp(9) } else { None };
-    let dts = if b[7] & 0xc0 == 0xc0 { stamp(14) } else { pts };
+    let (pts, dts) = stamps(b, b[7] >> 6, 9);
     Some(PesHeader { pts, dts, data: 9 + b[8] as usize })
 }
 
@@ -116,8 +108,9 @@ struct Track {
     open: bool,
     /// Last timestamp, unwrapped.
     last: Option<i64>,
-    /// Sound left over from the unit before: frames may straddle units.
-    rest: Vec<u8>,
+    /// Units need not hold whole frames of sound, nor whole pictures of MPEG-2.
+    frames: Frames,
+    pictures: Pictures,
 }
 
 pub struct TsDemuxer {
@@ -133,6 +126,8 @@ pub struct TsDemuxer {
     streams: Vec<StreamInfo>,
     tracks: Vec<Track>,
     ready: VecDeque<Packet>,
+    /// On their way from a track to `ready`.
+    cut: Vec<Picture>,
     /// Timestamp that counts as the start of the media.
     base: i64,
     duration: Option<Micros>,
@@ -158,6 +153,7 @@ impl TsDemuxer {
             streams: Vec::new(),
             tracks: Vec::new(),
             ready: VecDeque::new(),
+            cut: Vec::new(),
             base: 0,
             duration: None,
             frame: 0,
@@ -185,7 +181,8 @@ impl TsDemuxer {
         self.ready.clear();
         for t in &mut self.tracks {
             t.unit.clear();
-            t.rest.clear();
+            t.frames.clear();
+            t.pictures.clear();
             (t.open, t.entry, t.last) = (false, false, None);
         }
         Ok(())
@@ -259,8 +256,19 @@ impl TsDemuxer {
                         rotation: 0,
                         pixel_aspect: 1.0,
                         codes: Codes::default(),
+                        interlacing: None,
                     });
-                    self.tracks.push(Track { pid, index, codec, unit: Vec::new(), entry: false, open: false, last: None, rest: Vec::new() });
+                    self.tracks.push(Track {
+                        pid,
+                        index,
+                        codec,
+                        unit: Vec::new(),
+                        entry: false,
+                        open: false,
+                        last: None,
+                        frames: Frames::default(),
+                        pictures: Pictures::default(),
+                    });
                 }
                 break;
             }
@@ -293,6 +301,12 @@ impl TsDemuxer {
                     let size = if s.codec == Codec::H264 { h264_size } else { hevc_size };
                     if let Some(v) = nal_units(&unit).find_map(size) {
                         (s.width, s.height, s.pixel_aspect, s.codes) = (v.width, v.height, v.pixel_aspect, v.codes);
+                        s.interlacing = v.interlacing;
+                    }
+                }
+                Codec::Mpeg2 if s.width == 0 => {
+                    if let Some(v) = mpeg2_header(&unit).map(|h| h.size) {
+                        (s.width, s.height, s.pixel_aspect, s.codes) = (v.width, v.height, v.pixel_aspect, v.codes);
                     }
                 }
                 Codec::Aac if s.sample_rate == 0 => {
@@ -319,7 +333,7 @@ impl TsDemuxer {
                 _ => {}
             }
             let known = self.streams.iter().zip(&firsts).all(|(s, f)| match s.codec {
-                Codec::H264 | Codec::Hevc => s.width != 0 && f.is_some(),
+                Codec::H264 | Codec::Hevc | Codec::Mpeg2 => s.width != 0 && f.is_some(),
                 Codec::Aac | Codec::Mp2 | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts => {
                     s.sample_rate != 0 && f.is_some()
                 }
@@ -367,6 +381,11 @@ impl TsDemuxer {
             }
         }
         Ok(None)
+    }
+
+    /// The track that places are looked for by: the pictures if there are any.
+    fn main(&self) -> usize {
+        self.tracks.iter().position(|t| is_video(t.codec)).unwrap_or(0)
     }
 
     /// First cell boundary at or before `pos`.
@@ -459,43 +478,26 @@ impl TsDemuxer {
             }
             Codec::Aac | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts => {
                 let Some(pts) = pts.or(t.last) else { return };
-                let kept = t.rest.len();
-                let mut data = std::mem::take(&mut t.rest);
-                data.extend_from_slice(&unit);
-                let mut at = 0;
-                // The time belongs to the first frame that starts in this unit.
-                let mut now = time(pts);
-                while at < data.len() {
-                    let Some(h) = frame_header(&data[at..], t.codec) else {
-                        // Maybe a header whose end is in the next unit.
-                        if data.len() - at < LONGEST_HEADER {
-                            break;
-                        }
-                        at += 1;
-                        continue;
-                    };
-                    let Some(frame) = data.get(at..at + h.size) else { break };
-                    let step = h.samples as i64 * 1_000_000 / h.rate as i64;
-                    let from_before = at < kept;
-                    let pts = if from_before { now - step } else { now };
-                    let body = if t.codec == Codec::Aac { &frame[h.header..] } else { frame };
-                    self.ready.push_back(Packet { stream: i, pts, dts: pts, duration: step, keyframe: true, data: body.to_vec() });
-                    if !from_before {
-                        now += step;
-                    }
-                    at += h.size;
-                }
-                t.rest = data.split_off(at.min(data.len()));
-                if t.rest.len() > 16 << 10 {
-                    t.rest.clear();
-                }
+                t.frames.push(&unit, t.codec, i, time(pts), &mut self.ready);
+            }
+            Codec::Mpeg2 => {
+                t.pictures.push(&unit, pts, &mut self.cut);
+                self.take_pictures(i);
             }
             _ => {}
         }
     }
 
-    /// Time of the first unit of `track` starting at or after `pos`.
-    fn time_after(&mut self, pos: u64, track: usize) -> Result<Option<Micros>> {
+    /// Pictures that have been cut out of the units of stream `i`.
+    fn take_pictures(&mut self, i: usize) {
+        let base = self.base;
+        self.ready.extend(self.cut.drain(..).map(|p| p.packet(i, base)));
+    }
+}
+
+impl Piecewise for TsDemuxer {
+    fn time_after(&mut self, pos: u64) -> Result<Option<Micros>> {
+        let track = self.main();
         self.go(self.cell_at(pos))?;
         while self.here() < pos + PROBE {
             let Some(at) = self.next_cell()? else { return Ok(None) };
@@ -509,9 +511,8 @@ impl TsDemuxer {
         Ok(None)
     }
 
-    /// The last entry point of `track` not after `to` that starts between
-    /// `from` and `end`: its position and time.
-    fn last_key(&mut self, from: u64, end: u64, track: usize, to: Micros) -> Result<Option<(u64, Micros)>> {
+    fn last_key(&mut self, from: u64, end: u64, to: Micros) -> Result<Option<(u64, Micros)>> {
+        let track = self.main();
         self.go(self.cell_at(from))?;
         let video = is_video(self.tracks[track].codec);
         let mut best = None;
@@ -558,21 +559,7 @@ impl TsDemuxer {
 }
 
 fn is_video(c: Codec) -> bool {
-    matches!(c, Codec::H264 | Codec::Hevc)
-}
-
-/// Reads until `b` is full or the file ends.
-fn read_full(f: &mut File, b: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < b.len() {
-        match f.read(&mut b[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(n)
+    matches!(c, Codec::H264 | Codec::Hevc | Codec::Mpeg2)
 }
 
 /// Streams of a program: number, kind, codec, language. Codecs this player does not
@@ -595,8 +582,9 @@ fn streams_of(s: &[u8]) -> Vec<(u16, StreamKind, Codec, Option<String>)> {
             0x84 | 0x87 | 0xa1 => (StreamKind::Audio, Codec::Eac3),
             // DTS and the two kinds of DTS-HD.
             0x82 | 0x85 | 0x86 => (StreamKind::Audio, Codec::Dts),
-            // MPEG-1, 2 and 4, VC-1; then LATM and TrueHD.
-            0x01 | 0x02 | 0x10 | 0xea => (StreamKind::Video, Codec::Unknown),
+            0x01 | 0x02 => (StreamKind::Video, Codec::Mpeg2),
+            // MPEG-4 and VC-1; then LATM and TrueHD.
+            0x10 | 0xea => (StreamKind::Video, Codec::Unknown),
             0x11 | 0x83 => (StreamKind::Audio, Codec::Unknown),
             // European broadcasts name AC-3, E-AC-3 and DTS in a descriptor.
             0x06 if let Some(codec) = tags(about).find_map(named) => (StreamKind::Audio, codec),
@@ -636,30 +624,13 @@ fn tags(mut d: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 }
 
 fn is_key(unit: &[u8], codec: Codec) -> bool {
+    if codec == Codec::Mpeg2 {
+        return starts_intra(unit);
+    }
     nal_units(unit).any(|n| match (codec, n.first()) {
         (Codec::H264, Some(h)) => h & 0x1f == 5,
         (Codec::Hevc, Some(h)) => (16..=21).contains(&(h >> 1 & 0x3f)),
         _ => false,
-    })
-}
-
-fn frame_header(b: &[u8], codec: Codec) -> Option<crate::bits::AudioFrame> {
-    match codec {
-        Codec::Aac => adts(b),
-        Codec::Ac3 | Codec::Eac3 => ac3(b),
-        Codec::Dts => dts(b),
-        _ => mpeg_audio(b),
-    }
-}
-
-fn find_frame(b: &[u8], codec: Codec) -> Option<crate::bits::AudioFrame> {
-    (0..b.len()).find_map(|at| {
-        let h = frame_header(&b[at..], codec)?;
-        // Followed by another one, or by the end: not a chance match.
-        let next = b.get(at + h.size..)?;
-        // What follows a DTS frame may be the rest of DTS-HD; its mark is long
-        // enough not to be a chance match either.
-        (codec == Codec::Dts || next.len() < 8 || frame_header(next, codec).is_some()).then_some(h)
     })
 }
 
@@ -688,39 +659,20 @@ impl Demuxer for TsDemuxer {
             if let Some(p) = self.ready.pop_front() {
                 return Ok(Some(p));
             }
-            let Some((i, unit, pts, dts, entry)) = self.next_unit()? else { return Ok(None) };
+            let Some((i, unit, pts, dts, entry)) = self.next_unit()? else {
+                // Pictures wait for what is shown before them.
+                for i in 0..self.tracks.len() {
+                    self.tracks[i].pictures.finish(&mut self.cut);
+                    self.take_pictures(i);
+                }
+                return Ok(self.ready.pop_front());
+            };
             self.queue(i, unit, pts, dts, entry);
         }
     }
 
     fn seek(&mut self, to: Micros) -> Result<Micros> {
-        let track = self.tracks.iter().position(|t| is_video(t.codec)).unwrap_or(0);
-        // Halve the file until the target is known to within a step.
-        let (mut low, mut high) = (self.first, self.len);
-        while high - low > STEP {
-            let mid = low + (high - low) / 2;
-            match self.time_after(mid, track)? {
-                Some(t) if t <= to => low = mid,
-                _ => high = mid,
-            }
-        }
-        // Then look back from there for an entry point.
-        let mut end = (high + STEP).min(self.len);
-        let mut from = low;
-        let found = loop {
-            if let Some(k) = self.last_key(from, end, track, to)? {
-                break Some(k);
-            }
-            if from <= self.first {
-                break None;
-            }
-            end = from;
-            from = from.saturating_sub(STEP * 2).max(self.first);
-        };
-        let (pos, t) = match found {
-            Some(k) => k,
-            None => (self.first, self.time_after(self.first, track)?.unwrap_or(0)),
-        };
+        let (pos, t) = find_key(self, self.first, self.len, to)?;
         self.go(pos)?;
         Ok(t)
     }

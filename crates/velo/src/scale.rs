@@ -134,7 +134,7 @@ mod tests {
         } else {
             ([widen(&[row, row].concat()), widen(&[128; 2]), widen(&[128; 2])], [4 * n, 2 * n, 2 * n])
         };
-        VideoFrame { pts: 0, width: 4, height: 2, format, color: Color::default(), planes, strides, gpu: None }
+        VideoFrame { pts: 0, width: 4, height: 2, format, color: Color::default(), planes, strides, interlaced: false, gpu: None }
     }
 
     fn reds(px: &[u8]) -> Vec<u8> {

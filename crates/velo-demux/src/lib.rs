@@ -1,4 +1,4 @@
-//! Container demuxers: Matroska/WebM and MP4/MOV.
+//! Container demuxers: Matroska/WebM, MP4/MOV, and the two of MPEG.
 
 mod bits;
 mod chapters;
@@ -6,6 +6,8 @@ mod ebml;
 mod mend;
 mod mkv;
 mod mp4;
+mod mpeg;
+mod ps;
 mod samples;
 mod ts;
 
@@ -17,6 +19,7 @@ use velo_core::{Demuxer, Error, Result};
 
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
+pub use ps::PsDemuxer;
 pub use ts::TsDemuxer;
 
 /// Opens a file, picking the demuxer from its first bytes (not its name).
@@ -31,10 +34,27 @@ pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
     if n >= 8 && matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide") {
         return Ok(Box::new(Mp4Demuxer::open(file)?));
     }
+    if ps::is_program_stream(&head[..n]) {
+        return Ok(Box::new(PsDemuxer::open(file)?));
+    }
     if ts::layout(&head[..n]).is_some() {
         return Ok(Box::new(TsDemuxer::open(file)?));
     }
     Err(Error::Unsupported(format!("unknown container: {}", path.display())))
+}
+
+/// Reads until `b` is full or the file ends.
+fn read_full(f: &mut File, b: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < b.len() {
+        match f.read(&mut b[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(n)
 }
 
 /// Fills `buf` from `offset` on, whatever the file's own position is.

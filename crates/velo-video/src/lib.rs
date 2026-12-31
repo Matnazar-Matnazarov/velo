@@ -4,6 +4,7 @@
 mod mediafoundation;
 pub mod nal;
 mod reorder;
+mod scan;
 pub mod sw;
 #[cfg(target_os = "linux")]
 pub mod vaapi;
@@ -30,6 +31,10 @@ pub fn on_gpu(name: &str) -> bool {
 /// Opens the best decoder for `stream`: the GPU when allowed and able,
 /// otherwise the CPU. Must be called on the thread that will decode.
 pub fn open(stream: &StreamInfo, mode: Mode) -> Result<Box<dyn VideoDecoder>> {
+    Ok(scan::mark(best(stream, mode)?, stream))
+}
+
+fn best(stream: &StreamInfo, mode: Mode) -> Result<Box<dyn VideoDecoder>> {
     if mode != Mode::Cpu {
         match gpu(stream, false) {
             Ok(d) => return Ok(d),
@@ -70,6 +75,7 @@ fn cpu(stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
     match stream.codec {
         Codec::H264 => Ok(Box::new(sw::h264::H264Cpu::new(stream)?)),
         Codec::Av1 => Ok(Box::new(sw::av1::Av1Cpu::new(stream)?)),
+        Codec::Mpeg2 => Ok(Box::new(sw::mpeg2::Mpeg2Cpu::new(stream)?)),
         // Windows sells or gives these away as extensions.
         c @ (Codec::Hevc | Codec::Vp9 | Codec::Vp8) if cfg!(windows) => {
             let name = if c == Codec::Hevc { "HEVC" } else { "VP9" };

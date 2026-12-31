@@ -2,7 +2,7 @@
 //! themselves: picture size and colours (H.264, HEVC) and sound frames (AAC,
 //! MP3, AC-3, DTS).
 
-use velo_core::Codes;
+use velo_core::{Codes, Interlacing};
 
 /// Reads bits, most significant first. Past the end everything is an error.
 struct Bits {
@@ -67,10 +67,11 @@ pub struct Size {
     pub height: u32,
     pub pixel_aspect: f32,
     pub codes: Codes,
+    pub interlacing: Option<Interlacing>,
 }
 
 impl Size {
-    fn sane(self) -> Option<Self> {
+    pub fn sane(self) -> Option<Self> {
         ((1..=16384).contains(&self.width) && (1..=16384).contains(&self.height)).then_some(self)
     }
 }
@@ -92,7 +93,7 @@ pub fn nal_units(b: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Offset after the first `00 00 01` at or after `from`.
-fn start_code(b: &[u8], from: usize) -> Option<usize> {
+pub fn start_code(b: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while i + 3 <= b.len() {
         match b[i + 2] {
@@ -137,7 +138,7 @@ pub fn h264_size(nal: &[u8]) -> Option<Size> {
             }
         }
     }
-    b.ue()?;
+    let number_bits = b.ue()?.min(12) as u8 + 4;
     match b.ue()? {
         0 => drop(b.ue()?),
         1 => {
@@ -155,9 +156,8 @@ pub fn h264_size(nal: &[u8]) -> Option<Size> {
     let across = b.ue()?.checked_add(1)?;
     let down = b.ue()?.checked_add(1)?;
     let frames_only = b.bit()?;
-    if frames_only == 0 {
-        b.skip(1);
-    }
+    let mixed = frames_only == 0 && b.bit()? == 1;
+    let interlacing = (frames_only == 0).then_some(Interlacing { mixed, number_bits, separate: separate == 1 });
     b.skip(1);
     let rows = 2 - frames_only;
     let (mut width, mut height) = (across.checked_mul(16)?, down.checked_mul(16 * rows)?);
@@ -169,7 +169,7 @@ pub fn h264_size(nal: &[u8]) -> Option<Size> {
         height = height.checked_sub(t.checked_add(d)?.checked_mul(uy)?)?;
     }
     let (pixel_aspect, codes) = display(&mut b);
-    Size { width, height, pixel_aspect, codes }.sane()
+    Size { width, height, pixel_aspect, codes, interlacing }.sane()
 }
 
 /// Pixel shape and colours from the start of the optional display part, which
@@ -248,7 +248,7 @@ pub fn hevc_size(nal: &[u8]) -> Option<Size> {
     }
     let (pixel_aspect, codes) = if hevc_tools(&mut b, layers).is_some() { display(&mut b) } else { Default::default() };
     let pixel_aspect = if pixel_aspect > 0.0 { pixel_aspect } else { 1.0 };
-    Size { width, height, pixel_aspect, codes }.sane()
+    Size { width, height, pixel_aspect, codes, interlacing: None }.sane()
 }
 
 /// Goes past what lies between the size and the display part of an HEVC

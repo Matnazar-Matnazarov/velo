@@ -395,6 +395,7 @@ fn copy_out(data: &[u8], pitch: usize, l: Layout) -> Option<VideoFrame> {
         color: Color::default(),
         strides: [w * b, uv_bytes, 0],
         planes: [y, uv, Vec::new()],
+        interlaced: false,
         gpu: None,
     })
 }
