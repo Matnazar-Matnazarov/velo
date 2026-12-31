@@ -43,13 +43,24 @@ pub enum Codec {
     WebVtt,
     /// Timed text in MP4 (tx3g).
     MovText,
+    /// Subtitles that are pictures: of Blu-rays, of DVDs and of European
+    /// television.
+    Pgs,
+    VobSub,
+    DvbSub,
     Unknown,
 }
 
 impl Codec {
-    /// Subtitles whose packets are text this player can show.
-    pub fn is_text(self) -> bool {
-        matches!(self, Self::SubRip | Self::Ass | Self::WebVtt | Self::MovText)
+    /// Subtitles this player can show.
+    pub fn is_subtitle(self) -> bool {
+        matches!(self, Self::SubRip | Self::Ass | Self::WebVtt | Self::MovText) || self.is_pictures()
+    }
+
+    /// Subtitles that are pictures. One is on until the next comes, which may
+    /// be empty.
+    pub fn is_pictures(self) -> bool {
+        matches!(self, Self::Pgs | Self::VobSub | Self::DvbSub)
     }
 }
 

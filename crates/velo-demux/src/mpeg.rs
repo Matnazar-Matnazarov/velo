@@ -14,6 +14,13 @@ const MAX_PICTURE: usize = 32 << 20;
 const MOST_HELD: usize = 100;
 
 /// Timestamps count in 90 kHz.
+/// How much of a file is looked through before the place of a seek for
+/// subtitles that are still on: five seconds, but not too much.
+pub fn subtitles_back(len: u64, duration: Option<Micros>) -> u64 {
+    let second = duration.map_or(0, |d| len as u128 * 1_000_000 / d.max(1) as u128);
+    (second * 5).min(16 << 20) as u64
+}
+
 pub fn micros(ticks: i64) -> Micros {
     (ticks as i128 * 100 / 9) as Micros
 }

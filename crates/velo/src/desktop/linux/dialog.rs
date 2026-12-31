@@ -43,7 +43,8 @@ async fn open_file() -> zbus::Result<Vec<PathBuf>> {
     let mut responses = MessageStream::for_match_rule(rule, &conn, None).await?;
 
     let video: Vec<(u32, &str)> = vec![(1, "video/*"), (1, "audio/x-matroska")];
-    let subs: Vec<(u32, &str)> = ["*.srt", "*.vtt", "*.ass", "*.ssa"].map(|p| (0, p)).into();
+    let kinds = velo_subs::KINDS.map(|k| format!("*.{k}"));
+    let subs: Vec<(u32, &str)> = kinds.iter().map(|k| (0, k.as_str())).collect();
     let filters = vec![(t().videos, video), (t().subtitles, subs)];
     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
     opts.insert("handle_token", Value::from(token.as_str()));

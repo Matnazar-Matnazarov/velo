@@ -8,13 +8,16 @@ use std::ops::Range;
 use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 
 use crate::bits::start_code;
-use crate::mpeg::{Frames, Picture, Pictures, Piecewise, STEP, find_frame, find_key, micros, mpeg2_header, stamps};
+use crate::disc::Disc;
+use crate::mpeg::{Frames, Picture, Pictures, Piecewise, STEP, find_frame, find_key, micros, mpeg2_header, stamps, subtitles_back};
 use crate::Source;
 
 /// How much of the start is read to learn about the streams: at least and at
 /// most. They are only known once something of them has come by.
 const PROBE: Range<u64> = 2 << 20..16 << 20;
 const READ: usize = 256 << 10;
+/// In how many more places subtitles are looked for, and how far from each.
+const LOOKS: (u64, u64) = (4, 4 << 20);
 
 /// Whether a file starts like this format, also on a Video CD.
 pub fn is_program_stream(head: &[u8]) -> bool {
@@ -29,6 +32,9 @@ struct Track {
     plain: Option<(u16, u32, u16)>,
     frames: Frames,
     pictures: Pictures,
+    /// What is there of a subtitle, and its time.
+    subtitle: Vec<u8>,
+    since: i64,
     last: Option<i64>,
 }
 
@@ -60,7 +66,8 @@ pub struct PsDemuxer {
 }
 
 impl PsDemuxer {
-    pub fn open(file: Source) -> Result<Self> {
+    /// `disc` is what the DVD says about this film.
+    pub(crate) fn open(file: Source, disc: Option<Disc>) -> Result<Self> {
         let len = file.size()?;
         let mut d = Self {
             file,
@@ -76,6 +83,11 @@ impl PsDemuxer {
             duration: None,
         };
         d.learn()?;
+        match disc {
+            Some(disc) => d.describe(disc),
+            None => d.find_subtitles()?,
+        }
+        d.sort();
         if !d.file.is_endless() {
             d.duration = d.find_end()?.map(|end| micros(end - d.base)).filter(|d| *d > 0);
         }
@@ -92,6 +104,7 @@ impl PsDemuxer {
         for t in &mut self.tracks {
             t.frames.clear();
             t.pictures.clear();
+            t.subtitle.clear();
             t.last = None;
         }
         Ok(())
@@ -163,35 +176,10 @@ impl PsDemuxer {
             }
             let Some(p) = self.next_piece()? else { break };
             let i = self.tracks.iter().position(|t| t.id == p.id).unwrap_or_else(|| {
-                self.tracks.push(Track {
-                    id: p.id,
-                    codec: Codec::Unknown,
-                    plain: None,
-                    frames: Frames::default(),
-                    pictures: Pictures::default(),
-                    last: None,
-                });
-                self.streams.push(StreamInfo {
-                    index: self.streams.len(),
-                    kind: if p.id >> 8 >= 0xe0 { StreamKind::Video } else { StreamKind::Audio },
-                    codec: Codec::Unknown,
-                    extradata: Extradata::None,
-                    width: 0,
-                    height: 0,
-                    sample_rate: 0,
-                    channels: 0,
-                    language: None,
-                    title: None,
-                    default: false,
-                    rotation: 0,
-                    pixel_aspect: 1.0,
-                    codes: Codes::default(),
-                    interlacing: None,
-                });
                 firsts.push(None);
-                self.streams.len() - 1
+                self.found(p.id)
             });
-            if let Some(pts) = p.pts {
+            if let Some(pts) = p.pts.filter(|_| !is_subtitle(p.id)) {
                 let f = firsts[i].get_or_insert(pts);
                 *f = pts.min(*f);
             }
@@ -199,17 +187,95 @@ impl PsDemuxer {
                 look(&self.buf[p.data], &mut self.streams[i], &mut self.tracks[i]);
             }
         }
-        // Pictures first, as in other containers; then by number.
-        let mut order: Vec<usize> = (0..self.tracks.len()).collect();
-        order.sort_by_key(|&i| (self.streams[i].kind != StreamKind::Video, self.tracks[i].id));
         self.base = firsts.iter().flatten().copied().min().unwrap_or(0);
+        if self.streams.is_empty() {
+            return Err(Error::Unsupported("no streams in this program stream".into()));
+        }
+        Ok(())
+    }
+
+    /// Pictures first, as in other containers; then by number.
+    fn sort(&mut self) {
+        let place = |id: u16| (id >> 8 < 0xe0, is_subtitle(id), id);
+        let mut order: Vec<usize> = (0..self.tracks.len()).collect();
+        order.sort_by_key(|&i| place(self.tracks[i].id));
         self.streams = order.iter().map(|&i| self.streams[i].clone()).collect();
-        self.tracks.sort_by_key(|t| (t.id >> 8 < 0xe0, t.id));
+        self.tracks.sort_by_key(|t| place(t.id));
         for (i, s) in self.streams.iter_mut().enumerate() {
             s.index = i;
         }
-        if self.streams.is_empty() {
-            return Err(Error::Unsupported("no streams in this program stream".into()));
+    }
+
+    /// Adds what the disc knows. It also has all of the subtitles, of which
+    /// the first may come late.
+    fn describe(&mut self, disc: Disc) {
+        for (id, _) in &disc.subtitles {
+            if self.tracks.iter().all(|t| t.id != *id) {
+                self.found(*id);
+            }
+        }
+        let known: Vec<_> = disc.sound.into_iter().chain(disc.subtitles).collect();
+        for (s, t) in self.streams.iter_mut().zip(&self.tracks) {
+            s.language = known.iter().find(|k| k.0 == t.id).and_then(|k| k.1.clone());
+            if s.kind == StreamKind::Subtitle {
+                s.extradata = Extradata::Raw(disc.about.clone().into_bytes());
+            }
+        }
+    }
+
+    /// Lists a stream that has not been seen before.
+    fn found(&mut self, id: u16) -> usize {
+        let (kind, codec) = match id {
+            _ if is_subtitle(id) => (StreamKind::Subtitle, Codec::VobSub),
+            0xe000.. => (StreamKind::Video, Codec::Unknown),
+            _ => (StreamKind::Audio, Codec::Unknown),
+        };
+        self.tracks.push(Track {
+            id,
+            codec,
+            plain: None,
+            frames: Frames::default(),
+            pictures: Pictures::default(),
+            subtitle: Vec::new(),
+            since: 0,
+            last: None,
+        });
+        self.streams.push(StreamInfo {
+            index: self.streams.len(),
+            kind,
+            codec,
+            extradata: Extradata::None,
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+            language: None,
+            title: None,
+            default: false,
+            rotation: 0,
+            pixel_aspect: 1.0,
+            codes: Codes::default(),
+            interlacing: None,
+        });
+        self.streams.len() - 1
+    }
+
+    /// A film may begin with minutes in which no one speaks: looks for
+    /// subtitles further on, too.
+    fn find_subtitles(&mut self) -> Result<()> {
+        if self.file.is_remote() || self.len < PROBE.end {
+            return Ok(());
+        }
+        for part in 1..=LOOKS.0 {
+            let from = self.len / (LOOKS.0 + 1) * part;
+            self.go(from)?;
+            while self.here() < from + LOOKS.1
+                && let Some(p) = self.next_piece()?
+            {
+                if is_subtitle(p.id) && self.tracks.iter().all(|t| t.id != p.id) {
+                    self.found(p.id);
+                }
+            }
         }
         Ok(())
     }
@@ -232,6 +298,22 @@ impl PsDemuxer {
         Ok(None)
     }
 
+    /// Subtitles that come shortly before `end` in the file.
+    fn subtitles_before(&mut self, end: u64) -> Result<VecDeque<Packet>> {
+        if self.file.is_remote() || !self.tracks.iter().any(|t| is_subtitle(t.id)) {
+            return Ok(VecDeque::new());
+        }
+        self.go(end.saturating_sub(subtitles_back(self.len, self.duration)))?;
+        while self.here() < end
+            && let Some(p) = self.next_piece()?
+        {
+            if is_subtitle(p.id) {
+                self.queue(p);
+            }
+        }
+        Ok(std::mem::take(&mut self.ready))
+    }
+
     /// Takes a piece apart into packets.
     fn queue(&mut self, p: Piece) {
         let Some(i) = self.tracks.iter().position(|t| t.id == p.id) else { return };
@@ -240,6 +322,22 @@ impl PsDemuxer {
         if t.codec == Codec::Mpeg2 {
             t.pictures.push(data, p.pts, &mut self.cut);
             self.ready.extend(self.cut.drain(..).map(|p| p.packet(i, base)));
+            return;
+        }
+        if t.codec == Codec::VobSub {
+            // One comes in several pieces, of which the first has the time.
+            if let Some(pts) = p.pts {
+                t.subtitle.clear();
+                t.since = pts;
+            } else if t.subtitle.is_empty() {
+                return;
+            }
+            t.subtitle.extend_from_slice(data);
+            let size = t.subtitle.first_chunk().map_or(usize::MAX, |&n| u16::from_be_bytes(n) as usize);
+            if t.subtitle.len() >= size {
+                let (pts, data) = (micros(t.since - base), std::mem::take(&mut t.subtitle));
+                self.ready.push_back(Packet { stream: i, pts, dts: pts, duration: 0, keyframe: true, data });
+            }
             return;
         }
         let Some(pts) = p.pts.or(t.last) else { return };
@@ -257,6 +355,11 @@ impl PsDemuxer {
             _ => t.frames.push(data, t.codec, i, time, &mut self.ready),
         }
     }
+}
+
+/// Subtitles of DVDs are pictures in a private stream.
+fn is_subtitle(id: u16) -> bool {
+    matches!(id, 0xbd20..=0xbd3f)
 }
 
 /// What a piece holds, its header read: the number within a private stream,
@@ -290,7 +393,8 @@ fn contents(b: &[u8]) -> Option<(u8, Option<i64>, usize)> {
             0x80..=0x8f | 0xc0..=0xcf => 4,
             // Samples. What they are like is still needed.
             0xa0..=0xaf => 4,
-            // Subtitles of DVDs are pictures; the rest is for menus.
+            0x20..=0x3f => 1,
+            // For menus.
             _ => return None,
         };
     }
@@ -452,7 +556,9 @@ impl Demuxer for PsDemuxer {
             return Err(Error::Unsupported("a stream without an end has no places to go to".into()));
         }
         let (pos, time) = find_key(self, 0, self.len, to)?;
+        let subtitles = self.subtitles_before(pos)?;
         self.go(pos)?;
+        self.ready = subtitles;
         Ok(time)
     }
 }

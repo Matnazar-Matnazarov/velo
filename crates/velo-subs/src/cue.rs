@@ -2,11 +2,14 @@
 //! files next to the video, and the text tracks inside Matroska and MP4 files.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use velo_core::{Codec, Micros, Packet};
 
+use crate::files::Pictures;
 use crate::fonts::Fonts;
+use crate::image::Image;
 use crate::style::{Script, entries, number};
 
 /// Something that is said, or written on the picture, for a while.
@@ -26,6 +29,8 @@ pub(crate) struct Line {
     pub text: Box<str>,
     /// Only for SubStation; the others look as the viewer likes.
     pub ass: Option<Ass>,
+    /// Instead of text.
+    pub image: Option<Arc<Image>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,13 +52,24 @@ impl Cue {
             start,
             end,
             id,
-            line: Line { text: text.into(), ass },
+            line: Line { text: text.into(), ass, image: None },
         }
     }
 
     /// Text as in a SubRip file.
     pub fn plain(start: Micros, end: Micros, text: &str) -> Option<Self> {
         Some(Self::new(start, end, marked(text)?, None))
+    }
+
+    pub(crate) fn image(start: Micros, end: Micros, image: Image) -> Self {
+        let mut c = Self::new(start, end, String::new(), None);
+        c.line.image = Some(image.into());
+        c
+    }
+
+    /// The end of the picture before.
+    pub(crate) fn nothing(at: Micros) -> Self {
+        Self::new(at, at, String::new(), None)
     }
 
     /// Has the fonts looked for that it needs.
@@ -80,6 +96,10 @@ pub struct Subtitles {
     cues: Vec<Cue>,
     /// When the last of all cues up to each of them ends.
     until: Vec<Micros>,
+    /// Whether they are pictures, of which one ends where the next begins.
+    pictures: bool,
+    /// Where those of a file come from.
+    file: Option<Pictures>,
     /// For SubStation: what its cues have in common.
     pub(crate) script: Script,
     pub name: String,
@@ -366,11 +386,21 @@ fn says(ass: &str) -> bool {
     !ass_words(ass).trim().is_empty() || ass.contains("\\p")
 }
 
+/// The endings of files with subtitles. Those of DVDs are two, of which either
+/// will do: `.idx` and `.sub`.
+pub const KINDS: [&str; 7] = ["srt", "vtt", "ass", "ssa", "idx", "sub", "sup"];
+
+/// Pictures are large. Those further away than this are read again before they
+/// are needed.
+const NEAR: Micros = 120_000_000;
+
+/// The ending of a name, in small letters.
+fn kind(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
 pub fn is_subtitle(p: &Path) -> bool {
-    let kinds = ["srt", "vtt", "ass", "ssa"];
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| kinds.contains(&e.to_ascii_lowercase().as_str()))
+    KINDS.contains(&kind(p).as_str())
 }
 
 impl Subtitles {
@@ -385,6 +415,11 @@ impl Subtitles {
             script,
             ..Self::default()
         }
+    }
+
+    /// A track inside a video that is made of pictures.
+    pub fn pictures(name: String) -> Self {
+        Self { name, pictures: true, ..Self::default() }
     }
 
     fn sorted(mut cues: Vec<Cue>, script: Script) -> Self {
@@ -411,6 +446,9 @@ impl Subtitles {
     /// Adds a cue read from the video. Cues come again after a seek back;
     /// ones already known are ignored.
     pub fn add(&mut self, cue: Cue) {
+        if self.pictures {
+            return self.add_picture(cue);
+        }
         let i = self.cues.partition_point(|c| c.start < cue.start);
         if !self.cues[i..]
             .iter()
@@ -420,6 +458,29 @@ impl Subtitles {
             self.cues.insert(i, cue);
             self.count_from(i);
         }
+    }
+
+    fn add_picture(&mut self, cue: Cue) {
+        let (start, end) = (cue.start, cue.end);
+        let i = self.cues.partition_point(|c| c.start < start);
+        for c in &mut self.cues[..i] {
+            c.end = c.end.min(start);
+        }
+        let mut same = self.cues[i..].iter_mut().take_while(|c| c.start == start);
+        match same.find(|c| c.line == cue.line) {
+            // Its end may be known better now.
+            Some(c) => c.end = end,
+            None => {
+                let after = self.cues.partition_point(|c| c.start <= start);
+                self.cues.insert(after, cue);
+            }
+        }
+        let next = self.cues.partition_point(|c| c.start <= start);
+        if let Some(until) = self.cues.get(next).map(|c| c.start) {
+            self.cues[i..next].iter_mut().for_each(|c| c.end = c.end.min(until));
+        }
+        self.cues.retain(|c| (c.start - start).abs() < NEAR);
+        self.count_from(0);
     }
 
     pub fn parse(text: &str) -> Self {
@@ -506,20 +567,42 @@ impl Subtitles {
         Self::sorted(cues, Script::parse(text))
     }
 
-    pub fn load(path: &Path) -> Option<Self> {
-        // Subtitles of the longest film are far smaller; this is something else.
-        if std::fs::metadata(path).ok()?.len() > 64 << 20 {
-            return None;
+    /// The tracks of a file: one, except for pictures of a DVD. None if there
+    /// is nothing in it.
+    pub fn load(path: &Path) -> Vec<Self> {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let of = |file, name| Self { file: Some(file), ..Self::pictures(name) };
+        let kind = kind(path);
+        if kind == "sup" {
+            return Pictures::of_blu_ray(path).map(|p| of(p, name(path))).into_iter().collect();
         }
-        let mut s = Self::parse(&decode(&std::fs::read(path).ok()?));
-        if s.cues.is_empty() {
-            return None;
+        let list = match kind.as_str() {
+            "sub" => ["idx", "IDX", "Idx"].iter().map(|e| path.with_extension(e)).find(|p| p.is_file()),
+            _ => None,
+        };
+        let path = list.as_deref().unwrap_or(path);
+        // Text of the longest film is far smaller; this is something else.
+        if std::fs::metadata(path).map_or(true, |m| m.len() > 64 << 20) {
+            return Vec::new();
         }
-        s.name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Some(s)
+        let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+        let text = decode(&bytes);
+        if list.is_some() || kind == "idx" {
+            let tracks = Pictures::of_dvd(&text, path).into_iter();
+            let called = |language: Option<String>| match language {
+                Some(l) => format!("{} ({l})", name(path)),
+                None => name(path),
+            };
+            return tracks.map(|(language, p)| of(p, called(language))).collect();
+        }
+        let s = Self { name: name(path), ..Self::parse(&text) };
+        if s.cues.is_empty() { Vec::new() } else { vec![s] }
+    }
+
+    /// Has what is needed for `t` read, if it comes from a file of its own.
+    pub fn come_to(&mut self, t: Micros) {
+        let cues = self.file.as_mut().map(|f| f.come_to(t, NEAR)).unwrap_or_default();
+        cues.into_iter().for_each(|c| self.add_picture(c));
     }
 
     /// Subtitle files next to `video` or in a folder for them: same stem,
@@ -561,7 +644,8 @@ impl Subtitles {
                     .unwrap_or_default();
                 // "ep1" must not pick up "ep10.srt".
                 let rest = name.strip_prefix(stem.as_ref());
-                is_subtitle(p) && rest.is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric()))
+                // The other half of an `.idx` is found by that.
+                is_subtitle(p) && kind(p) != "sub" && rest.is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric()))
             })
             .collect();
         found.sort_by_cached_key(|p| (p.as_os_str().len(), p.clone()));

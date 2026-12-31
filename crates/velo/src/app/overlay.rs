@@ -32,6 +32,7 @@ impl Player {
             }
             return;
         }
+        self.subs.come_to(self.shown_pts);
         // Most of the time there is only the picture: nothing to work out.
         if !self.osd.visible() && !self.info_on && self.stalled.is_none() && !self.subs.any(self.shown_pts) {
             return;

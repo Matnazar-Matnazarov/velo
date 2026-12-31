@@ -152,6 +152,9 @@ fn codec_of(id: &str) -> Codec {
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::SubRip,
         "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Codec::Ass,
         "S_TEXT/WEBVTT" => Codec::WebVtt,
+        "S_HDMV/PGS" => Codec::Pgs,
+        "S_VOBSUB" => Codec::VobSub,
+        "S_DVBSUB" => Codec::DvbSub,
         _ => Codec::Unknown,
     }
 }
@@ -518,7 +521,7 @@ impl MkvDemuxer {
         }
         let number = video.and_then(|v| tracks.iter().find(|t: &&Track| t.stream == v)).map(|t| t.number);
 
-        let texts: Vec<u64> = tracks.iter().filter(|t| streams[t.stream].codec.is_text()).map(|t| t.number).collect();
+        let texts: Vec<u64> = tracks.iter().filter(|t| streams[t.stream].codec.is_subtitle()).map(|t| t.number).collect();
 
         let mut demuxer = Self {
             subtitles: about.subtitles(&texts),
@@ -779,7 +782,7 @@ impl MkvDemuxer {
     /// Subtitles that come before `end` in the file and are still on at `to`.
     fn subtitles_before(&mut self, end: u64, to: Micros) -> VecDeque<Piece> {
         let mut found = VecDeque::new();
-        if !self.tracks.iter().any(|t| self.streams[t.stream].codec.is_text()) {
+        if !self.tracks.iter().any(|t| self.streams[t.stream].codec.is_subtitle()) {
             return found;
         }
         if self.subtitles.is_empty() {
@@ -816,9 +819,15 @@ impl MkvDemuxer {
     }
 
     fn keep_subtitle(&mut self, b: &Block, end: u64, to: Micros, found: &mut VecDeque<Piece>) {
-        let length = if b.duration > 0 { b.duration } else { SUBTITLE };
+        let codec = self.streams[self.tracks[b.track].stream].codec;
+        let length = match b.duration {
+            // Until the next; whoever draws them finds the last.
+            0 if codec.is_pictures() => SUBTITLES_BACK.0,
+            0 => SUBTITLE,
+            d => d,
+        };
         let on = b.pts <= to && b.pts + length > to;
-        if on && b.at < end && self.streams[self.tracks[b.track].stream].codec.is_text() {
+        if on && b.at < end && codec.is_subtitle() {
             self.laced.clear();
             self.open_block(b);
             found.append(&mut self.laced);
