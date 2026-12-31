@@ -4,6 +4,51 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+- HDR videos (HDR10 and HLG) and those with BT.2020 colours look right on an
+  ordinary screen: highlights keep their shape and hues stay what they are.
+  Before, they were pale and grey. Screenshots and the pictures over the seek
+  bar are done the same way
+- Pictures are sharper in a window larger than the video, and fine detail no
+  longer flickers in a smaller one. Colours sit exactly on what they belong to
+- Colours follow what the video or the file says instead of being guessed from
+  its height, and videos with the full range of brightness are no longer too
+  dark in the shadows and too bright in the lights
+- AV1 on the CPU decodes up to half as fast again: its threads no longer wait
+  for each other after every picture
+- Picture and sound stay together however long a video plays. Where the sound
+  card did not take the rate of the file, they drifted apart by about two
+  seconds an hour; that sound is also clearer now
+- A pause in the sound of a file is silence, not a jump of the picture, and
+  sound that starts later than the picture is waited for
+- On a computer too slow for a video the sound no longer breaks up: pictures are
+  left out instead, and the rest stay on time
+- When headphones are pulled out or the sound server starts again, the video
+  goes on and so does the sound, on the device that is there then. Before, the
+  picture stood still
+- A video that was watched before starts right where it was left, without
+  showing its beginning first
+- Keeping the pitch at speeds other than 1x takes a twentieth of the processor
+  time it did
+- MKV and WebM files that were cut off, as by a stopped download, play as far
+  as they go; before, they did not open at all. Behind a damaged place playback
+  goes on with the next keyframe instead of ending there
+- Seeking in many H.264 films no longer makes the graphics card give up. Before,
+  the processor had to decode the rest of the film
+- Seeking in MKV and WebM lands on the nearest keyframe at once, also in
+  recordings without an index, and those of browsers now have a length
+- Chapters of MP4 and MOV files are shown
+- An MP4 file with a place that cannot be read goes on behind it
+- SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a
+  `Subs` folder next to the video are found
+- Subtitles in Windows-1251 and UTF-16 are readable, lines that are on at the
+  same time are all shown, and "I <3 you" keeps its end
+- Shortcuts work on a Cyrillic keyboard layout, and holding a key that switches
+  something, such as `F`, no longer makes it flicker
+- Several windows no longer undo each other's settings, positions and recent
+  videos
+- A video opened from a terminal by its name alone is found again among the
+  recent ones, and the desktop shows the right address of files with spaces or
+  other special characters in their names
 - Plays MP4 and MKV files whose header lacks the parameter sets of H.264 or
   HEVC, as when a stream was saved as it came: they are taken from the
   pictures. Before, such a file "failed to fill whole buffer". `avc3` tracks

@@ -13,6 +13,7 @@ mod playlist;
 mod scale;
 mod settings;
 mod shot;
+mod store;
 mod subs;
 mod thumbs;
 mod tracks;
@@ -36,7 +37,7 @@ fn bench(path: PathBuf, mode: velo_video::Mode, seconds: f64) {
     // Measures decoding as the player does it: GPU frames stay on the GPU.
     let zero_copy = std::env::var_os("VELO_NO_ZERO_COPY").is_none();
     velo_core::ZERO_COPY.store(zero_copy, std::sync::atomic::Ordering::Relaxed);
-    let p = match Pipeline::start(path, mode, |_| None, || {}) {
+    let p = match Pipeline::start(path, mode, 0, |_| None, || {}) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("velo: {e}");
@@ -91,7 +92,11 @@ fn main() {
                 println!("velo {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            _ => paths.push(PathBuf::from(a)),
+            url => paths.push(match url.and_then(desktop::file_path) {
+                Some(file) => file,
+                // A video has to be found again from any folder.
+                None => std::path::absolute(&a).unwrap_or(a.into()),
+            }),
         }
     }
     if let Some(s) = bench_secs {

@@ -1,7 +1,7 @@
 //! H.264 on the CPU (rusty_h264, bit-exact with the reference decoder).
 
 use velo_core::{
-    ColorSpace, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame,
+    Color, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame,
 };
 use rusty_h264_decoder::Decoder;
 
@@ -20,7 +20,7 @@ pub struct H264Cpu {
     wait_key: bool,
     au: Vec<u8>,
     reorder: Reorder,
-    color: ColorSpace,
+    color: Color,
 }
 
 impl H264Cpu {
@@ -40,7 +40,7 @@ impl H264Cpu {
             wait_key: true,
             au: Vec::with_capacity(1 << 16),
             reorder: Reorder::new(4),
-            color: if stream.height >= 720 { ColorSpace::Bt709 } else { ColorSpace::Bt601 },
+            color: stream.color(),
         })
     }
 }
@@ -76,7 +76,6 @@ impl VideoDecoder for H264Cpu {
                     height: h as u32,
                     format: PixelFormat::I420,
                     color: self.color,
-                    full_range: false,
                     strides: [w, w / 2, w / 2],
                     planes: [f.y, f.u, f.v],
                 });

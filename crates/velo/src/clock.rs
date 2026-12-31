@@ -5,10 +5,11 @@
 //! stops advancing (it ended, or there is none) the system clock carries on
 //! alone, so the picture never freezes waiting for sound.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use velo_audio::{AudioOutput, MAX_VOLUME};
-use velo_core::Micros;
+use velo_core::{Micros, Playhead};
 
 /// Audio and system clocks may differ this much before the clock is moved.
 const MAX_DRIFT: Micros = 20_000;
@@ -27,6 +28,8 @@ pub struct Clock {
     /// (devices such as Bluetooth play it 100-300 ms later). Without this
     /// the picture runs ahead and is then pulled back, repeating a moment.
     hold_since: Option<Instant>,
+    /// Where the decode thread looks up what is due.
+    playhead: Arc<Playhead>,
 }
 
 /// Longest wait for sound after a seek before the clock runs anyway.
@@ -44,6 +47,20 @@ impl Clock {
             muted: false,
             speed: 1.0,
             hold_since: None,
+            playhead: Arc::default(),
+        }
+    }
+
+    /// Keeps `playhead` up to date from now on.
+    pub fn report_to(&mut self, playhead: Arc<Playhead>) {
+        self.playhead = playhead;
+    }
+
+    fn report(&self) {
+        if self.paused || self.hold_since.is_some() {
+            self.playhead.stand(self.base);
+        } else {
+            self.playhead.run(self.base, self.anchor, self.speed);
         }
     }
 
@@ -52,6 +69,20 @@ impl Clock {
         a.set_speed(self.speed);
         self.audio = Some(a);
         self.apply_volume();
+    }
+
+    /// Goes on without sound.
+    pub fn detach_audio(&mut self) {
+        let now = self.system_now();
+        self.audio = None;
+        self.last_audio = None;
+        self.hold_since = None;
+        self.set(now);
+    }
+
+    /// Whether there is a device that takes sound.
+    pub fn is_heard(&self) -> bool {
+        self.audio.as_ref().is_some_and(|a| !a.is_lost())
     }
 
     fn system_now(&self) -> Micros {
@@ -82,7 +113,7 @@ impl Clock {
                 }
                 _ => {
                     self.hold_since = None;
-                    self.anchor = Instant::now();
+                    self.set(self.base);
                 }
             }
         }
@@ -104,6 +135,7 @@ impl Clock {
     pub fn set(&mut self, pos: Micros) {
         self.base = pos;
         self.anchor = Instant::now();
+        self.report();
     }
 
     /// Jump after a seek: audio restarts from new samples, forget the old ones.
@@ -113,6 +145,9 @@ impl Clock {
         if self.audio.is_some() {
             self.hold_since = Some(Instant::now());
         }
+        // Nothing is late before the first picture from there is shown, which
+        // sets the clock again.
+        self.playhead.stand(pos);
     }
 
     pub fn paused(&self) -> bool {
@@ -128,6 +163,7 @@ impl Clock {
                 // Sound comes back after the device latency: wait for it here too.
                 self.hold_since = Some(Instant::now());
             }
+            self.report();
         }
     }
 
@@ -138,6 +174,7 @@ impl Clock {
             if let Some(a) = &self.audio {
                 a.set_paused(true);
             }
+            self.report();
         }
     }
 
@@ -206,6 +243,24 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_playhead_follows() {
+        let mut c = Clock::new();
+        let p = Arc::new(Playhead::default());
+        c.report_to(p.clone());
+        c.set(1_000_000);
+        assert_eq!(p.now(), Some((1_000_000, false)));
+        c.resume();
+        assert!(p.now().unwrap().1);
+        // During a seek nothing is late, until its picture is there.
+        c.reset_to(8_000_000);
+        assert_eq!(p.now(), Some((8_000_000, false)));
+        c.set(8_000_000);
+        assert!(p.now().unwrap().1);
+        c.pause();
+        assert!(!p.now().unwrap().1);
+    }
 
     #[test]
     fn paused_clock_stands_still() {

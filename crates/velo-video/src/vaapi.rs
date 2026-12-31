@@ -20,7 +20,7 @@ use cros_codecs::libva::{self, Display, Image, Surface, SurfacePool};
 use cros_codecs::video_frame::{ReadMapping, VideoFrame as CrosFrame, WriteMapping};
 use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
 use velo_core::{
-    Codec, ColorSpace, DmaBuf, DmaBufPlane, Error, Extradata, Micros, Packet, PixelFormat, Result, StreamInfo,
+    Codec, Codes, Color, DmaBuf, DmaBufPlane, Error, Extradata, Micros, Packet, PixelFormat, Result, StreamInfo,
     VideoDecoder, VideoFrame,
 };
 
@@ -102,7 +102,10 @@ pub struct Vaapi {
     wait_key: bool,
     buf: Vec<u8>,
     out: VecDeque<VideoFrame>,
-    color: ColorSpace,
+    color: Color,
+    /// What the container says about the colours, for a picture this high.
+    codes: Codes,
+    height: u32,
     name: &'static str,
     /// Always copy pictures to CPU memory.
     readable: bool,
@@ -165,7 +168,9 @@ impl Vaapi {
             wait_key: true,
             buf: Vec::with_capacity(1 << 16),
             out: VecDeque::new(),
-            color: if stream.height >= 720 { ColorSpace::Bt709 } else { ColorSpace::Bt601 },
+            color: stream.color(),
+            codes: stream.codes,
+            height: stream.height,
             name,
             readable: false,
             skip_before: Micros::MIN,
@@ -202,7 +207,6 @@ impl Vaapi {
             height: h,
             format: if ten_bit { PixelFormat::P010 } else { PixelFormat::Nv12 },
             color: self.color,
-            full_range: false,
             strides: [0; 3],
             planes: [Vec::new(), Vec::new(), Vec::new()],
             gpu: Some(Arc::new(DmaBuf { planes, lease: surface.lease() })),
@@ -246,7 +250,6 @@ impl Vaapi {
             height: res.1,
             format: if ten_bit { PixelFormat::P010 } else { PixelFormat::Nv12 },
             color: self.color,
-            full_range: false,
             strides: [w * bps, uv_bytes, 0],
             planes: [y, uv, Vec::new()],
             gpu: None,
@@ -338,6 +341,12 @@ impl VideoDecoder for Vaapi {
             }
             self.wait_key = false;
         }
+        if p.keyframe
+            && self.codec == Codec::Vp9
+            && let Some(codes) = crate::vp9::colours(&p.data)
+        {
+            self.color = codes.or(self.codes).resolve(self.height);
+        }
         self.buf.clear();
         if self.need_params {
             self.buf.extend_from_slice(&self.param_sets);
@@ -356,7 +365,11 @@ impl VideoDecoder for Vaapi {
     }
 
     fn disposable(&self, p: &Packet) -> bool {
-        matches!(self.codec, Codec::H264 | Codec::Hevc) && crate::nal::disposable(&p.data, self.len_size, self.codec == Codec::Hevc)
+        match self.codec {
+            Codec::H264 | Codec::Hevc => nal::disposable(&p.data, self.len_size, self.codec == Codec::Hevc),
+            Codec::Vp9 => crate::vp9::disposable(&p.data),
+            _ => false,
+        }
     }
 
     fn skip_before(&mut self, t: Micros) {

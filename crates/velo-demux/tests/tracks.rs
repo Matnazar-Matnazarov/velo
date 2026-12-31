@@ -34,6 +34,28 @@ fn mp4_tracks() {
     assert!(d.streams().iter().any(|s| s.kind == StreamKind::Subtitle && s.codec == Codec::MovText));
 }
 
+/// They are there twice; either will do.
+#[test]
+fn mp4_chapters() {
+    let Ok(bytes) = std::fs::read("/var/tmp/velo-fixtures/chapters.mp4") else {
+        return eprintln!("skip chapters.mp4: fixture missing");
+    };
+    for without in [None, Some(b"chap"), Some(b"chpl")] {
+        let mut bytes = bytes.clone();
+        if let Some(name) = without {
+            let at = bytes.windows(4).rposition(|w| w == name).unwrap();
+            bytes[at..at + 4].copy_from_slice(b"none");
+        }
+        let path = std::env::temp_dir().join(format!("velo-chapters-{}.mp4", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let d = velo_demux::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let chapters: Vec<_> = d.chapters().into_iter().map(|c| (c.start, c.title)).collect();
+        assert_eq!(chapters, [(0, "Kirish".to_string()), (2_000_000, "Asosiy qism".to_string())], "{without:?}");
+        assert!(d.streams().iter().all(|s| s.kind != StreamKind::Subtitle));
+    }
+}
+
 #[test]
 fn mp4_rotation_and_pixel_shape() {
     if let Some(d) = open("rotated.mp4") {

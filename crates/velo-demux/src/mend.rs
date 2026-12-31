@@ -7,7 +7,7 @@ use velo_core::{Codec, Extradata, StreamInfo};
 use crate::bits::{self, Size};
 
 /// Bytes of the sample entry of a picture before the boxes in it.
-const PICTURE: usize = 78;
+pub const PICTURE: usize = 78;
 /// Records without parameter sets, for NAL units with a length of 4 bytes.
 const NO_AVCC: [u8; 7] = [1, 0, 0, 0, 0xff, 0xe0, 0];
 const NO_HVCC: [u8; 23] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0, 3, 0];
@@ -149,6 +149,33 @@ pub fn lacks_sets(s: &StreamInfo) -> bool {
     }
 }
 
+/// Completes the colours the container gives with those in the stream, which
+/// count if the two disagree: they were there first.
+pub fn colours(s: &mut StreamInfo) {
+    // The first sequence parameter set in the record.
+    let found = match &s.extradata {
+        Extradata::Avcc(r) if avcc(r) == Some(true) => r.get(8..).and_then(bits::h264_size),
+        Extradata::Hvcc(r) if hvcc(r) == Some(true) => hevc_sps(r).and_then(bits::hevc_size),
+        _ => None,
+    };
+    if let Some(size) = found {
+        s.codes = size.codes.or(s.codes);
+    }
+}
+
+fn hevc_sps(record: &[u8]) -> Option<&[u8]> {
+    let mut at = 23;
+    for _ in 0..record[22] {
+        let kind = record.get(at)? & 0x3f;
+        let count = u16::from_be_bytes([*record.get(at + 1)?, *record.get(at + 2)?]) as usize;
+        if kind == 33 && count > 0 {
+            return record.get(at + 5..past_sets(record, at + 3, 1)?);
+        }
+        at = past_sets(record, at + 3, count)?;
+    }
+    None
+}
+
 /// The NAL units of a packet that has their lengths, in `size` bytes each.
 fn with_lengths(mut b: &[u8], size: usize) -> Option<Vec<&[u8]>> {
     let mut units = Vec::new();
@@ -188,11 +215,12 @@ pub fn from_keyframe(s: &mut StreamInfo, data: &[u8]) -> bool {
     }
     let sps = if hevc { &sets[1] } else { &sets[0] };
     let Some(first) = sps.first() else { return false };
-    if let Some(Size { width, height, .. }) = if hevc { bits::hevc_size(first) } else { bits::h264_size(first) } {
+    if let Some(Size { width, height, codes, .. }) = if hevc { bits::hevc_size(first) } else { bits::h264_size(first) } {
         // What the picture is shown at stays the same.
         let shown = (s.width as f64 * s.pixel_aspect as f64, s.height as f64);
         s.pixel_aspect = velo_core::pixel_aspect((width, height), shown);
         (s.width, s.height) = (width, height);
+        s.codes = codes.or(s.codes);
     }
     s.extradata = if lengths.is_none() {
         // Start codes: decoders find the sets on their own.
@@ -279,6 +307,7 @@ mod tests {
             default: true,
             rotation: 0,
             pixel_aspect: 1.0,
+            codes: Default::default(),
         }
     }
 

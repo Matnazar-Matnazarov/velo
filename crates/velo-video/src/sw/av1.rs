@@ -2,7 +2,7 @@
 
 use std::ptr::NonNull;
 
-use velo_core::{ColorSpace, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame};
+use velo_core::{Codes, Error, Extradata, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame};
 use rav1d::Dav1dResult;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
@@ -22,7 +22,8 @@ pub struct Av1Cpu {
     need_config: bool,
     wait_key: bool,
     out: std::collections::VecDeque<VideoFrame>,
-    color: ColorSpace,
+    /// What the container says about the colours.
+    codes: Codes,
 }
 
 // SAFETY: the context is only used through `&mut self`; rav1d's own worker
@@ -63,11 +64,11 @@ impl Av1Cpu {
             config,
             wait_key: true,
             out: Default::default(),
-            color: ColorSpace::Bt709,
+            codes: stream.codes,
         })
     }
 
-    /// Feeds one buffer, collecting pictures whenever the decoder is full.
+    /// Feeds one buffer, taking a picture out after every step.
     fn feed(&mut self, bytes: &[u8], pts: i64) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -81,47 +82,39 @@ impl Av1Cpu {
         // SAFETY: `dst` points at `bytes.len()` writable bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         data.m.timestamp = pts;
-        let mut spins = 0;
-        while data.sz > 0 {
+        let mut result = Ok(());
+        // A damaged file must not keep it here for ever.
+        for _ in 0..1000 {
             // SAFETY: ctx is open; data is valid.
-            match ok(unsafe { dav1d_send_data(self.ctx, Some(NonNull::from(&mut data))) }) {
-                Ok(()) => {}
-                Err(EAGAIN) => {
-                    // Full: take pictures out, then retry the rest of the data.
-                    self.collect()?;
-                    spins += 1;
-                    if spins > 1000 {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    // SAFETY: releases the buffer we created.
-                    unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
-                    return Err(Error::Decode(format!("dav1d_send_data: {e}")));
-                }
+            result = match ok(unsafe { dav1d_send_data(self.ctx, Some(NonNull::from(&mut data))) }) {
+                // Full: it takes the rest once a picture is out.
+                Ok(()) | Err(EAGAIN) => self.take().map(drop),
+                Err(e) => Err(Error::Decode(format!("dav1d_send_data: {e}"))),
+            };
+            if data.sz == 0 || result.is_err() {
+                break;
             }
         }
-        // SAFETY: as above (no-op when fully consumed).
+        // SAFETY: releases what is left of the buffer created above.
         unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
-        self.collect()
+        result
     }
 
-    fn collect(&mut self) -> Result<()> {
-        loop {
-            let mut pic = Dav1dPicture::default();
-            // SAFETY: ctx is open; pic is a valid out-pointer.
-            match ok(unsafe { dav1d_get_picture(self.ctx, Some(NonNull::from(&mut pic))) }) {
-                Ok(()) => {
-                    let f = self.convert(&pic);
-                    // SAFETY: pic was filled by dav1d_get_picture.
-                    unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
-                    if let Some(f) = f {
-                        self.out.push_back(f);
-                    }
-                }
-                Err(EAGAIN) => return Ok(()),
-                Err(e) => return Err(Error::Decode(format!("dav1d_get_picture: {e}"))),
+    /// Takes out the next picture; `false` if none is ready. Asking twice in a
+    /// row makes the decoder finish all it is working on, which leaves its
+    /// threads without work: only the end of the video is worth that.
+    fn take(&mut self) -> Result<bool> {
+        let mut pic = Dav1dPicture::default();
+        // SAFETY: ctx is open; pic is a valid out-pointer.
+        match ok(unsafe { dav1d_get_picture(self.ctx, Some(NonNull::from(&mut pic))) }) {
+            Ok(()) => {
+                self.out.extend(self.convert(&pic));
+                // SAFETY: pic was filled by dav1d_get_picture.
+                unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
+                Ok(true)
             }
+            Err(EAGAIN) => Ok(false),
+            Err(e) => Err(Error::Decode(format!("dav1d_get_picture: {e}"))),
         }
     }
 
@@ -147,13 +140,19 @@ impl Av1Cpu {
                 plane.extend_from_slice(src);
             }
         }
+        // SAFETY: the picture keeps its header alive.
+        let said = pic.seq_hdr.map(|h| unsafe { h.as_ref() }).map(|h| Codes {
+            primaries: h.pri as u8,
+            transfer: h.trc as u8,
+            matrix: h.mtrx as u8,
+            full_range: Some(h.color_range != 0),
+        });
         Some(VideoFrame {
             pts: pic.m.timestamp,
             width: w as u32,
             height: h as u32,
             format: if hbd { PixelFormat::I420P10 } else { PixelFormat::I420 },
-            color: self.color,
-            full_range: false,
+            color: said.unwrap_or_default().or(self.codes).resolve(h as u32),
             strides: [w * bps, cw * bps, cw * bps],
             planes,
             gpu: None,
@@ -199,7 +198,15 @@ impl VideoDecoder for Av1Cpu {
     }
 
     fn drain(&mut self) {
-        let _ = self.collect();
+        // Pictures after a damaged one are still good.
+        let mut damaged = 0;
+        while damaged < 8 {
+            match self.take() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => damaged += 1,
+            }
+        }
     }
 
     fn reset(&mut self) {

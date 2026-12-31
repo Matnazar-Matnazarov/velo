@@ -26,6 +26,12 @@ ffmpeg $q -i "$d/h264_high.mp4" -f lavfi -i sine=frequency=880:duration=5 -i "$t
   -metadata:s:a:0 language=uzb -metadata:s:a:1 language=eng -metadata:s:a:1 title=Commentary \
   -metadata:s:s:0 language=uzb -metadata:s:s:1 language=eng "$d/tracks.mkv"
 ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a -map 0:s:0 -c:v copy -c:a copy -c:s mov_text -map_chapters -1 "$d/tracks.mp4"
+ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a:0 -c copy "$d/chapters.mp4"
+# Pictures after a keyframe that name ones before it, as in many films.
+ffmpeg $q -f lavfi -i testsrc2=s=640x360:r=30:d=10 -pix_fmt yuv420p -c:v libx264 -preset slow \
+  -x264-params open-gop=1:bframes=3:b-pyramid=normal:keyint=30:min-keyint=30:ref=4 "$d/open_gop.mp4"
+ffmpeg $q -f lavfi -i testsrc2=s=640x360:r=30:d=10 -pix_fmt yuv420p -c:v libx265 -preset medium -tag:v hvc1 \
+  -x265-params log-level=error:open-gop=1:bframes=4:keyint=30:min-keyint=30:ref=4 "$d/open_gop_hevc.mp4"
 ffmpeg $q -display_rotation:v:0 -90 -i "$d/h264_high.mp4" -c copy "$d/rotated.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -vf scale=720:576,setsar=64/45 -c:v libx264 -c:a copy "$d/anamorphic.mp4"
 
@@ -64,3 +70,23 @@ ffmpeg $q -i "$d/h264.ts" -c copy "$d/inband.mp4"
 ffmpeg $q -i "$d/h264.ts" -c copy -bsf:a aac_adtstoasc -movflags frag_keyframe+empty_moov "$d/inband_fragments.mp4"
 ffmpeg $q -i "$d/h264.ts" -c copy "$d/inband.mkv"
 ffmpeg $q -i "$d/hevc.m2ts" -c copy "$d/inband_hevc.mp4"
+
+# Colours: ordinary ones that are not what the size suggests, the full range,
+# and HDR of both kinds, as every codec writes them; then said by the file alone.
+bars="-hide_banner -loglevel error -y -f lavfi -i smptebars=size=1280x720:rate=30:duration=1"
+small="-hide_banner -loglevel error -y -f lavfi -i smptebars=size=320x180:rate=30:duration=1"
+pq="-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"
+hlg="-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv"
+ffmpeg $bars -vf scale=out_color_matrix=bt601:out_range=tv -pix_fmt yuv420p -c:v libx264 \
+  -color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m -color_range tv "$d/color_601.mp4"
+ffmpeg $small -vf scale=out_color_matrix=bt709:out_range=pc -pix_fmt yuv420p -c:v libx264 \
+  -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range pc "$d/color_full.mkv"
+ffmpeg $small -pix_fmt yuv420p10le -c:v libx265 $pq \
+  -x265-params log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited "$d/color_pq.mkv"
+ffmpeg $small -pix_fmt yuv420p10le -c:v libx265 $hlg \
+  -x265-params log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited "$d/color_hlg.mp4"
+as_pq=setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv
+ffmpeg $small -vf $as_pq -pix_fmt yuv420p10le -c:v libvpx-vp9 -profile:v 2 $pq "$d/color_pq.webm"
+ffmpeg $small -vf $as_pq -pix_fmt yuv420p10le -c:v libsvtav1 $pq "$d/color_pq_av1.mp4"
+ffmpeg $q -i "$d/h264_high.mp4" -an -c copy $pq "$d/color_said.mp4"
+ffmpeg $q -i "$d/h264_high.mp4" -an -c copy $pq "$d/color_said.mkv"

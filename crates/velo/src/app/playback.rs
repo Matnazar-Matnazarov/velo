@@ -12,6 +12,14 @@ impl Player {
         // The decode thread numbers seeks the same way, so frames from before
         // this seek are recognised and dropped without waiting for a reply.
         self.generation += 1;
+        self.land_at(to);
+        if let Some(m) = &mut self.media {
+            m.seeked(to);
+        }
+    }
+
+    /// Shows the picture at `to` next, which the decoder is on its way to.
+    pub(super) fn land_at(&mut self, to: Micros) {
         self.next = None;
         let now = Instant::now();
         self.rapid_seek = self.seek_started.is_some_and(|t| now - t < Duration::from_millis(400));
@@ -26,9 +34,6 @@ impl Player {
         self.ended = false;
         self.range_done = false;
         self.clock.reset_to(to);
-        if let Some(m) = &mut self.media {
-            m.seeked(to);
-        }
     }
 
     /// The next picture of the current seek, if the decoder has one ready.

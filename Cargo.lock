@@ -2867,6 +2867,7 @@ version = "0.3.0"
 dependencies = [
  "log",
  "matroska-demuxer",
+ "miniz_oxide 0.8.9",
  "re_mp4",
  "velo-core",
 ]

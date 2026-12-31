@@ -6,6 +6,7 @@
 mod context;
 mod files;
 mod input;
+mod keys;
 mod options;
 mod overlay;
 mod playback;
@@ -20,7 +21,7 @@ use velo_render::ui::{Icon, Painter};
 use velo_render::{Aspect, Renderer, Turn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
@@ -75,6 +76,8 @@ pub enum Wake {
     Shot(Result<shot::Saved, String>),
     /// A cover, a frame of the A-B range or a picture of a preview.
     Made(Made),
+    /// The sound device is gone.
+    SoundLost,
 }
 
 struct Player {
@@ -119,8 +122,6 @@ struct Player {
     media: Option<desktop::MediaControls>,
     media_at: Instant,
     url: String,
-    positions: library::Positions,
-    recent: library::Recent,
     /// The compositor lays out the windows itself.
     tiled: bool,
     /// Start screen, while no video is open.
@@ -144,6 +145,8 @@ struct Player {
     subs: SubTracks,
     /// Stream index of the audio track playing.
     audio_track: Option<usize>,
+    /// Failed attempts to find another sound device after one was lost.
+    sound_tries: u32,
     /// Loop points: start, and end once it is set.
     loop_ab: Option<(Micros, Option<Micros>)>,
     /// Playback stopped at the end of the A-B range; playing on starts at A.
@@ -264,8 +267,6 @@ impl Player {
             media: None,
             media_at: Instant::now(),
             url: String::new(),
-            positions: library::Positions::load(),
-            recent: library::Recent::load(),
             tiled: desktop::tiles_windows(),
             welcome: None,
             playlist: Playlist::default(),
@@ -279,6 +280,7 @@ impl Player {
             broken: None,
             subs: SubTracks::default(),
             audio_track: None,
+            sound_tries: 0,
             loop_ab: None,
             range_done: false,
             view: velo_render::View::default(),
@@ -393,7 +395,7 @@ impl ApplicationHandler<Wake> for Player {
         self.window = Some(window);
         self.osd.window_buttons = self.window_buttons();
         if self.pipeline.is_some() {
-            self.resume_position();
+            self.greet();
         } else {
             self.show_welcome(failed);
         }
@@ -426,6 +428,12 @@ impl ApplicationHandler<Wake> for Player {
                 self.osd.flash(Flash::Text(text));
             }
             Wake::Made(m) => self.on_made(m),
+            Wake::SoundLost => {
+                self.reopen_sound();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             Wake::Frames => {}
         }
     }
@@ -461,8 +469,12 @@ impl ApplicationHandler<Wake> for Player {
                     window.request_redraw();
                 }
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } => {
-                self.on_key(event_loop, &logical_key);
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let key = keys::latin(event.logical_key, event.physical_key, self.modifiers.shift_key());
+                if event.repeat && !keys::repeats(&key) {
+                    return;
+                }
+                self.on_key(event_loop, &key);
                 self.window().request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {

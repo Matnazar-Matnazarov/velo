@@ -7,8 +7,9 @@ mod dolby;
 mod dts;
 mod mix;
 mod output;
+mod resample;
 mod vorbis;
 pub mod stretch;
 
 pub use decode::AudioDecoder;
-pub use output::{AudioOutput, AudioSink, MAX_VOLUME, Push};
+pub use output::{AudioOutput, AudioSink, MAX_VOLUME, ManualDevice, Push};

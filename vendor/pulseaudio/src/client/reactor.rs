@@ -442,6 +442,12 @@ impl Reactor {
                     log::error!("unknown stream: {channel}");
                 }
             }
+            // With the state goes `eof_notify`, which ends `play_all`; it would
+            // wait for ever for a stream the server has given up.
+            protocol::Command::PlaybackStreamKilled(channel) => {
+                log::debug!("stream killed: {channel}");
+                state.playback_streams.remove(&channel);
+            }
             _ => log::debug!("ignoring unexpected command: {cmd:?}"),
         }
     }

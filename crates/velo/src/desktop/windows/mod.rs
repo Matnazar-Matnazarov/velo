@@ -71,6 +71,11 @@ pub fn file_url(_path: &Path) -> String {
     String::new()
 }
 
+/// Windows passes paths, never addresses.
+pub fn file_path(_url: &str) -> Option<PathBuf> {
+    None
+}
+
 /// The locale of the user, such as `ru-RU`.
 pub fn locale() -> String {
     let mut name = [0u16; 85];

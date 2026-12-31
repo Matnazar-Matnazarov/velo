@@ -3,7 +3,13 @@
 //! All timestamps are microseconds (`i64`) from the start of the media, so
 //! nothing downstream has to know about container time bases.
 
+mod color;
+mod playhead;
+
 use std::fmt;
+
+pub use color::{Codes, Color, ColorSpace, Cube, Transfer};
+pub use playhead::Playhead;
 
 /// Microseconds.
 pub type Micros = i64;
@@ -106,9 +112,18 @@ pub struct StreamInfo {
     pub rotation: u16,
     /// Displayed width of a pixel divided by its height (1.0 = square).
     pub pixel_aspect: f32,
+    /// What the file says about its colours.
+    pub codes: Codes,
 }
 
 impl StreamInfo {
+    /// What the numbers of its pictures stand for.
+    pub fn color(&self) -> Color {
+        // VP8 knows only one kind, whatever the size.
+        let usual = Codes { matrix: if self.codec == Codec::Vp8 { 6 } else { 2 }, ..Codes::default() };
+        self.codes.or(usual).resolve(self.height)
+    }
+
     /// Picture size as it should look: pixel shape and rotation applied.
     pub fn display_size(&self) -> (f64, f64) {
         let (w, h) = (self.width as f64 * self.pixel_aspect as f64, self.height as f64);
@@ -170,14 +185,6 @@ impl PixelFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ColorSpace {
-    Bt601,
-    #[default]
-    Bt709,
-    Bt2020,
-}
-
 /// Set when the renderer can show pictures straight from GPU memory
 /// (DMA-BUF import). Decoders then hand out [`DmaBuf`] frames instead of
 /// copying pixels to the CPU. Cleared again if an import ever fails.
@@ -215,8 +222,7 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    pub color: ColorSpace,
-    pub full_range: bool,
+    pub color: Color,
     /// Y, U, V planes (Y, UV and an empty third plane when semi-planar).
     pub planes: [Vec<u8>; 3],
     /// Bytes per row of each plane.

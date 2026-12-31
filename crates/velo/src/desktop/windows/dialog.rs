@@ -51,7 +51,7 @@ unsafe fn show() -> windows::core::Result<Vec<PathBuf>> {
             pszName: PCWSTR(videos.as_ptr()),
             pszSpec: w!("*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.mk3d;*.mp4v;*.ts;*.m2ts;*.mts"),
         },
-        COMDLG_FILTERSPEC { pszName: PCWSTR(subtitles.as_ptr()), pszSpec: w!("*.srt;*.vtt") },
+        COMDLG_FILTERSPEC { pszName: PCWSTR(subtitles.as_ptr()), pszSpec: w!("*.srt;*.vtt;*.ass;*.ssa") },
     ];
     // SAFETY: see `open_files`.
     unsafe {

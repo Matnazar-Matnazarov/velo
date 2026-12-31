@@ -40,6 +40,7 @@ impl Player {
         let covers = self.covers();
         let strip = self.strip();
         let peek = self.peek();
+        let caption = self.subs.at(self.shown_pts);
         let view = View {
             size,
             position: self.shown_pts,
@@ -70,7 +71,7 @@ impl Player {
             caption_box: self.settings.sub_box,
             caption_scale: self.settings.sub_size as f32 / 100.0,
             speed: self.clock.speed(),
-            caption: self.subs.at(self.shown_pts),
+            caption: caption.as_deref(),
         };
         self.osd.paint(&mut self.painter, &view);
     }

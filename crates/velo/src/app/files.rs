@@ -17,7 +17,8 @@ impl Player {
         hungry.store(true, Ordering::SeqCst);
         let mut audio_out = None;
         let mut no_device = None;
-        let open_audio = |a: &velo_core::StreamInfo| match velo_audio::AudioOutput::open(a.sample_rate) {
+        let proxy_of_sound = self.proxy.clone();
+        let open_audio = |a: &velo_core::StreamInfo| match open_sound(a.sample_rate, proxy_of_sound) {
             Ok(o) => {
                 let sink = o.sink();
                 audio_out = Some(o);
@@ -29,7 +30,9 @@ impl Player {
                 None
             }
         };
-        let mut pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
+        // Where it was left, right away: not first the start and then a seek.
+        let from = library::Positions::load().get(&path).unwrap_or(0);
+        let mut pipeline = Pipeline::start(path.clone(), self.mode, from, open_audio, move || {
             if hungry.swap(false, Ordering::SeqCst) {
                 let _ = proxy.send_event(Wake::Frames);
             }
@@ -38,6 +41,8 @@ impl Player {
         if let Some(o) = audio_out {
             self.clock.attach_audio(o);
         }
+        self.clock.report_to(pipeline.playhead.clone());
+        let from = pipeline.from;
         self.clock.set_volume(volume);
         if muted {
             self.clock.toggle_mute();
@@ -65,6 +70,7 @@ impl Player {
         self.meter = Meter::new();
         self.saved_at = Instant::now();
         self.decoder = pipeline.info.decoder;
+        self.sound_tries = 0;
         self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
         self.subs.open(&self.path, &pipeline.info.subtitle_tracks);
         // Shape and tone carry over to the next file; the rest is per video.
@@ -97,13 +103,58 @@ impl Player {
             w.set_title(&format!("{name} \u{2014} velo"));
         }
         self.pipeline = Some(pipeline);
+        if from > 0 {
+            self.land_at(from);
+        }
         self.welcome = None;
-        self.recent.touch(&self.path);
+        library::Recent::touch(&self.path);
         if self.window.is_some() {
-            self.resume_position();
+            self.greet();
             self.publish(true);
         }
         Ok(())
+    }
+
+    /// The sound device is gone, as when headphones are pulled out: goes on
+    /// with the one that is there now, or silently until there is one.
+    pub(super) fn reopen_sound(&mut self) {
+        // A sound server that starts again takes a moment.
+        const TRIES: u32 = 20;
+        if self.clock.is_heard() {
+            // It was about a file that is closed by now.
+            return;
+        }
+        let (Some(p), Some(stream)) = (&mut self.pipeline, self.audio_track) else { return };
+        let rate = p.info.audio_tracks.iter().find(|a| a.index == stream).map_or(48_000, |a| a.sample_rate);
+        match open_sound(rate, self.proxy.clone()) {
+            Ok(o) => {
+                p.set_sink(Some(o.sink()));
+                if let Err(e) = p.set_audio(stream) {
+                    log::warn!("no sound: {e}");
+                }
+                self.clock.attach_audio(o);
+                self.sound_tries = 0;
+                if !self.ended {
+                    self.seek_to(self.shown_pts);
+                }
+            }
+            Err(e) => {
+                log::warn!("no sound: {e}");
+                if self.sound_tries == 0 {
+                    p.set_sink(None);
+                    self.clock.detach_audio();
+                    self.osd.flash(Flash::Text(fill(t().no_sound, &[&e])));
+                }
+                self.sound_tries += 1;
+                if self.sound_tries < TRIES {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("velo-sound".into()).stack_size(64 << 10).spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = proxy.send_event(Wake::SoundLost);
+                    });
+                }
+            }
+        }
     }
 
     /// Opens `path` here; on failure shows the start screen with the reason.
@@ -129,11 +180,11 @@ impl Player {
         }
         self.title.clear();
         self.subtitle.clear();
-        let recent = self
-            .recent
+        let positions = library::Positions::load();
+        let recent = library::Recent::load()
             .existing(welcome::MAX)
             .into_iter()
-            .map(|path| welcome::Entry { resume: self.positions.get(&path), path })
+            .map(|path| welcome::Entry { resume: positions.get(&path), path })
             .collect();
         self.welcome = Some(welcome::Welcome { recent, error, ..Default::default() });
         if let Some(w) = &self.window {
@@ -188,15 +239,13 @@ impl Player {
         if self.pipeline.is_some() && self.started {
             let d = self.duration();
             let pos = if self.ended { d.unwrap_or(0) } else { self.shown_pts };
-            self.positions.set(&self.path.clone(), pos, d);
-            self.positions.save();
+            library::Positions::save(&self.path, pos, d);
         }
     }
 
-    /// Goes on where the video was left, and says so if it has no sound.
-    pub(super) fn resume_position(&mut self) {
-        if let Some(at) = self.positions.get(&self.path) {
-            self.seek_to(at);
+    /// Says that the video goes on where it was left, or why it has no sound.
+    pub(super) fn greet(&mut self) {
+        if let Some(at) = self.pipeline.as_ref().map(|p| p.from).filter(|&at| at > 0) {
             self.osd.flash(Flash::Text(fill(t().resuming, &[&ui::format_time(at)])));
             self.osd.poke();
         }
@@ -302,7 +351,20 @@ pub fn spawn_window(file: Option<&std::path::Path>) {
     if let Some(f) = file {
         cmd.arg(f);
     }
-    if let Err(e) = cmd.stdin(std::process::Stdio::null()).spawn() {
-        log::warn!("new window: {e}");
+    match cmd.stdin(std::process::Stdio::null()).spawn() {
+        Ok(mut child) => {
+            // Somebody has to take note of its end, or it stays in the list of
+            // processes as long as this window is open.
+            let wait = move || drop(child.wait());
+            let _ = std::thread::Builder::new().name("velo-window".into()).stack_size(64 << 10).spawn(wait);
+        }
+        Err(e) => log::warn!("new window: {e}"),
     }
+}
+
+/// Opens the sound device, which asks for another one when it is gone.
+fn open_sound(rate: u32, proxy: EventLoopProxy<Wake>) -> velo_core::Result<velo_audio::AudioOutput> {
+    velo_audio::AudioOutput::open(rate, move || {
+        let _ = proxy.send_event(Wake::SoundLost);
+    })
 }

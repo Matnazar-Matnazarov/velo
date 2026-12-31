@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 
 use velo_core::{
-    Codec, ColorSpace, Error, Extradata, Micros, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame,
+    Codec, Color, Error, Extradata, Micros, Packet, PixelFormat, Result, StreamInfo, VideoDecoder, VideoFrame,
 };
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -39,7 +39,7 @@ pub struct MediaFoundation {
     wait_key: bool,
     buf: Vec<u8>,
     out: VecDeque<VideoFrame>,
-    color: ColorSpace,
+    color: Color,
     skip_before: Micros,
 }
 
@@ -208,7 +208,7 @@ impl MediaFoundation {
             wait_key: true,
             buf: Vec::with_capacity(1 << 16),
             out: VecDeque::new(),
-            color: if stream.height >= 720 { ColorSpace::Bt709 } else { ColorSpace::Bt601 },
+            color: stream.color(),
             skip_before: Micros::MIN,
         };
         s.choose_output()?;
@@ -392,8 +392,7 @@ fn copy_out(data: &[u8], pitch: usize, l: Layout) -> Option<VideoFrame> {
         width: l.width,
         height: l.height,
         format: if l.ten_bit { PixelFormat::P010 } else { PixelFormat::Nv12 },
-        color: ColorSpace::default(),
-        full_range: false,
+        color: Color::default(),
         strides: [w * b, uv_bytes, 0],
         planes: [y, uv, Vec::new()],
         gpu: None,
