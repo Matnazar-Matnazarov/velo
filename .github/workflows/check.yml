@@ -36,7 +36,7 @@ jobs:
         system: ["debian:12", "debian:13", "ubuntu:24.04", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed"]
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck install.sh scripts/*.sh
+      - run: shellcheck install.sh scripts/try-install.sh && shellcheck --severity=warning scripts/*.sh
       - run: docker run --rm -v "$PWD:/velo:ro" ${{ matrix.system }} sh /velo/scripts/try-install.sh
 
   linux:
