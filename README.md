@@ -141,9 +141,14 @@ Also:
 | VP9 | GPU | GPU, with the extension |
 | VP8 | GPU | where Windows has a decoder |
 | AV1 | CPU | GPU with the extension, CPU |
+| MPEG-2, MPEG-1 | CPU | CPU |
 
-**Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`).<br>
+**Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`) and
+program streams (`.mpg`, and `.vob` of DVDs without copy protection).<br>
 **Audio:** AAC and HE-AAC, AC-3, E-AC-3, DTS, Opus, Vorbis, FLAC, MP3, MP2, PCM.
+
+Interlaced video, as from television, DVDs and camcorders, is shown without combs
+on what moves.
 
 Surround sound is mixed down to stereo, with speech in the middle. Of DTS-HD the
 DTS core is played.
@@ -215,7 +220,7 @@ Not there yet: ASS styling, more than two speakers, TrueHD, network streams.
 
 ```mermaid
 flowchart LR
-    file[(File)] --> demux[velo-demux<br>MP4, MKV, TS]
+    file[(File)] --> demux[velo-demux<br>MP4, MKV, TS, MPG]
     demux --> video[velo-video<br>VA-API, Media Foundation,<br>rav1d, rusty_h264]
     demux --> audio[velo-audio<br>decoders in Rust, cpal]
     video --> render[velo-render<br>wgpu: Vulkan, Direct3D 12]

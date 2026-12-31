@@ -6,6 +6,7 @@
 //! new frame or a resize, never on a timer.
 
 mod drivers;
+mod fields;
 mod icons;
 mod picture;
 pub mod ui;

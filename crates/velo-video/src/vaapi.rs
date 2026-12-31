@@ -209,6 +209,7 @@ impl Vaapi {
             color: self.color,
             strides: [0; 3],
             planes: [Vec::new(), Vec::new(), Vec::new()],
+            interlaced: false,
             gpu: Some(Arc::new(DmaBuf { planes, lease: surface.lease() })),
         })
     }
@@ -252,6 +253,7 @@ impl Vaapi {
             color: self.color,
             strides: [w * bps, uv_bytes, 0],
             planes: [y, uv, Vec::new()],
+            interlaced: false,
             gpu: None,
         })
     }

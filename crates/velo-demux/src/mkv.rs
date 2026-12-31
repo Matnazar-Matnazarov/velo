@@ -132,6 +132,7 @@ fn codec_of(id: &str) -> Codec {
         "V_VP8" => Codec::Vp8,
         "V_VP9" => Codec::Vp9,
         "V_AV1" => Codec::Av1,
+        "V_MPEG2" | "V_MPEG1" => Codec::Mpeg2,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_FLAC" => Codec::Flac,
@@ -464,6 +465,7 @@ impl MkvDemuxer {
                 rotation: 0,
                 pixel_aspect,
                 codes: t.video().and_then(|v| v.colour()).map(codes).unwrap_or_default(),
+                interlacing: None,
             });
             mend::colours(streams.last_mut().expect("just added"));
             tracks.push(Track {

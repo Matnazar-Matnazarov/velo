@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use velo_core::{Color, Cube, PixelFormat, VideoFrame};
 
 use crate::View;
+use crate::fields::Fields;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -187,6 +188,11 @@ pub(crate) struct Picture {
     /// The next frame, not on the GPU yet.
     pending: Option<VideoFrame>,
     planes: Option<Planes>,
+    /// The picture before, while they are interlaced; what makes whole ones of
+    /// them; and the last one it made, with what the shader reads for it.
+    before: Option<Planes>,
+    fields: Option<Fields>,
+    whole: Option<([wgpu::Texture; 3], wgpu::BindGroup)>,
     /// Decoder pictures on screen now or still being drawn by the GPU.
     held: std::collections::VecDeque<std::sync::Arc<velo_core::DmaBuf>>,
     /// What the numbers of the frame on the GPU stand for.
@@ -304,6 +310,9 @@ impl Picture {
             uniforms_are: None,
             pending: None,
             planes: None,
+            before: None,
+            fields: None,
+            whole: None,
             held: Default::default(),
             color: Color::default(),
             format: PixelFormat::Nv12,
@@ -342,7 +351,7 @@ impl Picture {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some(p) = &self.planes {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &p.bind, &[]);
+            pass.set_bind_group(0, self.whole.as_ref().map_or(&p.bind, |w| &w.1), &[]);
             pass.draw(0..4, 0..1);
         }
     }
@@ -351,6 +360,8 @@ impl Picture {
     pub fn forget(&mut self) {
         self.pending = None;
         self.planes = None;
+        self.before = None;
+        self.whole = None;
         self.held.clear();
     }
 
@@ -516,15 +527,43 @@ impl Picture {
             self.cube = send_cube(&self.device, &self.queue, f.color.cube());
             // They hold on to the table before.
             self.planes = None;
+            self.before = None;
+            self.whole = None;
         }
     }
 
     fn upload(&mut self, f: &VideoFrame) {
         self.set_colors(f);
+        // Interlaced video of more than eight bits is not made.
+        if !f.interlaced || f.format.bytes_per_sample() > 1 {
+            (self.before, self.whole) = (None, None);
+            return self.send(f);
+        }
+        // The memory of the picture before the last can be used again.
+        std::mem::swap(&mut self.planes, &mut self.before);
+        self.send(f);
+        let Some(now) = &self.planes else { return };
+        let used = if f.format.semi_planar() { 2 } else { 3 };
+        let fields = self.fields.get_or_insert_with(|| Fields::new(&self.device));
+        let kind = |t: &wgpu::Texture| (t.size(), t.format());
+        let same = |t: &[wgpu::Texture; 3]| t.iter().map(kind).eq(now.textures.iter().map(kind));
+        if !self.whole.as_ref().is_some_and(|w| same(&w.0)) {
+            let planes = fields.planes(&self.device, &now.textures, used);
+            let bind = self.bind(&planes);
+            self.whole = Some((planes, bind));
+        }
+        let (Some(fields), Some((whole, _)), Some(now)) = (&self.fields, &self.whole, &self.planes) else { return };
+        let before = self.before.as_ref().map(|b| &b.textures).filter(|b| same(b));
+        fields.join(&self.device, &self.queue, &now.textures[..used], before, &whole[..used]);
+    }
+
+    /// Takes the planes of a picture to the GPU.
+    fn send(&mut self, f: &VideoFrame) {
         if let Some(d) = &f.gpu {
-            // The shown one, and two before it for draws still in flight.
+            // The shown one, and two before it for draws still in flight. One
+            // that is interlaced is drawn once more with the next.
             self.held.push_back(d.clone());
-            while self.held.len() > 3 {
+            while self.held.len() > if f.interlaced { 4 } else { 3 } {
                 self.held.pop_front();
             }
             if let Err(e) = self.upload_dmabuf(f, d) {
@@ -725,7 +764,7 @@ mod tests {
         let fill = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> u8| (0..w * h).map(|i| f(i % w, i / w)).collect::<Vec<u8>>();
         let planes = [fill(w, h, &y), fill(cw, ch, &u), fill(cw, ch, &|_, _| 128)];
         let strides = [w as usize, cw as usize, cw as usize];
-        let f = VideoFrame { pts: 0, width: w, height: h, format: PixelFormat::I420, planes, strides, gpu: None, color: BT709 };
+        let f = VideoFrame { pts: 0, width: w, height: h, format: PixelFormat::I420, planes, strides, interlaced: false, gpu: None, color: BT709 };
         picture.show(f);
         assert!(picture.prepare(View::default(), target));
         let texture = crate::make_target(&device, screen, target);
@@ -805,6 +844,7 @@ mod tests {
                     format: PixelFormat::I420,
                     planes: [plane(0, height), plane(1, ch), plane(2, ch)],
                     strides,
+                    interlaced: false,
                     gpu: None,
                     color: BT709,
                 };
@@ -830,6 +870,51 @@ mod tests {
                     for y in 0..h {
                         let want: Vec<u8> = (0..w).map(|x| value(i, y * strides[i] + x)).collect();
                         assert_eq!(&got[y * pitch..y * pitch + w], &want[..], "{width}x{height} plane {i} row {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where nothing moves an interlaced picture keeps every line; what moves
+    /// has straight edges and no comb.
+    #[test]
+    fn fields_become_whole_pictures() {
+        let Some((_alone, device, queue)) = graphics() else { return };
+        let screen = wgpu::TextureFormat::Rgba8Unorm;
+        let mut picture = Picture::new(&device, &queue, screen);
+        let (w, h) = (128usize, 64usize);
+        // Fine lines on the left; on the right a bar that is 6 pixels further on
+        // in the odd lines, which were taken later.
+        let level = |x: usize, y: usize, moment: usize| -> u8 {
+            let bar = 66 + moment * 6;
+            match x {
+                0..64 if y % 4 < 1 => 200,
+                0..64 => 60,
+                _ if (bar..bar + 12).contains(&x) => 200,
+                _ => 60,
+            }
+        };
+        for format in [PixelFormat::I420, PixelFormat::Nv12] {
+            picture.forget();
+            for n in 0..4 {
+                let y = (0..w * h).map(|i| level(i % w, i / w, 2 * n + i / w % 2)).collect();
+                let (planes, strides) = match format {
+                    PixelFormat::Nv12 => ([y, vec![128; w * h / 2], vec![]], [w, w, 0]),
+                    _ => ([y, vec![128; w * h / 4], vec![128; w * h / 4]], [w, w / 2, w / 2]),
+                };
+                let (width, height) = (w as u32, h as u32);
+                picture.show(VideoFrame { pts: 0, width, height, format, planes, strides, interlaced: true, gpu: None, color: BT709 });
+                assert!(picture.prepare(View::default(), (width, height)));
+                let target = crate::make_target(&device, screen, (width, height));
+                let shot = crate::read_back(&device, &queue, &target, |pass| picture.draw(pass)).unwrap();
+                let got = |x: usize, y: usize| shot.rgb[(y * w + x) * 3] as i32;
+                let light = |v: i32| ((v - 16) as f32 * 255.0 / 219.0).round() as i32;
+                for y in 2..h - 4 {
+                    for x in (64..w).chain(0..if n > 0 { 64 } else { 0 }) {
+                        // All of it as it was when the even lines were taken.
+                        let want = light(level(x, y, 2 * n) as i32);
+                        assert!((got(x, y) - want).abs() <= 1, "{format:?}, picture {n} at {x}, {y}: {} for {want}", got(x, y));
                     }
                 }
             }
@@ -864,7 +949,7 @@ mod tests {
                     } else {
                         ([y.repeat(16), u.repeat(4), v.repeat(4)], [4 * n, 2 * n, 2 * n])
                     };
-                    picture.show(VideoFrame { pts: 0, width: 4, height: 4, format, planes, strides, gpu: None, color });
+                    picture.show(VideoFrame { pts: 0, width: 4, height: 4, format, planes, strides, interlaced: false, gpu: None, color });
                     assert!(picture.prepare(View::default(), (4, 4)));
                     let target = crate::make_target(&device, screen, (4, 4));
                     let shot = crate::read_back(&device, &queue, &target, |pass| picture.draw(pass)).unwrap();

@@ -104,6 +104,19 @@ fn sound_codec(name: &[u8; 4]) -> Option<Codec> {
     })
 }
 
+/// Tag and contents of the MPEG-4 descriptor at the start of `b`.
+fn descriptor(b: &[u8]) -> Option<(u8, &[u8])> {
+    let mut len = 0usize;
+    for i in 1..5 {
+        let v = *b.get(i)?;
+        len = len << 7 | (v & 0x7f) as usize;
+        if v & 0x80 == 0 {
+            return Some((b[0], b.get(i + 1..i + 1 + len)?));
+        }
+    }
+    None
+}
+
 /// The sample entry of a track, after its name; what it can tell is mostly
 /// about sound.
 struct Entry<'a>(&'a [u8]);
@@ -169,20 +182,9 @@ impl<'a> Entry<'a> {
         Some(Codes { primaries: code(4)?, transfer: code(6)?, matrix: code(8)?, full_range })
     }
 
-    /// The AudioSpecificConfig, which describes AAC in full.
-    fn aac_config(&self) -> Option<Vec<u8>> {
-        /// Tag and contents of the descriptor at the start of `b`.
-        fn descriptor(b: &[u8]) -> Option<(u8, &[u8])> {
-            let mut len = 0usize;
-            for i in 1..5 {
-                let v = *b.get(i)?;
-                len = len << 7 | (v & 0x7f) as usize;
-                if v & 0x80 == 0 {
-                    return Some((b[0], b.get(i + 1..i + 1 + len)?));
-                }
-            }
-            None
-        }
+    /// What the box "esds" says about a decoder: the number of its codec, twelve
+    /// bytes about sizes and rates, then what else it needs.
+    fn decoder(&self) -> Option<&'a [u8]> {
         let (3, stream) = descriptor(self.find(b"esds")?.get(4..)?)? else { return None };
         let flags = *stream.get(2)?;
         let mut at = 3 + 2 * (flags >> 7) as usize;
@@ -191,8 +193,23 @@ impl<'a> Entry<'a> {
         }
         at += 2 * (flags >> 5 & 1) as usize;
         let (4, decoder) = descriptor(stream.get(at..)?)? else { return None };
-        let (5, config) = descriptor(decoder.get(13..)?)? else { return None };
+        Some(decoder)
+    }
+
+    /// The AudioSpecificConfig, which describes AAC in full.
+    fn aac_config(&self) -> Option<Vec<u8>> {
+        let (5, config) = descriptor(self.decoder()?.get(13..)?)? else { return None };
         (config.len() >= 2).then(|| config.to_vec())
+    }
+
+    /// Whether this is video of MPEG-2 or MPEG-1, by the name of the entry.
+    /// QuickTime has one for every size and rate that cameras write.
+    fn is_mpeg2(&self, name: &[u8; 4]) -> bool {
+        match name {
+            b"mp4v" => matches!(self.decoder().and_then(|d| d.first()), Some(0x60..=0x65 | 0x6a)),
+            b"m2v1" | b"mp2v" | b"mpg2" | b"mpeg" | b"m1v1" | b"mp1v" | b"mpg1" => true,
+            _ => matches!(&name[..3], b"hdv" | b"xdv" | b"xd5"),
+        }
     }
 
     /// The stream information of FLAC, without the header before it.
@@ -534,6 +551,8 @@ impl Mp4Demuxer {
             }
             let stsd = &trak.mdia.minf.stbl.stsd;
             let content = &stsd.contents;
+            // The parser looks at eight bytes before the contents.
+            let entry = Entry::of(index_bytes, trak.tkhd.track_id).unwrap_or(Entry(&[]));
             let (kind, codec) = match (stsd.kind(), content) {
                 (Some(TrackKind::Video), StsdBoxContent::Avc1(_)) => (StreamKind::Video, Codec::H264),
                 (Some(TrackKind::Video), StsdBoxContent::Hev1(_) | StsdBoxContent::Hvc1(_)) => {
@@ -547,6 +566,7 @@ impl Mp4Demuxer {
                     (StreamKind::Audio, mp4a_codec(kind))
                 }
                 (_, StsdBoxContent::Unknown(f)) if let Some(codec) = sound_codec(&f.value) => (StreamKind::Audio, codec),
+                (_, StsdBoxContent::Unknown(f)) if entry.is_mpeg2(&f.value) => (StreamKind::Video, Codec::Mpeg2),
                 (_, StsdBoxContent::Tx3g(_)) => (StreamKind::Subtitle, Codec::MovText),
                 (Some(TrackKind::Video), _) => (StreamKind::Video, Codec::Unknown),
                 (Some(TrackKind::Audio), _) => (StreamKind::Audio, Codec::Unknown),
@@ -561,8 +581,6 @@ impl Mp4Demuxer {
                 StsdBoxContent::Vp09(c) => Some(c.vpcc.raw.clone()),
                 _ => None,
             };
-            // The parser looks at eight bytes before the contents.
-            let entry = Entry::of(index_bytes, trak.tkhd.track_id).unwrap_or(Entry(&[]));
             let (extradata, sample_rate, channels) = match content {
                 // Only AAC describes itself there.
                 StsdBoxContent::Mp4a(a) => {
@@ -617,6 +635,7 @@ impl Mp4Demuxer {
                 StsdBoxContent::Vp08(c) => (c.width, c.height),
                 StsdBoxContent::Vp09(c) => (c.width, c.height),
                 StsdBoxContent::Av01(c) => (c.width, c.height),
+                StsdBoxContent::Unknown(_) if kind == StreamKind::Video => (entry.u16(24), entry.u16(26)),
                 _ => (0, 0),
             };
             let coded = if coded.0 == 0 || coded.1 == 0 { (trak.tkhd.width.value(), trak.tkhd.height.value()) } else { coded };
@@ -656,6 +675,7 @@ impl Mp4Demuxer {
                 rotation,
                 pixel_aspect,
                 codes,
+                interlacing: None,
             });
             mend::colours(&mut streams[index]);
             let ticks = trak.mdia.mdhd.duration;

@@ -8,7 +8,9 @@ use velo_core::Micros;
 use crate::store;
 
 const MAX_ENTRIES: usize = 300;
-const VIDEO_EXT: [&str; 10] = ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v", "ts", "m2ts", "mts"];
+/// The endings of files with video that Velo reads.
+const VIDEO_EXT: [&str; 14] =
+    ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "m2t"];
 
 fn state_file() -> Option<PathBuf> {
     state_path("positions")

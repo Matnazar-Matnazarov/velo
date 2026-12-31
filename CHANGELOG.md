@@ -46,6 +46,10 @@ Versions follow [Semantic Versioning](https://semver.org).
 - Touch screens: a tap shows the controls, two taps jump back or on, a drag
   across seeks, one up or down changes the volume, two fingers zoom and holding
   still opens the menu
+- MPEG-2 and MPEG-1 video plays: `.mpg` and `.vob` files, DVDs without copy
+  protection, and recordings of television in `.ts`, MKV, MP4 and MOV
+- Interlaced video is shown without combs on what moves, and keeps every line
+  of what does not. The graphics card does this, for pictures that need it only
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
 - SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a

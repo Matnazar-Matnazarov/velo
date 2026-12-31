@@ -49,7 +49,7 @@ unsafe fn show() -> windows::core::Result<Vec<PathBuf>> {
     let filters = [
         COMDLG_FILTERSPEC {
             pszName: PCWSTR(videos.as_ptr()),
-            pszSpec: w!("*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.mk3d;*.mp4v;*.ts;*.m2ts;*.mts"),
+            pszSpec: w!("*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.mk3d;*.mp4v;*.ts;*.m2ts;*.mts;*.m2t;*.mpg;*.mpeg;*.vob"),
         },
         COMDLG_FILTERSPEC { pszName: PCWSTR(subtitles.as_ptr()), pszSpec: w!("*.srt;*.vtt;*.ass;*.ssa") },
     ];

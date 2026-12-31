@@ -21,6 +21,8 @@ pub enum Codec {
     Vp8,
     Vp9,
     Av1,
+    /// MPEG-2 video, and MPEG-1, which the same decoder reads.
+    Mpeg2,
     Aac,
     Opus,
     Vorbis,
@@ -54,6 +56,7 @@ impl fmt::Display for Codec {
         match self {
             Self::Ac3 => f.write_str("AC-3"),
             Self::Eac3 => f.write_str("E-AC-3"),
+            Self::Mpeg2 => f.write_str("MPEG-2"),
             other => fmt::Debug::fmt(other, f),
         }
     }
@@ -114,6 +117,19 @@ pub struct StreamInfo {
     pub pixel_aspect: f32,
     /// What the file says about its colours.
     pub codes: Codes,
+    /// Set for H.264 that may have interlaced pictures among others.
+    pub interlacing: Option<Interlacing>,
+}
+
+/// What is needed to tell interlaced H.264 pictures from others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interlacing {
+    /// Frames may be coded as fields in some places only.
+    pub mixed: bool,
+    /// How many bits the number of a picture has.
+    pub number_bits: u8,
+    /// Every colour is coded by itself.
+    pub separate: bool,
 }
 
 impl StreamInfo {
@@ -227,6 +243,8 @@ pub struct VideoFrame {
     pub planes: [Vec<u8>; 3],
     /// Bytes per row of each plane.
     pub strides: [usize; 3],
+    /// Its even and odd lines may show different moments.
+    pub interlaced: bool,
     /// Set for zero-copy frames; `planes` are then empty.
     pub gpu: Option<std::sync::Arc<DmaBuf>>,
 }

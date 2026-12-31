@@ -47,6 +47,9 @@ VIAddVersionKey "LegalCopyright" "Matnazar Matnazarov"
   !insertmacro ${DO} ".ts"
   !insertmacro ${DO} ".m2ts"
   !insertmacro ${DO} ".mts"
+  !insertmacro ${DO} ".mpg"
+  !insertmacro ${DO} ".mpeg"
+  !insertmacro ${DO} ".vob"
 !macroend
 
 Section
