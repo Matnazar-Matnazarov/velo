@@ -4,6 +4,10 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+- Arch Linux: every release is now a repository for pacman, so `pacman -Syu` and
+  `yay` install Velo and keep it up to date without the AUR. See the README
+- The recipes for building the Arch package were still those of 0.3.0
+
 ## [0.4.0] - 2027-01-01
 
 - One line in a terminal installs Velo or updates it, on Linux and on Windows:

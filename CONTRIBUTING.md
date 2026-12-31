@@ -74,4 +74,8 @@ forgotten.
    its section in `CHANGELOG.md`.
 2. Tag the merged commit: `git tag v0.2.0 && git push origin v0.2.0`. The
    `release` workflow builds the packages and publishes them.
-3. `./scripts/aur.sh 0.2.0` updates the AUR packages.
+   Among them is the package for Arch Linux with the lists that pacman reads,
+   so whoever has added the repository gets the new version by itself.
+3. `./scripts/aur.sh 0.2.0 --dry-run` brings the recipes in `packaging/aur` to
+   the new version; commit them. Without `--dry-run` it also publishes them in
+   the AUR, which needs an account there.
