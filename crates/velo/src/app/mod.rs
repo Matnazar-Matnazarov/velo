@@ -186,6 +186,8 @@ struct Player {
     stepping: bool,
     /// Pictures were stepped through, so sound has to catch up on resume.
     stepped: bool,
+    /// The network is gone for good, as far as anyone can tell.
+    lost: bool,
     /// The zoomed-in picture is being dragged.
     panning: bool,
     /// Length of a picture, and the last one received from the decoder.
@@ -322,6 +324,7 @@ impl Player {
             turn: Turn::default(),
             stepping: false,
             stepped: false,
+            lost: false,
             panning: false,
             frame_time: DEFAULT_FRAME,
             last_pts: None,
@@ -359,6 +362,9 @@ impl ApplicationHandler<Wake> for Player {
         }
         let size = self.pipeline.as_ref().map_or((960.0, 600.0), |p| p.info.video.display_size());
         let monitor = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
+        if let Some(largest) = event_loop.available_monitors().map(|m| m.size().height.min(m.size().width)).max() {
+            velo_demux::set_screen(largest);
+        }
         let title = if self.pipeline.is_some() { format!("{} \u{2014} velo", self.title) } else { "Velo".into() };
         let attrs = Window::default_attributes()
             .with_title(title)

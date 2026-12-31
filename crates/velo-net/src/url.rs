@@ -70,7 +70,14 @@ impl Url {
     /// What a person would call it: the name of the file, or else the host.
     pub fn name(&self) -> String {
         let page = self.path.split('?').next().unwrap_or_default();
-        let last = page.rsplit('/').find(|p| !p.is_empty()).map(decoded);
+        // Every playlist is called one of these; its folder says more.
+        const USUAL: [&str; 9] =
+            ["", "index", "master", "playlist", "manifest", "main", "live", "chunklist", "prog_index"];
+        let says_nothing = |n: &&str| {
+            let stem = n.to_ascii_lowercase();
+            stem.strip_suffix(".m3u8").is_some_and(|s| USUAL.contains(&s))
+        };
+        let last = page.rsplit('/').filter(|p| !p.is_empty()).find(|n| !says_nothing(n)).map(decoded);
         last.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| self.host.clone())
     }
 
@@ -203,5 +210,9 @@ mod tests {
         assert_eq!(name("http://a.uz/live/"), "live");
         assert_eq!(name("http://a.uz/"), "a.uz");
         assert_eq!(name("http://a.uz/100%"), "100%");
+        assert_eq!(name("http://a.uz/tv/sport/index.m3u8?x=1"), "sport");
+        assert_eq!(name("http://a.uz/tv/film.ism/.m3u8"), "film.ism");
+        assert_eq!(name("http://a.uz/tv/film.m3u8"), "film.m3u8");
+        assert_eq!(name("http://a.uz/master.m3u8"), "a.uz");
     }
 }

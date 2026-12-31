@@ -130,6 +130,8 @@ pub struct View<'a> {
     pub size: (f32, f32),
     pub position: Micros,
     pub duration: Option<Micros>,
+    /// What is sent now is all there is.
+    pub live: bool,
     /// Show the time left instead of the length.
     pub remaining: bool,
     pub paused: bool,

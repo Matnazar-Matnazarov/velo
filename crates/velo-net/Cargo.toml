@@ -9,6 +9,7 @@ license.workspace = true
 testing = []
 
 [dependencies]
+aes = "0.9.4"
 log.workspace = true
 # HTTPS. `ring` needs no other tools to be built, unlike the usual choice.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

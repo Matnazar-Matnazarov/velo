@@ -166,6 +166,11 @@ impl TsDemuxer {
         Ok(d)
     }
 
+    /// The time that counts as 0, as the stream has it.
+    pub(crate) fn base(&self) -> Micros {
+        micros(self.base)
+    }
+
     /// What to take for near after a jump: times lie after the start by up to
     /// 26 hours, and hardly ever before it.
     fn anywhere(&self) -> i64 {

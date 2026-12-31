@@ -34,15 +34,25 @@ fn failed(why: impl Into<String>) -> io::Error {
 
 /// Ends a request from outside, whatever it is waiting for.
 #[derive(Default)]
-pub struct Line {
-    cut: Arc<AtomicBool>,
+pub struct Line(Arc<Hold>);
+
+/// What a line and the connection that it goes over have in common.
+#[derive(Default)]
+struct Hold {
+    cut: AtomicBool,
     over: Mutex<Option<TcpStream>>,
+}
+
+impl Hold {
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
 }
 
 impl Line {
     pub fn cut(&self) {
-        let mut over = self.over.lock().unwrap();
-        self.cut.store(true, Ordering::SeqCst);
+        let mut over = self.0.over.lock().unwrap();
+        self.0.cut.store(true, Ordering::SeqCst);
         if let Some(s) = over.take() {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -50,29 +60,25 @@ impl Line {
 
     /// The request goes over `to` from now on.
     fn is_on(&self, to: &mut Connection) -> io::Result<()> {
-        let mut over = self.over.lock().unwrap();
-        if self.cut.load(Ordering::SeqCst) {
+        let mut over = self.0.over.lock().unwrap();
+        if self.0.is_cut() {
             return Err(failed("ended"));
         }
         *over = Some(to.socket().try_clone()?);
-        to.cut = Some(self.cut.clone());
+        to.line = Some(self.0.clone());
         Ok(())
-    }
-
-    fn is_off(&self) {
-        *self.over.lock().unwrap() = None;
     }
 }
 
-/// Waits for what `read` waits for, unless it has been `cut` off meanwhile.
-fn patiently<T>(cut: &Option<Arc<AtomicBool>>, mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+/// Waits for what `read` waits for, unless the `line` has been cut meanwhile.
+fn patiently<T>(line: &Option<Arc<Hold>>, mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let began = Instant::now();
     loop {
         match read() {
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             // Nothing has come for a moment, which each system says in its own way.
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if cut.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                if line.as_ref().is_some_and(|l| l.is_cut()) {
                     return Err(failed("ended"));
                 }
                 if began.elapsed() >= SILENCE {
@@ -97,8 +103,8 @@ struct Connection {
     at: usize,
     /// It has answered a request before, so that it may have been closed since.
     used: bool,
-    /// Whether the request it is used for has been ended.
-    cut: Option<Arc<AtomicBool>>,
+    /// The request it is used for.
+    line: Option<Arc<Hold>>,
 }
 
 impl Connection {
@@ -131,7 +137,7 @@ impl Connection {
         } else {
             Io::Plain(s)
         };
-        Ok(Self { to: to.clone(), io, buf: Vec::new(), at: 0, used: false, cut: None })
+        Ok(Self { to: to.clone(), io, buf: Vec::new(), at: 0, used: false, line: None })
     }
 
     fn socket(&self) -> &TcpStream {
@@ -146,7 +152,7 @@ impl Connection {
             Io::Plain(s) => s.write_all(b),
             Io::Secure(s) => {
                 while s.conn.is_handshaking() {
-                    patiently(&self.cut, || s.conn.complete_io(&mut s.sock))?;
+                    patiently(&self.line, || s.conn.complete_io(&mut s.sock))?;
                 }
                 s.write_all(b).and_then(|_| s.flush())
             }
@@ -154,7 +160,7 @@ impl Connection {
     }
 
     fn receive(&mut self, to: &mut [u8]) -> io::Result<usize> {
-        patiently(&self.cut, || match &mut self.io {
+        patiently(&self.line, || match &mut self.io {
             Io::Plain(s) => s.read(to),
             Io::Secure(s) => s.read(to),
         })
@@ -315,7 +321,15 @@ pub struct Client {
 
 impl Client {
     fn put_back(&self, mut c: Connection) {
-        (c.used, c.cut) = (true, None);
+        c.used = true;
+        // The next request must not end with the one before.
+        if let Some(line) = c.line.take() {
+            let mut over = line.over.lock().unwrap();
+            if line.is_cut() {
+                return;
+            }
+            *over = None;
+        }
         let mut idle = self.idle.lock().unwrap();
         idle.push(c);
         if idle.len() > IDLE {
@@ -372,10 +386,7 @@ impl Client {
             let (status, headers) = match head {
                 Ok(h) => h,
                 // It was closed while nobody used it.
-                Err(_) if c.used && line.is_on(&mut c).is_ok() => {
-                    line.is_off();
-                    continue;
-                }
+                Err(_) if c.used && !line.0.is_cut() => continue,
                 Err(e) => return Err(e),
             };
             let mut r = Response {
@@ -450,6 +461,31 @@ fn base64(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection belongs to the next request once an answer is complete.
+    #[test]
+    fn an_old_request_does_not_end_the_next_one() {
+        use crate::testing::{Server, Way};
+        let server = Server::new(0, Way::default());
+        server.put("/small", [1; 1000]);
+        server.put("/large", vec![2; 4 << 20]);
+        let client = Arc::new(Client::default());
+        let (old, new) = (Line::default(), Line::default());
+        let mut body = Vec::new();
+        client.get(&server.url("/small"), None, &old).unwrap().read_to_end(&mut body).unwrap();
+        assert_eq!(body, [1; 1000]);
+        let mut r = client.get(&server.url("/large"), None, &new).unwrap();
+        assert!(r.connection.as_ref().unwrap().used);
+        old.cut();
+        body.clear();
+        r.read_to_end(&mut body).unwrap();
+        assert_eq!(body.len(), 4 << 20);
+        // While it goes on it can be ended.
+        let mut r = client.get(&server.url("/large"), None, &new).unwrap();
+        new.cut();
+        assert!(r.read_to_end(&mut body).is_err());
+        assert!(client.get(&server.url("/small"), None, &new).is_err());
+    }
 
     #[test]
     fn passwords_are_wrapped() {

@@ -20,7 +20,7 @@ use velo_audio::{AudioDecoder, AudioSink};
 use velo_core::{
     Chapter, Codec, Demuxer, Error, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame,
 };
-use velo_demux::{Source, Stream};
+use velo_demux::{Net, Stream};
 use velo_subs::Cue;
 use velo_video::Mode;
 
@@ -86,27 +86,19 @@ pub struct MediaInfo {
 /// A video that is open. On the network this takes a while.
 pub struct Media {
     demux: Box<dyn Demuxer>,
-    pub stream: Option<Stream>,
-    /// Bytes in a second of it, if that is known.
-    pub rate: Option<u64>,
+    pub net: Option<Net>,
 }
 
 impl Media {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let source = Source::open(path).map_err(|e| explain(path, e))?;
-        let stream = source.stream().cloned();
-        let demux = velo_demux::open_source(source).map_err(|e| match stream.as_ref().and_then(Stream::broken) {
-            // It is not the file that is damaged.
-            Some(why) => fill(t().no_connection, &[&why]),
-            None => explain(path, e),
-        })?;
-        let len = stream.as_ref().and_then(Stream::len);
-        let duration = demux.duration().filter(|d| *d > 0);
-        let rate = len.zip(duration).map(|(l, d)| (l as u128 * 1_000_000 / d as u128) as u64);
-        if let (Some(s), Some(r)) = (&stream, rate) {
-            s.set_rate(r);
+        let (demux, net) = velo_demux::open_media(path).map_err(|e| explain(path, e))?;
+        // How much of it is loaded ahead depends on what a second takes.
+        if let Some(Net::File(s)) = &net
+            && let (Some(len), Some(d)) = (s.len(), demux.duration().filter(|d| *d > 0))
+        {
+            s.set_rate((len as u128 * 1_000_000 / d as u128) as u64);
         }
-        Ok(Self { demux, stream, rate })
+        Ok(Self { demux, net })
     }
 
     /// The contents of the fonts in a video on the network, which cannot be
@@ -130,6 +122,7 @@ fn explain(path: &Path, e: Error) -> String {
     let remote = velo_demux::address(path).is_some();
     match e {
         Error::Malformed(_) => t().damaged.to_string(),
+        Error::Unsupported(e) if e.starts_with("protected") => t().protected.to_string(),
         // A web page saved under the name of a film, for one.
         Error::Unsupported(_) => t().no_video.to_string(),
         Error::Io(e) if remote => match e.kind() {
@@ -156,8 +149,7 @@ pub struct Pipeline {
     pub from: Micros,
     pub info: MediaInfo,
     /// If it comes from the network.
-    pub stream: Option<Stream>,
-    pub rate: Option<u64>,
+    pub net: Option<Net>,
 }
 
 struct Audio {
@@ -200,7 +192,7 @@ impl Pipeline {
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let Media { mut demux, stream, rate } = media;
+        let Media { mut demux, net } = media;
         let streams = demux.streams();
         let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or(t().no_video)?;
         let audio_tracks: Vec<StreamInfo> = streams.iter().filter(|s| s.kind == StreamKind::Audio).cloned().collect();
@@ -247,7 +239,7 @@ impl Pipeline {
         // GPU decoders are bound to the thread that creates them, so the
         // decoder is opened in the decode thread and reports back.
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<&'static str, String>>(1);
-        let (track, head, net) = (video.clone(), playhead.clone(), stream.clone());
+        let (track, head, loads) = (video.clone(), playhead.clone(), net.clone());
         let thread = std::thread::Builder::new()
             .name("velo-decode".into())
             .spawn(move || {
@@ -269,7 +261,7 @@ impl Pipeline {
                 }
                 let mut worker = Worker {
                     demux,
-                    stream: net,
+                    net: loads,
                     video: track,
                     open,
                     mode,
@@ -320,8 +312,7 @@ impl Pipeline {
             playhead,
             from,
             info,
-            stream,
-            rate,
+            net,
         })
     }
 
@@ -351,8 +342,8 @@ impl Pipeline {
         // Nothing the decode thread does from now on is late.
         self.playhead.forget();
         // What the thread may be waiting for is of no use any more.
-        if let Some(s) = &self.stream {
-            s.stop();
+        if let Some(n) = &self.net {
+            n.stop();
         }
         let _ = self.cmd.send(Command::Seek(to.max(0)));
         // Unblock a decode thread waiting for room in the audio buffer.
@@ -392,6 +383,8 @@ struct Place {
     /// pictures waiting to be handed over.
     packets: VecDeque<Packet>,
     decoded: VecDeque<VideoFrame>,
+    /// The time of the last picture that was decoded.
+    last: Micros,
     sound: Option<Sound>,
     /// Where playback is, to resume there with another decoder.
     position: Micros,
@@ -410,6 +403,7 @@ impl Place {
             ended: false,
             packets: VecDeque::new(),
             decoded: VecDeque::new(),
+            last: Micros::MIN,
             sound: None,
             position: from,
             newest: from,
@@ -421,7 +415,7 @@ impl Place {
 /// All the decode thread has.
 struct Worker<W: Fn()> {
     demux: Box<dyn Demuxer>,
-    stream: Option<Stream>,
+    net: Option<Net>,
     video: StreamInfo,
     open: OpenDecoder,
     mode: Mode,
@@ -510,8 +504,8 @@ impl<W: Fn()> Worker<W> {
                     self.generation += 1;
                     self.failures = 0;
                     self.decoder.reset();
-                    if let Some(s) = &self.stream {
-                        s.go_on();
+                    if let Some(n) = &self.net {
+                        n.go_on();
                     }
                     self.go_to(to);
                 }
@@ -624,7 +618,15 @@ impl<W: Fn()> Worker<W> {
     /// Takes what the decoder has finished; `false` if that is nothing.
     fn collect(&mut self) -> bool {
         let before = self.place.decoded.len();
-        self.place.decoded.extend(std::iter::from_fn(|| self.decoder.receive()));
+        let place = &mut self.place;
+        // A piece that came too slowly comes again in a lower quality, from its
+        // start on. Times in other files may start anew.
+        let once = matches!(self.net, Some(Net::Pieces(_)));
+        place.decoded.extend(std::iter::from_fn(|| self.decoder.receive()).filter(|f| {
+            let is_new = !once || f.pts > place.last;
+            place.last = f.pts.max(place.last);
+            is_new
+        }));
         let new = self.place.decoded.len() > before;
         self.pictured |= new;
         new
@@ -651,7 +653,7 @@ impl<W: Fn()> Worker<W> {
     fn read(&mut self) -> Step {
         let read = self.demux.read_packet();
         // Whatever was read while a seek is on its way may be cut short.
-        if !matches!(read, Ok(Some(_))) && self.stream.as_ref().is_some_and(Stream::is_stopped) {
+        if !matches!(read, Ok(Some(_))) && self.net.as_ref().is_some_and(Net::is_stopped) {
             return Ok(());
         }
         let p = match read {
@@ -662,7 +664,7 @@ impl<W: Fn()> Worker<W> {
             }
             Err(e) => {
                 self.place.eof = true;
-                if self.stream.as_ref().is_some_and(|s| s.broken().is_some()) {
+                if self.net.as_ref().is_some_and(|n| n.broken().is_some()) {
                     return Ok(());
                 }
                 return self.send(Output::Error(e.to_string()));
@@ -698,7 +700,7 @@ impl<W: Fn()> Worker<W> {
             return Ok(());
         }
         self.place.ended = true;
-        if let Some(why) = self.stream.as_ref().and_then(Stream::broken) {
+        if let Some(why) = self.net.as_ref().and_then(Net::broken) {
             return self.send(Output::Lost { generation: self.generation, why });
         }
         self.pictured |= self.failures == 0 && self.place.position > 0;
@@ -722,8 +724,8 @@ fn trim_before(len: usize, pts: Micros, channels: usize, rate: u32, from: Micros
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        if let Some(s) = &self.stream {
-            s.stop();
+        if let Some(n) = &self.net {
+            n.stop();
         }
         let _ = self.cmd.send(Command::Stop);
         if let Some(s) = &self.sink {
@@ -926,7 +928,6 @@ mod network_tests {
         let Ok(film) = std::fs::read(CLIP) else { return };
         let server = Server::of(film, Way { silent: 12 << 20..22 << 20, ..Way::default() });
         let media = Media::open(server.url("/film.bin").to_string().as_ref()).unwrap();
-        assert!(media.rate.is_some_and(|r| (700_000..900_000).contains(&r)));
         let p = Pipeline::play(media, Mode::Cpu, 0, |_| None, || {}).unwrap();
         assert_eq!(picture(&p, 0), 0);
         // Nothing comes from behind the middle: it waits there.
@@ -948,7 +949,7 @@ mod network_tests {
         let Ok(film) = std::fs::read(CLIP) else { return };
         let server = Server::of(film, Way::default());
         let media = Media::open(server.url("/film.bin").to_string().as_ref()).unwrap();
-        let stream = media.stream.clone().unwrap();
+        let net = media.net.clone().unwrap();
         let p = Pipeline::play(media, Mode::Cpu, 0, |_| None, || {}).unwrap();
         assert_eq!(picture(&p, 0), 0);
         server.set_gone(true);
@@ -960,10 +961,142 @@ mod network_tests {
                 _ => {}
             }
         }
-        assert!(stream.broken().is_some());
+        assert!(net.broken().is_some());
         server.set_gone(false);
         p.seek(28_000_000);
         assert!((27_000_000..=28_000_000).contains(&picture(&p, 2)));
+    }
+
+    /// A server with a film in pieces, if there is such a clip.
+    fn pieces(folder: &str) -> Option<Server> {
+        let files = std::fs::read_dir(format!("/var/tmp/velo-fixtures/hls/{folder}")).ok()?;
+        let server = Server::new(0, Way::default());
+        for f in files.flatten() {
+            server.put(&format!("/{}", f.file_name().to_string_lossy()), std::fs::read(f.path()).unwrap());
+        }
+        Some(server)
+    }
+
+    /// A piece that comes too slowly is given up in its middle; what comes in
+    /// its place starts with pictures that were there already.
+    #[test]
+    fn a_network_that_slows_down_costs_no_picture() {
+        for folder in ["two", "mp4"] {
+            let Some(server) = pieces(folder) else { return };
+            // The better one is said to fit any network, and needs six times
+            // what this one gives.
+            let list = String::from_utf8(server.get("/master.m3u8").unwrap()).unwrap();
+            let list = list.lines().map(|l| match l.contains("1280x720") {
+                true => "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"group_s\"",
+                false => l,
+            });
+            server.put("/master.m3u8", list.collect::<Vec<_>>().join("\n"));
+            server.set_rate(50_000);
+            let media = Media::open(server.url("/master.m3u8").to_string().as_ref()).unwrap();
+            let p = Pipeline::play(media, Mode::Cpu, 0, |_| None, || {}).unwrap();
+            let mut shown: Vec<(Micros, u32)> = Vec::new();
+            loop {
+                match next(&p) {
+                    Output::Frame { frame, .. } => {
+                        if frame.width == 640 {
+                            server.set_rate(0);
+                        }
+                        shown.push((frame.pts, frame.width));
+                    }
+                    Output::End { .. } => break,
+                    Output::Error(e) => panic!("{folder}: {e}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(shown.len(), 300, "{folder}");
+            assert!(shown.windows(2).all(|w| (w[1].0 - w[0].0 - 33_333).abs() < 1000), "{folder}: {shown:?}");
+            let better = shown.iter().filter(|s| s.1 == 1280).count();
+            assert!((1..60).contains(&better) && shown[better].1 == 640, "{folder}: {better}");
+        }
+    }
+
+    /// A broadcast that is gone is no end either.
+    #[test]
+    fn a_lost_broadcast_is_told() {
+        let Some(server) = pieces("ts") else { return };
+        let list: String = (0..5).map(|i| format!("#EXTINF:2,\n{i}.ts\n")).collect();
+        server.put("/live.m3u8", format!("#EXTM3U\n#EXT-X-TARGETDURATION:0.2\n{list}"));
+        let media = Media::open(server.url("/live.m3u8").to_string().as_ref()).unwrap();
+        let net = media.net.clone().unwrap();
+        assert!(net.is_live());
+        let p = Pipeline::play(media, Mode::Cpu, 0, |_| None, || {}).unwrap();
+        assert!(picture(&p, 0) < 100_000);
+        // Who asks for the list again and again has all the pieces.
+        while server.requests() < 8 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.set_gone(true);
+        let mut last = 0;
+        loop {
+            match next(&p) {
+                Output::Frame { frame, .. } => last = frame.pts,
+                Output::Lost { .. } => break,
+                Output::End { .. } | Output::Error(_) => panic!("not the end"),
+                _ => {}
+            }
+        }
+        // All that had come was shown before that.
+        assert!(last > 5_800_000, "{last}");
+        // Nobody is to wait for more.
+        assert!(net.state().full);
+    }
+
+    /// Films in pieces change their quality while they play.
+    #[test]
+    fn the_quality_can_change() {
+        // In transport streams the decoder is told by the pictures alone, in
+        // MP4 by what is in front of the pieces.
+        for (folder, end, first) in [("two", "ts", ""), ("mp4", "m4s", "init")] {
+            let Some(server) = pieces(folder) else { return };
+            let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n".to_string();
+            for i in 0..5 {
+                let (name, map) = if i % 2 == 0 { ("low", 1) } else { ("high", 0) };
+                if !first.is_empty() {
+                    list += &format!("#EXT-X-MAP:URI=\"{first}_{map}.mp4\"\n");
+                }
+                list += &format!("#EXTINF:2,\n{name}_{i}.{end}\n");
+            }
+            server.put("/mixed.m3u8", list + "#EXT-X-ENDLIST\n");
+            for mode in [Mode::Cpu, Mode::Gpu] {
+                let media = Media::open(server.url("/mixed.m3u8").to_string().as_ref()).unwrap();
+                let Ok(p) = Pipeline::play(media, mode, 0, |_| None, || {}) else {
+                    eprintln!("skip: no decoder for {mode:?}");
+                    continue;
+                };
+                let mut shown = Vec::new();
+                loop {
+                    match next(&p) {
+                        Output::Frame { frame, .. } => shown.push((frame.pts, frame.width, frame.height)),
+                        Output::End { .. } => break,
+                        Output::Error(e) => panic!("{folder} {mode:?}: {e}"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(shown.len(), 300, "{folder} {mode:?}");
+                for (i, &(pts, w, h)) in shown.iter().enumerate() {
+                    let wanted = if i / 60 % 2 == 0 { (640, 360) } else { (1280, 720) };
+                    assert_eq!((w, h), wanted, "{folder} {mode:?}: picture {i}");
+                    assert!((pts - i as i64 * 1_000_000 / 30).abs() < 100_000, "{folder} {mode:?}: {i} at {pts}");
+                }
+                // From one of them right into the other.
+                for (n, to, wanted) in [(1, 2_500_000, 1280), (2, 6_500_000, 1280), (3, 4_500_000, 640)] {
+                    p.seek(to);
+                    let frame = loop {
+                        match next(&p) {
+                            Output::Frame { generation, frame } if generation == n => break frame,
+                            Output::Error(e) => panic!("{folder} {mode:?}: {e}"),
+                            _ => {}
+                        }
+                    };
+                    assert_eq!(frame.width, wanted, "{folder} {mode:?}: at {to}");
+                }
+            }
+        }
     }
 }
 

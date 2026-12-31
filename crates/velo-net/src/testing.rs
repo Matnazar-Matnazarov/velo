@@ -1,9 +1,10 @@
 //! A web server for tests, with the bad manners of real ones.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::Url;
@@ -20,11 +21,13 @@ pub struct Way {
     pub silent: Range<usize>,
     /// The file is elsewhere.
     pub moved: bool,
+    /// Bytes it sends in a second.
+    pub rate: Option<usize>,
 }
 
 impl Default for Way {
     fn default() -> Self {
-        Self { parts: true, chunked: false, cut_after: None, silent: 0..0, moved: false }
+        Self { parts: true, chunked: false, cut_after: None, silent: 0..0, moved: false, rate: None }
     }
 }
 
@@ -34,10 +37,15 @@ struct Counts {
     connections: AtomicUsize,
     redirects: AtomicUsize,
     gone: AtomicBool,
+    /// Bytes in a second, 0 for all it can.
+    rate: AtomicUsize,
 }
+
+type Files = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
 
 pub struct Server {
     pub file: Arc<Vec<u8>>,
+    files: Files,
     port: u16,
     counts: Arc<Counts>,
 }
@@ -52,15 +60,37 @@ impl Server {
         let file = Arc::new(file);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (port, counts) = (listener.local_addr().unwrap().port(), Arc::new(Counts::default()));
-        let (of, to) = (file.clone(), counts.clone());
+        counts.rate.store(way.rate.unwrap_or(0), Ordering::SeqCst);
+        let files: Files = Arc::default();
+        for place in ["/film.bin", "/here/it%20is"] {
+            files.lock().unwrap().insert(place.into(), file.clone());
+        }
+        let (of, to) = (files.clone(), counts.clone());
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
                 to.connections.fetch_add(1, Ordering::SeqCst);
-                let (file, counts, way) = (of.clone(), to.clone(), way.clone());
-                std::thread::spawn(move || while serve(&s, &file, &counts, &way).is_some() {});
+                let (files, counts, way) = (of.clone(), to.clone(), way.clone());
+                std::thread::spawn(move || while serve(&s, &files, &counts, &way).is_some() {});
             }
         });
-        Self { file, port, counts }
+        Self { file, files, port, counts }
+    }
+
+    /// Offers one more file, or another one in its place.
+    pub fn put(&self, path: &str, file: impl Into<Vec<u8>>) {
+        self.files.lock().unwrap().insert(path.into(), Arc::new(file.into()));
+    }
+
+    pub fn get(&self, path: &str) -> Option<Vec<u8>> {
+        self.files.lock().unwrap().get(path).map(|f| f.to_vec())
+    }
+
+    pub fn remove(&self, path: &str) {
+        self.files.lock().unwrap().remove(path);
+    }
+
+    pub fn set_rate(&self, bytes: usize) {
+        self.counts.rate.store(bytes, Ordering::SeqCst);
     }
 
     pub fn url(&self, path: &str) -> Url {
@@ -86,7 +116,7 @@ impl Server {
 }
 
 /// Answers one request; `None` when the connection is to be closed.
-fn serve(s: &TcpStream, file: &[u8], counts: &Counts, way: &Way) -> Option<()> {
+fn serve(s: &TcpStream, files: &Files, counts: &Counts, way: &Way) -> Option<()> {
     let mut lines = BufReader::new(s).lines().map_while(Result::ok).take_while(|l| !l.is_empty());
     let first = lines.next()?;
     let path = first.split(' ').nth(1)?.to_string();
@@ -102,10 +132,10 @@ fn serve(s: &TcpStream, file: &[u8], counts: &Counts, way: &Way) -> Option<()> {
         write!(out, "HTTP/1.1 302 Found\r\nLocation: here/it%20is\r\nContent-Length: 0\r\n\r\n").ok()?;
         return Some(());
     }
-    if !matches!(path.as_str(), "/film.bin" | "/here/it%20is") {
+    let Some(file) = files.lock().unwrap().get(path.split('?').next()?).cloned() else {
         write!(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone").ok()?;
         return Some(());
-    }
+    };
     let (from, to) = match range.filter(|_| way.parts).as_deref().and_then(|r| r.split_once('-')) {
         Some((from, to)) => {
             let from: usize = from.parse().ok()?;
@@ -143,6 +173,10 @@ fn serve(s: &TcpStream, file: &[u8], counts: &Counts, way: &Way) -> Option<()> {
             write!(out, "\r\n").ok()?;
         }
         sent += piece.len();
+        let rate = counts.rate.load(Ordering::SeqCst);
+        if rate > 0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(piece.len() as f64 / rate as f64));
+        }
     }
     if way.chunked {
         write!(out, "0\r\n\r\n").ok()?;

@@ -6,13 +6,75 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use velo_core::Result;
-use velo_net::{Client, Stream, Url};
+use velo_net::{Chain, Client, Feed, State, Stream, Url};
 
 /// Can be read from anywhere, by several at once.
 #[derive(Clone)]
 pub enum Source {
     File(Arc<File>),
     Net(Stream),
+    /// Pieces of a playlist, one after the other.
+    Chain(Arc<Chain>),
+}
+
+/// What a video that comes over the network is loaded with.
+#[derive(Clone)]
+pub enum Net {
+    File(Stream),
+    /// The playlists that are played together.
+    Pieces(Vec<Feed>),
+}
+
+impl Net {
+    pub fn state(&self) -> State {
+        match self {
+            Net::File(s) => s.state(),
+            // As good as the worst of them.
+            Net::Pieces(f) => f.iter().map(Feed::state).fold(State { ahead: f64::MAX, full: true }, |a, b| State {
+                ahead: a.ahead.min(b.ahead),
+                full: a.full && b.full,
+            }),
+        }
+    }
+
+    /// Why loading was given up, if it was.
+    pub fn broken(&self) -> Option<String> {
+        match self {
+            Net::File(s) => s.broken(),
+            Net::Pieces(f) => f.iter().find_map(Feed::broken),
+        }
+    }
+
+    /// Whoever reads gets an error at once, until `go_on` has been called as
+    /// many times.
+    pub fn stop(&self) {
+        match self {
+            Net::File(s) => s.stop(),
+            Net::Pieces(f) => f.iter().for_each(Feed::stop),
+        }
+    }
+
+    pub fn go_on(&self) {
+        match self {
+            Net::File(s) => s.go_on(),
+            Net::Pieces(f) => f.iter().for_each(Feed::go_on),
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        match self {
+            Net::File(s) => s.is_stopped(),
+            Net::Pieces(f) => f.iter().any(Feed::is_stopped),
+        }
+    }
+
+    /// There is only what is sent now.
+    pub fn is_live(&self) -> bool {
+        match self {
+            Net::File(s) => s.len().is_none() && !s.can_jump(),
+            Net::Pieces(f) => f.iter().any(Feed::is_live),
+        }
+    }
 }
 
 impl From<File> for Source {
@@ -27,7 +89,7 @@ pub fn address(path: &Path) -> Option<Url> {
 }
 
 /// The one for all requests, so that connections are used again.
-fn client() -> &'static Arc<Client> {
+pub(crate) fn client() -> &'static Arc<Client> {
     static CLIENT: OnceLock<Arc<Client>> = OnceLock::new();
     CLIENT.get_or_init(Arc::default)
 }
@@ -47,18 +109,28 @@ impl Source {
         match self {
             Source::File(f) => Ok(f.metadata()?.len()),
             Source::Net(s) => Ok(s.len().unwrap_or(u64::MAX)),
+            Source::Chain(_) => Ok(u64::MAX),
         }
     }
 
     /// Whether nobody can say where it ends, as with television.
     pub fn is_endless(&self) -> bool {
-        matches!(self, Source::Net(s) if s.len().is_none())
+        match self {
+            Source::File(_) => false,
+            Source::Net(s) => s.len().is_none(),
+            Source::Chain(_) => true,
+        }
+    }
+
+    /// Whether what cannot be read is the fault of the network.
+    pub fn is_remote(&self) -> bool {
+        !matches!(self, Source::File(_))
     }
 
     pub fn stream(&self) -> Option<&Stream> {
         match self {
-            Source::File(_) => None,
             Source::Net(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -66,6 +138,7 @@ impl Source {
     pub fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
         let f = match self {
             Source::Net(s) => return s.read_at(buf, at),
+            Source::Chain(c) => return c.read_at(buf, at),
             Source::File(f) => f,
         };
         let mut n = 0;

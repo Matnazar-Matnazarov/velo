@@ -130,7 +130,7 @@ Also:
 - audio and subtitle tracks, SRT, WebVTT, SSA and ASS files, subtitle delay and size
 - A-B repeat with marks you can drag and the frames between them
 - the current picture as PNG and on the clipboard
-- videos from the web, by their address
+- videos from the web and live television (HLS), by their address
 - media keys: MPRIS on Linux, the media overlay on Windows
 - the interface in English, Uzbek and Russian
 
@@ -166,8 +166,11 @@ the disk: <kbd>Ctrl</kbd>+<kbd>V</kbd> opens the one on the clipboard, and so do
 long film does not wait for the rest. When the network is slow or gone for a while, the
 picture stands still and goes on by itself.
 
-Not there yet: playlists of live television (HLS), and subtitles that are pictures, as on
-Blu-ray and DVD.
+Live television and films that come in pieces (HLS, `.m3u8`) play too. The quality follows
+the network, and never goes above what the screen can show. What shops lock with DRM does
+not play.
+
+Not there yet: subtitles that are pictures, as on Blu-ray and DVD.
 
 ## Keys
 
@@ -236,7 +239,7 @@ Blu-ray and DVD.
 ```mermaid
 flowchart LR
     file[(File)] --> demux[velo-demux<br>MP4, MKV, TS, MPG]
-    web((Server)) --> net[velo-net<br>HTTP, loading ahead] --> demux
+    web((Server)) --> net[velo-net<br>HTTP, HLS, loading ahead] --> demux
     demux --> video[velo-video<br>VA-API, Media Foundation,<br>rav1d, rusty_h264]
     demux --> audio[velo-audio<br>decoders in Rust, cpal]
     video --> render[velo-render<br>wgpu: Vulkan, Direct3D 12]
@@ -259,7 +262,7 @@ against hundreds of damaged ones.
 | [`velo-audio`](crates/velo-audio) | audio decoders, output, speed without a change of pitch |
 | [`velo-subs`](crates/velo-subs) | subtitles: reading, fonts, drawing |
 | [`velo-demux`](crates/velo-demux) | containers |
-| [`velo-net`](crates/velo-net) | videos from the web: HTTP, loading ahead, connections that break |
+| [`velo-net`](crates/velo-net) | videos from the web: HTTP, playlists in pieces (HLS), loading ahead, connections that break |
 | [`velo-core`](crates/velo-core) | the types they share |
 
 The [design document](docs/design/2026-12-21-velo-design.md) tells why it is built this way.

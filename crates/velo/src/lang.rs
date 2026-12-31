@@ -102,6 +102,8 @@ texts! {
     not_there: "bu manzilda hech narsa yo‘q", "по этому адресу ничего нет", "there is nothing at this address";
     not_let_in: "server ruxsat bermadi", "сервер не даёт доступа", "the server does not allow it";
     no_connection: "ulanib bo‘lmadi ({})", "нет соединения ({})", "no connection ({})";
+    protected: "video himoyalangan (DRM)", "видео защищено (DRM)", "the video is protected (DRM)";
+    live: "jonli", "эфир", "live";
     connection_lost: "Aloqa uzildi. Davom ettirish: Space", "Связь прервалась. Продолжить: пробел", "Connection lost. Space goes on";
     no_seeking: "Bu efirda oldinga-orqaga o‘tib bo‘lmaydi", "Этот поток нельзя перематывать", "This stream cannot be skipped through";
     no_address: "Buferda video manzili yo‘q", "В буфере нет адреса видео", "There is no address of a video on the clipboard";

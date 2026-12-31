@@ -39,7 +39,8 @@ impl Player {
             }
         };
         // Where it was left, right away: not first the start and then a seek.
-        let from = library::Positions::load().get(&path).unwrap_or(0);
+        let live = media.net.as_ref().is_some_and(|n| n.is_live());
+        let from = library::Positions::load().get(&path).filter(|_| !live).unwrap_or(0);
         let mut pipeline = Pipeline::play(media, self.mode, from, open_audio, move || {
             if hungry.swap(false, Ordering::SeqCst) {
                 let _ = proxy.send_event(Wake::Frames);
@@ -74,14 +75,18 @@ impl Player {
         self.last_pts = None;
         self.finish_at = None;
         self.stepping = false;
-        self.stepped = false;
+        (self.stepped, self.lost) = (false, false);
         self.meter = Meter::new();
         self.saved_at = Instant::now();
         self.decoder = pipeline.info.decoder;
         self.sound_tries = 0;
         self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
         let fonts = &pipeline.info.fonts;
-        match pipeline.stream.clone().filter(|_| !fonts.is_empty()) {
+        let stream = match &pipeline.net {
+            Some(velo_demux::Net::File(s)) if !fonts.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        match stream {
             None => self.subs.open(&self.path, &pipeline.info.subtitle_tracks, fonts),
             Some(stream) => {
                 self.subs.open(&self.path, &pipeline.info.subtitle_tracks, &[]);
@@ -320,7 +325,12 @@ impl Player {
     pub(super) fn remember_position(&mut self) {
         if self.pipeline.is_some() && self.started {
             let d = self.duration();
-            let pos = if self.ended { d.unwrap_or(0) } else { self.shown_pts };
+            let pos = match self.ended {
+                // There is no way back in a broadcast.
+                _ if self.is_live() => 0,
+                true => d.unwrap_or(0),
+                false => self.shown_pts,
+            };
             library::Positions::save(&self.path, pos, d);
         }
     }

@@ -193,9 +193,13 @@ impl Osd {
         let right = match length {
             Some(d) if v.remaining => format!("\u{2212}{}", format_time(d - v.position)),
             Some(d) => format_time(d),
+            None if v.live => t().live.into(),
             None => "\u{2013}:\u{2013}\u{2013}".into(),
         };
         let tw = p.measure(&right, 12.5);
+        if v.live {
+            p.circle(l.length.x + l.length.w - tw - 9.0, mid, 3.0, accent(a));
+        }
         let light = if self.hover == Hit::Length { 0.96 } else { 0.62 };
         p.text(l.length.x + l.length.w - tw, base, &right, 12.5, white(light * a));
     }
