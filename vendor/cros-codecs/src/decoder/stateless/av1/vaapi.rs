@@ -31,6 +31,7 @@ use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::NewStatelessDecoderError;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessDecoder;
+use crate::decoder::stateless::StatelessDecoderBackend;
 use crate::decoder::stateless::StatelessDecoderBackendPicture;
 use crate::decoder::BlockingMode;
 use crate::video_frame::VideoFrame;
@@ -42,6 +43,10 @@ const NUM_SURFACES: usize = 16;
 
 impl VaStreamInfo for &StreamInfo {
     fn va_profile(&self) -> anyhow::Result<i32> {
+        // velo: drivers do not say what becomes of the colours then.
+        if self.seq_header.color_config.mono_chrome {
+            return Err(anyhow!("monochrome is not supported"));
+        }
         match self.seq_header.seq_profile {
             Profile::Profile0 => Ok(libva::VAProfile::VAProfileAV1Profile0),
             Profile::Profile1 => Ok(libva::VAProfile::VAProfileAV1Profile1),
@@ -105,10 +110,6 @@ impl VaStreamInfo for &StreamInfo {
 impl From<&FrameHeaderObu> for libva::AV1FilmGrain {
     fn from(hdr: &FrameHeaderObu) -> Self {
         let fg = &hdr.film_grain_params;
-
-        if fg.apply_grain {
-            log::warn!("Film grain is not officially supported yet.")
-        }
 
         let film_grain_fields = libva::AV1FilmGrainFields::new(
             u32::from(fg.apply_grain),
@@ -238,6 +239,7 @@ fn build_pic_param<V: VideoFrame>(
     hdr: &FrameHeaderObu,
     stream_info: &StreamInfo,
     current_frame: libva::VASurfaceID,
+    shown_frame: libva::VASurfaceID,
     reference_frames: &[Option<VADecodedHandle<V>>; NUM_REF_FRAMES],
 ) -> anyhow::Result<libva::BufferType> {
     let seq = stream_info.seq_header.clone();
@@ -312,8 +314,13 @@ fn build_pic_param<V: VideoFrame>(
         BitDepth::Depth12 => 2,
     };
 
+    // velo: a keyframe that is shown ends the life of all references.
     let ref_frame_map: [libva::VASurfaceID; NUM_REF_FRAMES] =
-        reference_frames.iter().map(va_surface_id).collect::<Vec<_>>().try_into().unwrap();
+        if hdr.frame_type == crate::codec::av1::parser::FrameType::KeyFrame && hdr.show_frame {
+            [libva::VA_INVALID_SURFACE; NUM_REF_FRAMES]
+        } else {
+            reference_frames.iter().map(va_surface_id).collect::<Vec<_>>().try_into().unwrap()
+        };
 
     let width_in_sbs_minus_1 = {
         let mut width_in_sbs_minus_1 = [0; MAX_TILE_COLS - 1];
@@ -408,13 +415,14 @@ fn build_pic_param<V: VideoFrame>(
 
     let pic_param = libva::PictureParameterBufferAV1::new(
         u8::try_from(seq.seq_profile as u32).context("Invalid profile")?,
-        u8::try_from(seq.order_hint_bits_minus_1).context("Invalid order hint bits")?,
+        // velo: -1 without order hints.
+        u8::try_from(seq.order_hint_bits_minus_1.max(0)).context("Invalid order hint bits")?,
         bit_depth_idx,
         u8::try_from(seq.color_config.matrix_coefficients as u32)
             .context("Invalid matrix_coefficients")?,
         &seq_info_fields,
         current_frame,
-        libva::VA_INVALID_SURFACE, /* film grain is unsupported for now */
+        shown_frame,
         vec![],                    /* anchor_frames_list */
         u16::try_from(hdr.upscaled_width - 1).context("Invalid frame width")?,
         u16::try_from(hdr.frame_height - 1).context("Invalid frame height")?,
@@ -498,15 +506,25 @@ impl<V: VideoFrame> StatelessAV1DecoderBackend for VaapiBackend<V> {
 
     fn new_picture(
         &mut self,
-        _hdr: &FrameHeaderObu,
+        hdr: &FrameHeaderObu,
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<V>,
     ) -> NewPictureResult<Self::Picture> {
-        Ok(VaapiPicture::new(
-            timestamp,
-            Rc::clone(&self.context),
-            alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        ))
+        // velo: pictures may be smaller than the largest of the sequence, and
+        // in a damaged stream they claim to be larger.
+        let largest = self.stream_info().map(|i| i.coded_resolution).unwrap_or_default();
+        if hdr.upscaled_width > largest.width || hdr.frame_height > largest.height {
+            return Err(NewPictureError::BackendError(anyhow!("the picture is too large")));
+        }
+        self.set_display_resolution(Resolution::from((hdr.upscaled_width, hdr.frame_height)));
+        let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
+        let mut picture = VaapiPicture::new(timestamp, Rc::clone(&self.context), frame);
+        // velo: later pictures refer to the one without the grain.
+        if hdr.film_grain_params.apply_grain {
+            let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
+            picture.show_on(frame, self.context.display());
+        }
+        Ok(picture)
     }
 
     fn begin_picture(
@@ -516,7 +534,8 @@ impl<V: VideoFrame> StatelessAV1DecoderBackend for VaapiBackend<V> {
         hdr: &FrameHeaderObu,
         reference_frames: &[Option<Self::Handle>; NUM_REF_FRAMES],
     ) -> StatelessBackendResult<()> {
-        let pic_param = build_pic_param(hdr, stream_info, picture.surface().id(), reference_frames)
+        let (current, shown) = (picture.surface().id(), picture.shown_surface().id());
+        let pic_param = build_pic_param(hdr, stream_info, current, shown, reference_frames)
             .context("Failed to build picture parameter")?;
         let pic_param = self
             .context
@@ -562,7 +581,7 @@ impl<V: VideoFrame> StatelessDecoder<Av1, VaapiBackend<V>> {
         display: Rc<Display>,
         blocking_mode: BlockingMode,
     ) -> Result<Self, NewStatelessDecoderError> {
-        Self::new(VaapiBackend::new(display, true), blocking_mode)
+        Self::new(VaapiBackend::new(display, true)?, blocking_mode)
     }
 }
 

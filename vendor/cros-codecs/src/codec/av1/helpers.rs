@@ -165,7 +165,11 @@ pub fn round2signed(x: i32, n: u32) -> Result<i32, String> {
 
 /// Implements 7.11.3.7. Resolve divisor process
 pub fn resolve_divisor(d: i32) -> Result<(u32, i32), String> {
-    let abs_d = u32::try_from(d.abs()).unwrap(); // abs cannot return a negative
+    let abs_d = d.unsigned_abs();
+    // velo: only damaged streams divide by nothing.
+    if abs_d == 0 {
+        return Err("there is no divisor of zero".into());
+    }
     let n = floor_log2(abs_d);
     let e = abs_d - (1 << n);
 

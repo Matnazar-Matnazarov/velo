@@ -417,23 +417,17 @@ where
                     /* there is nothing to drain, much like vp8 and vp9 */
                     self.codec.highest_spatial_layer = self.codec.parser.highest_operating_point();
 
-                    let stream_info = match &self.codec.parser.last_frame_header {
-                        Some(fh) => StreamInfo {
-                            seq_header: sequence.clone(),
-                            render_width: fh.render_width,
-                            render_height: fh.render_height,
-                        },
-                        None => StreamInfo {
-                            seq_header: sequence.clone(),
-                            render_width: sequence.max_frame_width_minus_1 as u32 + 1,
-                            render_height: sequence.max_frame_height_minus_1 as u32 + 1,
-                        },
+                    let stream_info = StreamInfo {
+                        seq_header: sequence.clone(),
+                        render_width: sequence.max_frame_width_minus_1 as u32 + 1,
+                        render_height: sequence.max_frame_height_minus_1 as u32 + 1,
                     };
                     self.backend.change_stream_info(&stream_info)?;
                     self.await_format_change(stream_info);
                 }
             }
             ParsedObu::FrameHeader(frame_header) => {
+                let is_repeat = frame_header.show_existing_frame;
                 if self.codec.current_pic.is_some() {
                     /* submit this frame immediately, as we need to update the
                      * DPB and the reference info state *before* processing the
@@ -441,36 +435,44 @@ where
                     self.submit_frame(timestamp)?;
                 }
                 self.decode_frame_header(frame_header, timestamp, alloc_cb)?;
+                if is_repeat {
+                    self.submit_frame(timestamp)?;
+                }
             }
             ParsedObu::TileGroup(tile_group) => {
+                // velo: submitted with its last tile, because the header of the
+                // next frame is read with what this one leaves behind.
+                let is_last = match &self.codec.current_pic {
+                    Some(CurrentPicState::RegularFrame { header, .. }) => {
+                        let tiles = &header.tile_info;
+                        tile_group.tg_end + 1 >= tiles.tile_cols * tiles.tile_rows
+                    }
+                    _ => false,
+                };
                 self.decode_tile_group(tile_group)?;
+                if is_last {
+                    self.submit_frame(timestamp)?;
+                }
             }
             ParsedObu::Frame(frame) => {
-                let stream_info =
-                    self.codec.stream_info.as_ref().ok_or(DecodeError::DecoderError(anyhow!(
-                        "broken stream: a picture is being decoded without a sequence header"
-                    )))?;
-                if stream_info.render_width != frame.header.render_width
-                    || stream_info.render_height != frame.header.render_height
-                {
-                    let new_stream_info = StreamInfo {
-                        seq_header: stream_info.seq_header.clone(),
-                        render_width: frame.header.render_width,
-                        render_height: frame.header.render_height,
-                    };
-                    self.backend.change_stream_info(&new_stream_info)?;
-                }
+                // velo: the size to render at is a hint about the shape of the
+                // pixels. It made a new context for every picture here.
                 if self.codec.current_pic.is_some() {
                     /* submit this frame immediately, as we need to update the
                      * DPB and the reference info state *before* processing the
                      * next frame */
                     self.submit_frame(timestamp)?;
                 }
+                // velo: more tile groups may follow.
+                let tiles = frame.header.tile_info.tile_cols * frame.header.tile_info.tile_rows;
+                let is_whole = frame.tile_group.tg_end + 1 >= tiles;
                 self.decode_frame(frame, timestamp, alloc_cb)?;
                 /* submit this frame immediately, as we need to update the
                  * DPB and the reference info state *before* processing the
                  * next frame */
-                self.submit_frame(timestamp)?;
+                if is_whole {
+                    self.submit_frame(timestamp)?;
+                }
             }
             ParsedObu::TileList => {
                 return Err(DecodeError::DecoderError(anyhow!(

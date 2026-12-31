@@ -12,6 +12,12 @@ ffmpeg $src -c:v libx265 -pix_fmt yuv420p -x265-params log-level=error:keyint=30
 ffmpeg $src -c:v libx265 -pix_fmt yuv420p10le -x265-params log-level=error:keyint=30:min-keyint=30 -c:a aac "$d/hevc10.mkv"
 ffmpeg $src -c:v libvpx-vp9 -b:v 1M -g 30 -c:a libopus "$d/vp9.webm"
 ffmpeg $src -c:v libsvtav1 -g 30 -c:a libopus "$d/av1.mkv"
+# VP9 that shows pictures long after it has decoded them.
+for pass in 1 2; do
+  ffmpeg $src -an -vf noise=alls=6:allf=t -c:v libvpx-vp9 -b:v 600k -g 120 -auto-alt-ref 6 -lag-in-frames 25 \
+    -cpu-used 4 -pass $pass -passlogfile "$d/vp9_again" "$d/vp9_again.webm"
+done
+rm -f "$d"/vp9_again*.log
 
 # Two audio tracks, two text subtitle tracks and chapters; then the same in
 # MP4, a clip turned 90 degrees clockwise and one with non-square pixels.
@@ -90,6 +96,10 @@ ffmpeg $small -pix_fmt yuv420p10le -c:v libx265 $hlg \
 as_pq=setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv
 ffmpeg $small -vf $as_pq -pix_fmt yuv420p10le -c:v libvpx-vp9 -profile:v 2 $pq "$d/color_pq.webm"
 ffmpeg $small -vf $as_pq -pix_fmt yuv420p10le -c:v libsvtav1 $pq "$d/color_pq_av1.mp4"
+# AV1 as graphics cards do not take it.
+for f in gray gray10le yuv420p12le yuv422p yuv422p10le yuv444p yuv444p12le; do
+  ffmpeg $small -pix_fmt $f -c:v libaom-av1 -cpu-used 8 -crf 10 "$d/av1_$f.mkv"
+done
 ffmpeg $q -i "$d/h264_high.mp4" -an -c copy $pq "$d/color_said.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -an -c copy $pq "$d/color_said.mkv"
 

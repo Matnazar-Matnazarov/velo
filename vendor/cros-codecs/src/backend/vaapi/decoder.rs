@@ -14,6 +14,7 @@ use libva::{
     SurfaceMemoryDescriptor, VaError,
 };
 
+use crate::decoder::stateless::NewStatelessDecoderError;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
 use crate::decoder::stateless::StatelessDecoderBackend;
@@ -153,22 +154,33 @@ pub struct VaapiDecodedHandle<V: VideoFrame> {
     state: PictureState<<V as VideoFrame>::MemDescriptor>,
     /// Actual resolution of the visible rectangle in the decoded buffer.
     display_resolution: Resolution,
+    /// velo: the picture as it is shown, if that is not the one that others
+    /// refer to.
+    shown: Option<Surface<<V as VideoFrame>::MemDescriptor>>,
 }
 
 impl<V: VideoFrame> VaapiDecodedHandle<V> {
     /// Creates a new pending handle on `surface_id`.
     fn new(picture: VaapiPicture<V>, display_resolution: Resolution) -> anyhow::Result<Self> {
         let backing_frame = picture.backing_frame;
+        let shown = picture.shown;
         let picture = picture.picture.begin()?.render()?.end()?;
         Ok(Self {
             backing_frame: backing_frame,
             state: PictureState::Pending(picture),
             display_resolution: display_resolution,
+            shown,
         })
     }
 
     fn sync(&mut self) -> Result<(), VaError> {
-        self.state.sync()
+        self.state.sync()?;
+        self.shown.as_ref().map_or(Ok(()), |s| s.sync())
+    }
+
+    /// velo: the surface to show, which is not always the one that was decoded.
+    pub fn shown_surface(&self) -> &Surface<<V as VideoFrame>::MemDescriptor> {
+        self.shown.as_ref().unwrap_or_else(|| self.surface())
     }
 
     /// Creates a new picture from the surface backing the current one. Useful for interlaced
@@ -177,6 +189,7 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
         VaapiPicture {
             picture: self.state.new_from_same_surface(timestamp),
             backing_frame: self.backing_frame.clone(),
+            shown: None,
         }
     }
 
@@ -201,23 +214,35 @@ pub struct VaapiBackend<V: VideoFrame> {
 }
 
 impl<V: VideoFrame> VaapiBackend<V> {
-    pub(crate) fn new(display: Rc<libva::Display>, supports_context_reuse: bool) -> Self {
+    pub(crate) fn new(
+        display: Rc<libva::Display>,
+        supports_context_reuse: bool,
+    ) -> Result<Self, NewStatelessDecoderError> {
         let init_stream_info = StreamInfo {
             format: DecodedFormat::NV12,
             coded_resolution: Resolution::from((16, 16)),
             display_resolution: Resolution::from((16, 16)),
             min_num_frames: 1,
         };
-        let config = display
-            .create_config(
+        // velo: any profile will do until the stream says which one it needs.
+        // Mesa is often built without H.264, and that was the end of it here.
+        let make = |profile| {
+            display.create_config(
                 vec![libva::VAConfigAttrib {
                     type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
                     value: libva::VA_RT_FORMAT_YUV420,
                 }],
-                libva::VAProfile::VAProfileH264Main,
+                profile,
                 libva::VAEntrypoint::VAEntrypointVLD,
             )
-            .expect("Could not create initial VAConfig!");
+        };
+        let config = make(libva::VAProfile::VAProfileH264Main).or_else(|e| {
+            let others = display.query_config_profiles().unwrap_or_default();
+            others.into_iter().find_map(|p| make(p).ok()).ok_or_else(|| {
+                log::warn!("vaCreateConfig: {e}");
+                NewStatelessDecoderError::DriverInitialization
+            })
+        })?;
         let context = display
             .create_context::<<V as VideoFrame>::MemDescriptor>(
                 &config,
@@ -226,14 +251,22 @@ impl<V: VideoFrame> VaapiBackend<V> {
                 None,
                 true,
             )
-            .expect("Could not create initial VAContext!");
-        Self {
+            .map_err(|e| {
+                log::warn!("vaCreateContext: {e}");
+                NewStatelessDecoderError::DriverInitialization
+            })?;
+        Ok(Self {
             display: display,
             context: context,
             _supports_context_reuse: supports_context_reuse,
             stream_info: init_stream_info,
             _phantom_data: Default::default(),
-        }
+        })
+    }
+
+    /// velo: for pictures that do not fill their surfaces.
+    pub(crate) fn set_display_resolution(&mut self, r: Resolution) {
+        self.stream_info.display_resolution = r;
     }
 
     pub(crate) fn new_sequence<StreamData>(
@@ -300,6 +333,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
 pub struct VaapiPicture<V: VideoFrame> {
     picture: Picture<PictureNew, Surface<V::MemDescriptor>>,
     backing_frame: Arc<V>,
+    shown: Option<Surface<V::MemDescriptor>>,
 }
 
 impl<V: VideoFrame> VaapiPicture<V> {
@@ -312,7 +346,18 @@ impl<V: VideoFrame> VaapiPicture<V> {
         Self {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),
+            shown: None,
         }
+    }
+
+    /// velo: the picture is shown on a surface of its own.
+    pub fn show_on(&mut self, frame: V, display: &Rc<Display>) {
+        let surface = frame.to_native_handle(display);
+        self.shown = Some(surface.expect("Failed to export video frame to vaapi picture!").into());
+    }
+
+    pub fn shown_surface(&self) -> &Surface<V::MemDescriptor> {
+        self.shown.as_ref().unwrap_or_else(|| self.surface())
     }
 
     pub fn surface(&self) -> &Surface<V::MemDescriptor> {

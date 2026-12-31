@@ -860,7 +860,7 @@ impl<V: VideoFrame> StatelessDecoder<H265, VaapiBackend<V>> {
         display: Rc<Display>,
         blocking_mode: BlockingMode,
     ) -> Result<Self, NewStatelessDecoderError> {
-        Self::new(VaapiBackend::new(display, false), blocking_mode)
+        Self::new(VaapiBackend::new(display, false)?, blocking_mode)
     }
 }
 

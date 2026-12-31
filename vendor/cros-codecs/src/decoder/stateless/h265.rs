@@ -179,7 +179,8 @@ where
         if self.num_poc_st_curr_before == 0
             && self.num_poc_st_curr_after == 0
             && self.num_poc_lt_curr == 0
-            && pps.scc_extension_flag
+            // velo: this asked for the extension as well, which hardly any
+            // stream has, and the loop below never ended for a damaged one.
             && !pps.scc_extension.curr_pic_ref_enabled_flag
         {
             // Let's try and keep going, if it is a broken stream then maybe it

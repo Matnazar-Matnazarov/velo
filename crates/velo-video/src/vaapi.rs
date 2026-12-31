@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cros_codecs::backend::vaapi::decoder::VaapiBackend;
+use cros_codecs::decoder::stateless::av1::Av1;
 use cros_codecs::decoder::stateless::h264::H264;
 use cros_codecs::decoder::stateless::h265::H265;
 use cros_codecs::decoder::stateless::vp8::Vp8;
@@ -102,6 +103,8 @@ pub struct Vaapi {
     wait_key: bool,
     buf: Vec<u8>,
     out: VecDeque<VideoFrame>,
+    /// The time of the packet that is being decoded.
+    now: Micros,
     color: Color,
     /// What the container says about the colours, for a picture this high.
     codes: Codes,
@@ -121,6 +124,14 @@ fn new_inner(codec: Codec, display: &Rc<Display>) -> Result<Inner> {
         Codec::Hevc => Box::new(StatelessDecoder::<H265, Backend>::new_vaapi(d, mode).map_err(e)?),
         Codec::Vp9 => Box::new(StatelessDecoder::<Vp9, Backend>::new_vaapi(d, mode).map_err(e)?),
         Codec::Vp8 => Box::new(StatelessDecoder::<Vp8, Backend>::new_vaapi(d, mode).map_err(e)?),
+        Codec::Av1 => {
+            // Not even the driver would say so before the first picture.
+            let known = display.query_config_profiles().unwrap_or_default();
+            if !known.contains(&libva::VAProfile::VAProfileAV1Profile0) {
+                return Err(Error::Unsupported("the graphics card does not know AV1".into()));
+            }
+            Box::new(StatelessDecoder::<Av1, Backend>::new_vaapi(d, mode).map_err(e)?)
+        }
         c => return Err(Error::Unsupported(format!("vaapi: {c}"))),
     })
 }
@@ -146,13 +157,23 @@ impl Vaapi {
                 let (n, ps) = nal::parse_hvcc(r)?;
                 (Some(n), ps)
             }
+            // Four bytes, and what the stream begins with.
+            Extradata::Av1c(r) => (None, r.get(4..).unwrap_or_default().to_vec()),
             _ => (None, Vec::new()),
         };
+        let mut stream = stream.clone();
+        if let Some(sequence) = crate::av1::sequence(&param_sets).filter(|_| stream.codec == Codec::Av1) {
+            if !sequence.usual {
+                return Err(Error::Unsupported("vaapi: AV1 that is not 4:2:0 with 8 or 10 bits".into()));
+            }
+            stream.codes = sequence.codes.or(stream.codes);
+        }
         let name = match stream.codec {
             Codec::H264 => "h264/vaapi",
             Codec::Hevc => "hevc/vaapi",
             Codec::Vp9 => "vp9/vaapi",
             Codec::Vp8 => "vp8/vaapi",
+            Codec::Av1 => "av1/vaapi",
             _ => "vaapi",
         };
         Ok(Self {
@@ -168,6 +189,7 @@ impl Vaapi {
             wait_key: true,
             buf: Vec::with_capacity(1 << 16),
             out: VecDeque::new(),
+            now: 0,
             color: stream.color(),
             codes: stream.codes,
             height: stream.height,
@@ -262,20 +284,25 @@ impl Vaapi {
         while let Some(ev) = self.dec.next_event() {
             match ev {
                 DecoderEvent::FrameReady(h) => {
-                    if (h.timestamp() as i64 - TS_BIAS) < self.skip_before {
+                    // VP9 and AV1 may show a picture that was decoded long before,
+                    // with the time it had then. They show nothing late.
+                    let pts = match self.codec {
+                        Codec::Vp9 | Codec::Av1 => self.now,
+                        _ => h.timestamp() as i64 - TS_BIAS,
+                    };
+                    if pts < self.skip_before {
                         continue;
                     }
                     h.sync().map_err(|e| Error::Decode(format!("vaapi sync: {e}")))?;
                     let res = h.display_resolution();
                     let coded = h.coded_resolution();
-                    let pts = h.timestamp() as i64 - TS_BIAS;
                     let ten_bit = self.dec.stream_info().is_some_and(|i| i.format == DecodedFormat::I010);
                     let handle = h.borrow();
                     let frame = if !self.readable && velo_core::ZERO_COPY.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.export(handle.surface(), pts, res.width, res.height, ten_bit)?
+                        self.export(handle.shown_surface(), pts, res.width, res.height, ten_bit)?
                     } else {
                         let size = ((coded.width, coded.height), (res.width, res.height));
-                        self.read_back(handle.surface(), pts, size.0, size.1, ten_bit)?
+                        self.read_back(handle.shown_surface(), pts, size.0, size.1, ten_bit)?
                     };
                     drop(handle);
                     self.out.push_back(frame);
@@ -300,7 +327,8 @@ impl Vaapi {
             // `avcC` parameter sets). cros-codecs skips them to find the next
             // start code but does not count them as consumed, so skip them
             // here or every later offset falls short.
-            while self.buf[offset..].starts_with(&[0, 0, 0, 0]) {
+            let has_codes = matches!(self.codec, Codec::H264 | Codec::Hevc);
+            while has_codes && self.buf[offset..].starts_with(&[0, 0, 0, 0]) {
                 offset += 1;
             }
             let info = self.dec.stream_info().map(|i| (i.coded_resolution, i.format == DecodedFormat::I010));
@@ -313,7 +341,7 @@ impl Vaapi {
                     stalls = 0;
                     // Some encoders pad NAL units with zero bytes, which the
                     // parser leaves behind as trailing_zero_8bits: nothing left.
-                    if self.buf[offset.min(self.buf.len())..].iter().all(|&b| b == 0) {
+                    if has_codes && self.buf[offset.min(self.buf.len())..].iter().all(|&b| b == 0) {
                         break;
                     }
                 }
@@ -343,12 +371,15 @@ impl VideoDecoder for Vaapi {
             }
             self.wait_key = false;
         }
-        if p.keyframe
-            && self.codec == Codec::Vp9
-            && let Some(codes) = crate::vp9::colours(&p.data)
-        {
+        let said = match self.codec {
+            Codec::Vp9 if p.keyframe => crate::vp9::colours(&p.data),
+            Codec::Av1 if p.keyframe => crate::av1::sequence(&p.data).map(|s| s.codes),
+            _ => None,
+        };
+        if let Some(codes) = said {
             self.color = codes.or(self.codes).resolve(self.height);
         }
+        self.now = p.pts;
         self.buf.clear();
         if self.need_params {
             self.buf.extend_from_slice(&self.param_sets);
@@ -359,11 +390,15 @@ impl VideoDecoder for Vaapi {
             None => self.buf.extend_from_slice(&p.data),
         }
         let ts = (p.pts + TS_BIAS).max(0) as u64;
-        if let Err(e) = self.decode_au(ts) {
+        // Damaged data may be more than the parser is ready for. That costs the
+        // pictures up to the next keyframe, as any other error, not the film.
+        let run = std::panic::AssertUnwindSafe(|| self.decode_au(ts));
+        let crashed = |_| Err(Error::Decode("vaapi: the decoder crashed on this packet".into()));
+        let result = std::panic::catch_unwind(run).unwrap_or_else(crashed);
+        if result.is_err() {
             self.reset();
-            return Err(e);
         }
-        Ok(())
+        result
     }
 
     fn disposable(&self, p: &Packet) -> bool {
@@ -404,6 +439,6 @@ impl VideoDecoder for Vaapi {
 
 /// Whether VA-API can open a decoder for this stream on this machine.
 pub fn probe(stream: &StreamInfo) -> bool {
-    matches!(stream.codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Vp8)
+    matches!(stream.codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Vp8 | Codec::Av1)
         && Display::open().is_some_and(|d| new_inner(stream.codec, &d).is_ok())
 }
