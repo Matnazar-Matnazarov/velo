@@ -115,3 +115,25 @@ fn pad_pps(rec: &mut Vec<u8>) {
     rec[at..at + 2].copy_from_slice(&(n as u16 + 1).to_be_bytes());
     rec.insert(at + 2 + n, 0);
 }
+
+/// Every decoder passes on what the file says about its colours, and what comes
+/// out has the values that go with them.
+#[test]
+fn colours_are_passed_on() {
+    use velo_core::{ColorSpace, Transfer};
+    for (name, matrix, transfer, full_range) in [
+        ("color_601.mp4", ColorSpace::Bt601, Transfer::Sdr, false),
+        ("color_full.mkv", ColorSpace::Bt709, Transfer::Sdr, true),
+        ("color_pq.mkv", ColorSpace::Bt2020, Transfer::Pq, false),
+        ("color_hlg.mp4", ColorSpace::Bt2020, Transfer::Hlg, false),
+        ("color_pq.webm", ColorSpace::Bt2020, Transfer::Pq, false),
+        ("color_pq_av1.mp4", ColorSpace::Bt2020, Transfer::Pq, false),
+    ] {
+        for mode in [Mode::Gpu, Mode::Cpu] {
+            let Some(frames) = decode(name, mode) else { continue };
+            assert_eq!(frames.len(), 30, "{name} {mode:?}");
+            let c = frames[0].color;
+            assert_eq!((c.matrix, c.transfer, c.full_range), (matrix, transfer, full_range), "{name} {mode:?}");
+        }
+    }
+}

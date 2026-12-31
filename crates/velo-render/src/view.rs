@@ -39,6 +39,18 @@ impl Tone {
         let (c, s) = (self.contrast, self.contrast * self.saturation);
         rows.map(|[y, u, v, k]| [y * c, u * s, v * s, k * c + self.brightness + 0.5 * (1.0 - c)])
     }
+
+    /// The same adjustments for red, green and blue: rows of a matrix whose
+    /// fourth column is a constant.
+    pub(crate) fn on_rgb(&self) -> [[f32; 4]; 3] {
+        let (c, s) = (self.contrast, self.saturation);
+        // The share of every channel in the brightness (BT.709).
+        let grey = [0.2126, 0.7152, 0.0722].map(|w| w * (1.0 - s));
+        std::array::from_fn(|row| {
+            let [r, g, b] = std::array::from_fn(|i| c * (grey[i] + if i == row { s } else { 0.0 }));
+            [r, g, b, self.brightness + 0.5 * (1.0 - c)]
+        })
+    }
 }
 
 /// One of the eight ways to lay a picture down: mirrored left to right or not,

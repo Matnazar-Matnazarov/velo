@@ -4,6 +4,15 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+- HDR videos (HDR10 and HLG) and those with BT.2020 colours look right on an
+  ordinary screen: highlights keep their shape and hues stay what they are.
+  Before, they were pale and grey. Screenshots and the pictures over the seek
+  bar are done the same way
+- Colours follow what the video or the file says instead of being guessed from
+  its height, and videos with the full range of brightness are no longer too
+  dark in the shadows and too bright in the lights
+- AV1 on the CPU decodes up to half as fast again: its threads no longer wait
+  for each other after every picture
 - Plays MP4 and MKV files whose header lacks the parameter sets of H.264 or
   HEVC, as when a stream was saved as it came: they are taken from the
   pictures. Before, such a file "failed to fill whole buffer". `avc3` tracks

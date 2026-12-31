@@ -93,3 +93,31 @@ fn transport_streams_match_their_source() {
         assert!(p.keyframe && p.pts == at);
     }
 }
+
+/// Colours are found wherever a file has them: in the stream, in the container.
+#[test]
+fn colours_are_read() {
+    use velo_core::{ColorSpace, Transfer};
+    let hdr = |transfer| velo_core::Color { matrix: ColorSpace::Bt2020, full_range: false, transfer, wide: true };
+    let sdr = |matrix, full_range| velo_core::Color { matrix, full_range, transfer: Transfer::Sdr, wide: false };
+    for (name, want) in [
+        ("color_601.mp4", sdr(ColorSpace::Bt601, false)),
+        ("color_full.mkv", sdr(ColorSpace::Bt709, true)),
+        ("color_pq.mkv", hdr(Transfer::Pq)),
+        ("color_hlg.mp4", hdr(Transfer::Hlg)),
+        ("color_pq.webm", hdr(Transfer::Pq)),
+        ("color_pq_av1.mp4", hdr(Transfer::Pq)),
+        ("color_said.mp4", hdr(Transfer::Pq)),
+        ("color_said.mkv", hdr(Transfer::Pq)),
+        ("h264_high.mp4", sdr(ColorSpace::Bt709, false)),
+    ] {
+        let path = Path::new(DIR).join(name);
+        if !path.exists() {
+            eprintln!("skip {name}: fixture missing");
+            continue;
+        }
+        let d = velo_demux::open(&path).unwrap();
+        let v = d.streams().iter().find(|s| s.kind == StreamKind::Video).unwrap();
+        assert_eq!(v.color(), want, "{name}: {:?}", v.codes);
+    }
+}

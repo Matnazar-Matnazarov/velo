@@ -7,6 +7,8 @@ mod reorder;
 pub mod sw;
 #[cfg(target_os = "linux")]
 pub mod vaapi;
+#[cfg_attr(windows, allow(dead_code))]
+mod vp9;
 
 use velo_core::{Codec, Error, Result, StreamInfo, VideoDecoder};
 

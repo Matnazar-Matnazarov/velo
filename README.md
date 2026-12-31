@@ -117,8 +117,7 @@ Also:
 Surround sound is mixed down to stereo, with speech in the middle. Of DTS-HD the
 DTS core is played.
 
-Not there yet: ASS styling, more than two speakers, TrueHD, network streams, HDR
-tone mapping.
+Not there yet: ASS styling, more than two speakers, TrueHD, network streams.
 
 ## Keys
 

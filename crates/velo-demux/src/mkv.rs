@@ -3,8 +3,11 @@
 use std::fs::File;
 use std::io::BufReader;
 
-use matroska_demuxer::{ContentCompAlgo, ContentEncodingValue, Frame, MatroskaFile, TrackEntry, TrackType};
-use velo_core::{Chapter, Codec, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
+use matroska_demuxer::{
+    Colour, ContentCompAlgo, ContentEncodingValue, Frame, MatrixCoefficients, MatroskaFile, Primaries, Range, TrackEntry,
+    TrackType, TransferCharacteristics,
+};
+use velo_core::{Chapter, Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 
 use crate::mend;
 
@@ -74,6 +77,41 @@ pub(crate) fn flac_info(p: &[u8]) -> Vec<u8> {
     info.unwrap_or(p).to_vec()
 }
 
+/// Only the kinds that make a difference on the screen.
+fn codes(c: &Colour) -> Codes {
+    let mut codes = Codes::default();
+    if let Some(p) = c.primaries() {
+        codes.primaries = match p {
+            Primaries::Bt709 => 1,
+            Primaries::Bt601 | Primaries::Smpte170 => 6,
+            Primaries::Bt2020 => 9,
+            _ => codes.primaries,
+        };
+    }
+    if let Some(t) = c.transfer_characteristics() {
+        codes.transfer = match t {
+            TransferCharacteristics::Bt2100 => 16,
+            TransferCharacteristics::Hlg => 18,
+            TransferCharacteristics::Unknown => codes.transfer,
+            _ => 1,
+        };
+    }
+    if let Some(m) = c.matrix_coefficients() {
+        codes.matrix = match m {
+            MatrixCoefficients::Bt709 => 1,
+            MatrixCoefficients::Fcc73682 | MatrixCoefficients::Bt470bg | MatrixCoefficients::Smpte170 => 6,
+            MatrixCoefficients::Bt2020Ncl | MatrixCoefficients::Bt2020Cl => 9,
+            _ => codes.matrix,
+        };
+    }
+    codes.full_range = match c.range() {
+        Some(Range::Broadcast) => Some(false),
+        Some(Range::Full) => Some(true),
+        _ => None,
+    };
+    codes
+}
+
 impl MkvDemuxer {
     pub fn open(file: File) -> Result<Self> {
         let file = MatroskaFile::open(BufReader::with_capacity(1 << 16, file))
@@ -140,7 +178,9 @@ impl MkvDemuxer {
                 default: t.flag_default(),
                 rotation: 0,
                 pixel_aspect,
+                codes: t.video().and_then(|v| v.colour()).map(codes).unwrap_or_default(),
             });
+            mend::colours(streams.last_mut().expect("just added"));
             track_map.push((t.track_number().get(), index));
             start_bytes.push(stripped(t));
         }

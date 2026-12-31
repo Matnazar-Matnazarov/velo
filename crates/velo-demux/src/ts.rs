@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
+use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 
 use crate::bits::{ac3, adts, dts, h264_size, hevc_size, mpeg_audio, nal_units};
 
@@ -258,6 +258,7 @@ impl TsDemuxer {
                         default: false,
                         rotation: 0,
                         pixel_aspect: 1.0,
+                        codes: Codes::default(),
                     });
                     self.tracks.push(Track { pid, index, codec, unit: Vec::new(), entry: false, open: false, last: None, rest: Vec::new() });
                 }
@@ -291,7 +292,7 @@ impl TsDemuxer {
                 Codec::H264 | Codec::Hevc if s.width == 0 => {
                     let size = if s.codec == Codec::H264 { h264_size } else { hevc_size };
                     if let Some(v) = nal_units(&unit).find_map(size) {
-                        (s.width, s.height, s.pixel_aspect) = (v.width, v.height, v.pixel_aspect);
+                        (s.width, s.height, s.pixel_aspect, s.codes) = (v.width, v.height, v.pixel_aspect, v.codes);
                     }
                 }
                 Codec::Aac if s.sample_rate == 0 => {

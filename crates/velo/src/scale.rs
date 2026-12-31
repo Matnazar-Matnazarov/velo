@@ -1,7 +1,7 @@
 //! Small RGBA copies of decoded pictures, made on the CPU: thumbnails and
 //! previews are too few and too small to be worth a trip through the GPU.
 
-use velo_core::{ColorSpace, PixelFormat, VideoFrame};
+use velo_core::{PixelFormat, VideoFrame};
 
 /// Size of the picture as it should look: pixel shape and turn applied.
 pub fn shown_size(f: &VideoFrame, quarters: u8, pixel_aspect: f32) -> (f32, f32) {
@@ -77,13 +77,10 @@ fn copy(
     let chroma =
         steps(quarters, part, (ow, oh), (w.div_ceil(2), h.div_ceil(2)), (if semi { 2 } else { 1 }, stride[1]));
 
-    let (kr, kb) = match f.color {
-        ColorSpace::Bt601 => (0.299, 0.114),
-        ColorSpace::Bt709 => (0.2126, 0.0722),
-        ColorSpace::Bt2020 => (0.2627, 0.0593),
-    };
+    let (kr, kb) = f.color.matrix.weights();
+    let cube = f.color.cube();
     let kg = 1.0 - kr - kb;
-    let (ys, cs, black) = if f.full_range { (1.0f32, 1.0f32, 0.0f32) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0) };
+    let (ys, cs, black) = if f.color.full_range { (1.0f32, 1.0f32, 0.0f32) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0) };
     let (rv, bu) = (2.0 * (1.0 - kr) * cs, 2.0 * (1.0 - kb) * cs);
     let (gu, gv) = (bu * kb / kg, rv * kr / kg);
     let share = 1.0 / (grid * grid) as f32;
@@ -102,8 +99,13 @@ fn copy(
                 (get(&f.planes[1], c), get(&f.planes[2], c))
             };
             let (u, v) = (u as f32 - 128.0, v as f32 - 128.0);
+            let mut rgb = [y + rv * v, y - gu * u - gv * v, y + bu * u];
+            if let Some(cube) = cube {
+                rgb = cube.at(rgb.map(|v| v / 255.0)).map(|v| v * 255.0);
+            }
             // `as u8` limits to 0..=255.
-            px.extend_from_slice(&[(y + rv * v + 0.5) as u8, (y - gu * u - gv * v + 0.5) as u8, (y + bu * u + 0.5) as u8, 255]);
+            let [r, g, b] = rgb.map(|v| (v + 0.5) as u8);
+            px.extend_from_slice(&[r, g, b, 255]);
         }
     }
     px
@@ -112,6 +114,7 @@ fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use velo_core::{Color, Transfer};
 
     const ALL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
@@ -131,7 +134,7 @@ mod tests {
         } else {
             ([widen(&[row, row].concat()), widen(&[128; 2]), widen(&[128; 2])], [4 * n, 2 * n, 2 * n])
         };
-        VideoFrame { pts: 0, width: 4, height: 2, format, color: ColorSpace::Bt709, full_range: false, planes, strides, gpu: None }
+        VideoFrame { pts: 0, width: 4, height: 2, format, color: Color::default(), planes, strides, gpu: None }
     }
 
     fn reds(px: &[u8]) -> Vec<u8> {
@@ -167,6 +170,17 @@ mod tests {
         f.planes = [vec![63; 8], vec![102; 2], vec![240; 2]];
         let px = rgba(&f, 0, ALL, (1, 1), 1);
         assert!(px[0] >= 252 && px[1] <= 3 && px[2] <= 3, "{px:?}");
+    }
+
+    #[test]
+    fn hdr_is_brought_to_the_screen() {
+        let mut f = halves(PixelFormat::I420);
+        f.color = Color { transfer: Transfer::Pq, wide: true, matrix: velo_core::ColorSpace::Bt2020, full_range: false };
+        // The white of a page, 203 cd/m², is a middling number in PQ but
+        // nearly as bright as an ordinary screen gets.
+        f.planes = [vec![16 + (0.58 * 219.0) as u8; 8], vec![128; 2], vec![128; 2]];
+        let px = rgba(&f, 0, ALL, (1, 1), 1);
+        assert!(px[0] > 200 && px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1, "{px:?}");
     }
 
     #[test]

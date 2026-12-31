@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use velo_core::{Codec, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
+use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrakBox, TrexBox, TrunBox};
 
 use crate::mend::{self, boxes};
@@ -96,7 +96,8 @@ fn sound_codec(name: &[u8; 4]) -> Option<Codec> {
     })
 }
 
-/// The sample entry of a sound track, after its name.
+/// The sample entry of a track, after its name; what it can tell is mostly
+/// about sound.
 struct Entry<'a>(&'a [u8]);
 
 impl<'a> Entry<'a> {
@@ -144,6 +145,20 @@ impl<'a> Entry<'a> {
     fn find(&self, name: &[u8; 4]) -> Option<&'a [u8]> {
         let at = self.0.windows(4).position(|w| w == name)?;
         self.0.get(at + 4..)
+    }
+
+    /// The colours of a picture.
+    fn codes(&self) -> Option<Codes> {
+        let (_, b) = boxes(self.0.get(mend::PICTURE..)?).find(|b| b.0 == b"colr")?;
+        let code = |at: usize| b.get(at..at + 2).map(|c| c[1]);
+        // Others hold a profile of the kind printers have.
+        let ranged = match b.get(..4)? {
+            b"nclx" => true,
+            b"nclc" => false,
+            _ => return None,
+        };
+        let full_range = b.get(10).filter(|_| ranged).map(|f| f & 0x80 != 0);
+        Some(Codes { primaries: code(4)?, transfer: code(6)?, matrix: code(8)?, full_range })
     }
 
     /// The AudioSpecificConfig, which describes AAC in full.
@@ -198,6 +213,15 @@ impl<'a> Entry<'a> {
                 PcmFormat { float: name == b"fpcm", ..int(about[1] as u16, about[0] & 1 == 0) }
             }
         }
+    }
+}
+
+fn vpcc_codes(b: &re_mp4::VpccBox) -> Codes {
+    Codes {
+        primaries: b.color_primaries,
+        transfer: b.transfer_characteristics,
+        matrix: b.matrix_coefficients,
+        full_range: Some(b.video_full_range_flag),
     }
 }
 
@@ -582,6 +606,13 @@ impl Mp4Demuxer {
             } else {
                 (0, 1.0)
             };
+            let codes = match content {
+                _ if kind != StreamKind::Video => Codes::default(),
+                StsdBoxContent::Vp08(c) => vpcc_codes(&c.vpcc),
+                StsdBoxContent::Vp09(c) => vpcc_codes(&c.vpcc),
+                _ => Codes::default(),
+            };
+            let codes = entry.codes().unwrap_or_default().or(codes);
             // Bytes of one moment of sound that is not compressed.
             let moment = match extradata {
                 Extradata::Pcm(f) => f.bits as u32 / 8 * channels as u32,
@@ -602,7 +633,9 @@ impl Mp4Demuxer {
                 default: true,
                 rotation,
                 pixel_aspect,
+                codes,
             });
+            mend::colours(&mut streams[index]);
             let ticks = trak.mdia.mdhd.duration;
             let mut shift = edited(trak, movie_timescale);
             let samples = match fragments.remove(&trak.tkhd.track_id) {

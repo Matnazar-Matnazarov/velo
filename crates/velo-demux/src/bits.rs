@@ -1,5 +1,8 @@
 //! What containers without headers leave to be read from the streams
-//! themselves: picture size (H.264, HEVC) and sound frames (AAC, MP3, AC-3, DTS).
+//! themselves: picture size and colours (H.264, HEVC) and sound frames (AAC,
+//! MP3, AC-3, DTS).
+
+use velo_core::Codes;
 
 /// Reads bits, most significant first. Past the end everything is an error.
 struct Bits {
@@ -63,6 +66,7 @@ pub struct Size {
     pub width: u32,
     pub height: u32,
     pub pixel_aspect: f32,
+    pub codes: Codes,
 }
 
 impl Size {
@@ -164,25 +168,49 @@ pub fn h264_size(nal: &[u8]) -> Option<Size> {
         width = width.checked_sub(l.checked_add(r)?.checked_mul(ux)?)?;
         height = height.checked_sub(t.checked_add(d)?.checked_mul(uy)?)?;
     }
-    let pixel_aspect = shape(&mut b).unwrap_or(1.0);
-    Size { width, height, pixel_aspect }.sane()
+    let (pixel_aspect, codes) = display(&mut b);
+    Size { width, height, pixel_aspect, codes }.sane()
 }
 
-/// Pixel shape from the start of the optional display part.
-fn shape(b: &mut Bits) -> Option<f32> {
+/// Pixel shape and colours from the start of the optional display part, which
+/// both codecs write alike.
+fn display(b: &mut Bits) -> (f32, Codes) {
+    let (mut aspect, mut codes) = (1.0, Codes::default());
+    // What comes before a cut is still good.
+    let _ = read_display(b, &mut aspect, &mut codes);
+    (aspect, codes)
+}
+
+fn read_display(b: &mut Bits, aspect: &mut f32, codes: &mut Codes) -> Option<()> {
     const KNOWN: [(u8, u8); 16] = [
         (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11),
         (80, 33), (18, 11), (15, 11), (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
     ];
-    if b.bit()? == 0 || b.bit()? == 0 {
+    if b.bit()? == 0 {
         return None;
     }
-    let (w, h) = match b.bits(8)? {
-        255 => (b.bits(16)? as f32, b.bits(16)? as f32),
-        n => KNOWN.get((n as usize).checked_sub(1)?).map(|&(w, h)| (w as f32, h as f32))?,
-    };
-    let v = w / h;
-    (v.is_finite() && (0.1..10.0).contains(&v)).then_some(v)
+    if b.bit()? == 1 {
+        let (w, h) = match b.bits(8)? {
+            255 => (b.bits(16)? as f32, b.bits(16)? as f32),
+            n => KNOWN.get((n as usize).wrapping_sub(1)).map_or((1.0, 1.0), |&(w, h)| (w as f32, h as f32)),
+        };
+        if (0.1..10.0).contains(&(w / h)) {
+            *aspect = w / h;
+        }
+    }
+    // Overscan, then the kind of signal.
+    if b.bit()? == 1 {
+        b.skip(1);
+    }
+    if b.bit()? == 1 {
+        b.skip(3);
+        codes.full_range = Some(b.bit()? == 1);
+        if b.bit()? == 1 {
+            let [primaries, transfer, matrix] = [b.bits(8)?, b.bits(8)?, b.bits(8)?].map(|v| v as u8);
+            *codes = Codes { primaries, transfer, matrix, ..*codes };
+        }
+    }
+    Some(())
 }
 
 /// Picture size, if `nal` is an HEVC sequence parameter set.
@@ -218,7 +246,99 @@ pub fn hevc_size(nal: &[u8]) -> Option<Size> {
         width = width.checked_sub(l.checked_add(r)?.checked_mul(ux)?)?;
         height = height.checked_sub(t.checked_add(d)?.checked_mul(uy)?)?;
     }
-    Size { width, height, pixel_aspect: 1.0 }.sane()
+    let (pixel_aspect, codes) = if hevc_tools(&mut b, layers).is_some() { display(&mut b) } else { Default::default() };
+    let pixel_aspect = if pixel_aspect > 0.0 { pixel_aspect } else { 1.0 };
+    Size { width, height, pixel_aspect, codes }.sane()
+}
+
+/// Goes past what lies between the size and the display part of an HEVC
+/// sequence parameter set.
+fn hevc_tools(b: &mut Bits, layers: u32) -> Option<()> {
+    b.ue()?;
+    b.ue()?;
+    let order_bits = b.ue()?.checked_add(4)?;
+    let described = if b.bit()? == 1 { layers + 1 } else { 1 };
+    // Buffer sizes for every layer or for all, then six block sizes and depths.
+    for _ in 0..3 * described + 6 {
+        b.ue()?;
+    }
+    if b.bit()? == 1 && b.bit()? == 1 {
+        scaling_lists(b)?;
+    }
+    b.skip(2);
+    if b.bit()? == 1 {
+        // Uncompressed blocks.
+        b.skip(8);
+        b.ue()?;
+        b.ue()?;
+        b.skip(1);
+    }
+    let sets = b.ue()?;
+    if sets > 64 {
+        return None;
+    }
+    let mut last = Vec::new();
+    for i in 0..sets {
+        last = references(b, (i > 0).then_some(&last))?;
+    }
+    if b.bit()? == 1 {
+        for _ in 0..b.ue()?.min(32) {
+            b.skip(order_bits as usize + 1);
+        }
+    }
+    b.skip(2);
+    Some(())
+}
+
+fn scaling_lists(b: &mut Bits) -> Option<()> {
+    for size in 0..4 {
+        for _ in 0..if size == 3 { 2 } else { 6 } {
+            if b.bit()? == 0 {
+                b.ue()?;
+                continue;
+            }
+            let numbers = if size == 0 { 16 } else { 64 };
+            for _ in 0..numbers + (size > 1) as u32 {
+                b.se()?;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Distances of the pictures in a set of references: those before, then those
+/// after, the nearest first. `last` is the set before this one, which it may be
+/// written as a change of.
+fn references(b: &mut Bits, last: Option<&Vec<i32>>) -> Option<Vec<i32>> {
+    let mut out = Vec::new();
+    if let Some(last) = last
+        && b.bit()? == 1
+    {
+        let back = b.bit()? == 1;
+        let by = b.ue()?.checked_add(1).filter(|&n| n <= 1 << 15)? as i32;
+        let by = if back { -by } else { by };
+        for &d in last.iter().chain([&0]) {
+            let used = b.bit()? == 1 || b.bit()? == 1;
+            if used && d + by != 0 {
+                out.push(d + by);
+            }
+        }
+        out.sort_by_key(|&d| (d > 0, d.abs()));
+    } else {
+        let (before, after) = (b.ue()?, b.ue()?);
+        if before > 16 || after > 16 {
+            return None;
+        }
+        for (count, sign) in [(before, -1), (after, 1)] {
+            let mut d = 0;
+            for _ in 0..count {
+                d += b.ue()?.checked_add(1).filter(|&n| n <= 1 << 15)? as i32;
+                b.skip(1);
+                out.push(d * sign);
+            }
+        }
+    }
+    (out.len() <= 16).then_some(out)
 }
 
 /// One compressed sound frame.
