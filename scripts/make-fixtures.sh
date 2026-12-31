@@ -27,6 +27,11 @@ ffmpeg $q -i "$d/h264_high.mp4" -f lavfi -i sine=frequency=880:duration=5 -i "$t
   -metadata:s:s:0 language=uzb -metadata:s:s:1 language=eng "$d/tracks.mkv"
 ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a -map 0:s:0 -c:v copy -c:a copy -c:s mov_text -map_chapters -1 "$d/tracks.mp4"
 ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a:0 -c copy "$d/chapters.mp4"
+# Pictures after a keyframe that name ones before it, as in many films.
+ffmpeg $q -f lavfi -i testsrc2=s=640x360:r=30:d=10 -pix_fmt yuv420p -c:v libx264 -preset slow \
+  -x264-params open-gop=1:bframes=3:b-pyramid=normal:keyint=30:min-keyint=30:ref=4 "$d/open_gop.mp4"
+ffmpeg $q -f lavfi -i testsrc2=s=640x360:r=30:d=10 -pix_fmt yuv420p -c:v libx265 -preset medium -tag:v hvc1 \
+  -x265-params log-level=error:open-gop=1:bframes=4:keyint=30:min-keyint=30:ref=4 "$d/open_gop_hevc.mp4"
 ffmpeg $q -display_rotation:v:0 -90 -i "$d/h264_high.mp4" -c copy "$d/rotated.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -vf scale=720:576,setsar=64/45 -c:v libx264 -c:a copy "$d/anamorphic.mp4"
 

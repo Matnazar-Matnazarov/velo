@@ -877,6 +877,41 @@ mod timing_tests {
         plays(open, |shown, worst, gaps| gaps == 0 && worst < 1_800 && shown > 10);
     }
 
+    /// Films often have keyframes that pictures around them reach across. After
+    /// a seek to one, those before it are not there; the decoder has to go on,
+    /// not to hand over to the one on the CPU.
+    #[test]
+    fn a_seek_leaves_out_no_pictures() {
+        for film in ["open_gop.mp4", "open_gop_hevc.mp4"] {
+            // Not every computer has a decoder for HEVC.
+            match Pipeline::start(format!("/var/tmp/velo-fixtures/{film}").into(), Mode::Auto, 0, |_| None, || {}) {
+                Ok(p) => seek_around(&p),
+                Err(e) => eprintln!("skip {film}: {e}"),
+            }
+        }
+    }
+
+    fn seek_around(p: &Pipeline) {
+        for (generation, to) in [(1, 4_100_000), (2, 1_500_000), (3, 7_000_000)] {
+            p.seek(to);
+            let mut last = None;
+            loop {
+                match p.frames.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Output::Frame { generation: g, frame } if g == generation && frame.pts >= to => {
+                        let step = frame.pts - last.unwrap_or(to);
+                        assert!(step <= 34_000, "after a seek to {to}: nothing for {step} before {}", frame.pts);
+                        last = Some(frame.pts);
+                    }
+                    Output::End { generation: g } if g == generation => break,
+                    Output::Error(e) => panic!("{e}"),
+                    Output::Decoder(d) => panic!("{d} had to take over after a seek to {to}"),
+                    _ => {}
+                }
+            }
+            assert!(last > Some(9_900_000));
+        }
+    }
+
     /// As when headphones are pulled out: the picture goes on, and the sound
     /// with it once there is another device.
     #[test]

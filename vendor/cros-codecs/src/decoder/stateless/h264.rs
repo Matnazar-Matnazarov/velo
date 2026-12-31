@@ -778,11 +778,20 @@ where
         let markings = pic.ref_pic_marking.clone();
 
         for marking in &markings.inner {
+            // After a seek the pictures before the keyframe were never there,
+            // and one that is not there needs no marking.
+            let lenient = |r: Result<(), MmcoError>| match r {
+                Err(MmcoError::NoShortTermPic) => {
+                    debug!("a picture to mark is not in the DPB");
+                    Ok(())
+                }
+                r => r,
+            };
             match marking.memory_management_control_operation {
                 0 => break,
-                1 => self.dpb.mmco_op_1(pic, marking)?,
-                2 => self.dpb.mmco_op_2(pic, marking)?,
-                3 => self.dpb.mmco_op_3(pic, marking)?,
+                1 => lenient(self.dpb.mmco_op_1(pic, marking))?,
+                2 => lenient(self.dpb.mmco_op_2(pic, marking))?,
+                3 => lenient(self.dpb.mmco_op_3(pic, marking))?,
                 4 => self.max_long_term_frame_idx = self.dpb.mmco_op_4(marking),
                 5 => self.max_long_term_frame_idx = self.dpb.mmco_op_5(pic),
                 6 => self.dpb.mmco_op_6(pic, marking),

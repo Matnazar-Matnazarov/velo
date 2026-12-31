@@ -32,6 +32,8 @@ Versions follow [Semantic Versioning](https://semver.org).
 - MKV and WebM files that were cut off, as by a stopped download, play as far
   as they go; before, they did not open at all. Behind a damaged place playback
   goes on with the next keyframe instead of ending there
+- Seeking in many H.264 films no longer makes the graphics card give up. Before,
+  the processor had to decode the rest of the film
 - Seeking in MKV and WebM lands on the nearest keyframe at once, also in
   recordings without an index, and those of browsers now have a length
 - Chapters of MP4 and MOV files are shown
