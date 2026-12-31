@@ -34,6 +34,8 @@ pub enum Codec {
     Ac3,
     Eac3,
     Dts,
+    /// Dolby TrueHD.
+    TrueHd,
     Pcm,
     /// Text subtitles.
     SubRip,
@@ -57,6 +59,7 @@ impl fmt::Display for Codec {
             Self::Ac3 => f.write_str("AC-3"),
             Self::Eac3 => f.write_str("E-AC-3"),
             Self::Mpeg2 => f.write_str("MPEG-2"),
+            Self::TrueHd => f.write_str("TrueHD"),
             other => fmt::Debug::fmt(other, f),
         }
     }

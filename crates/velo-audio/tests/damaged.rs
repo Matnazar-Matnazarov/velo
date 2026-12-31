@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use velo_core::{Packet, StreamKind};
 
-const CLIPS: [&str; 12] = [
+const CLIPS: [&str; 13] = [
     "h264_high.mp4",
     "mp3.mp4",
     "wrap.ts",
@@ -14,6 +14,7 @@ const CLIPS: [&str; 12] = [
     "surround_ac3.mkv",
     "surround_eac3.mkv",
     "surround_dts.mkv",
+    "surround_truehd.mkv",
     "surround_opus.mkv",
     "surround_vorbis.mkv",
     "surround_flac.mkv",
@@ -62,6 +63,8 @@ fn try_clip(name: &str, seeds: u64) {
     for seed in 1..=seeds {
         let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut dec = velo_audio::AudioDecoder::new(&a).unwrap();
+        let speakers = 2 + seed as usize % 4 * 2;
+        dec.speakers = velo_audio::Speakers::of(speakers);
         for (i, p) in packets.iter().enumerate() {
             let mut p = p.clone();
             // Some whole ones between, for damage to find a working decoder.
@@ -70,7 +73,7 @@ fn try_clip(name: &str, seeds: u64) {
             }
             let start = Instant::now();
             if let Some((s, _, channels, rate)) = dec.decode(&p) {
-                assert!((1..=2).contains(&channels), "{name} seed {seed} packet {i}: {channels} channels");
+                assert!([1, 2, speakers].contains(&channels), "{name} seed {seed} packet {i}: {channels} channels");
                 assert!(s.len() % channels == 0 && s.iter().all(|s| s.is_finite()), "{name} seed {seed} packet {i}");
                 assert!(rate > 0, "{name} seed {seed} packet {i}: no rate");
             }

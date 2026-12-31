@@ -322,10 +322,10 @@ impl TsDemuxer {
                         s.codec = if h.layer == 2 { Codec::Mp2 } else { Codec::Mp3 };
                     }
                 }
-                Codec::Ac3 | Codec::Eac3 | Codec::Dts if s.sample_rate == 0 => {
+                Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::TrueHd if s.sample_rate == 0 => {
                     if let Some(h) = find_frame(&unit, s.codec) {
                         (s.sample_rate, s.channels) = (h.rate, h.channels);
-                        if s.codec != Codec::Dts {
+                        if matches!(s.codec, Codec::Ac3 | Codec::Eac3) {
                             s.codec = if h.layer > 10 { Codec::Eac3 } else { Codec::Ac3 };
                         }
                     }
@@ -334,7 +334,7 @@ impl TsDemuxer {
             }
             let known = self.streams.iter().zip(&firsts).all(|(s, f)| match s.codec {
                 Codec::H264 | Codec::Hevc | Codec::Mpeg2 => s.width != 0 && f.is_some(),
-                Codec::Aac | Codec::Mp2 | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts => {
+                Codec::Aac | Codec::Mp2 | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::TrueHd => {
                     s.sample_rate != 0 && f.is_some()
                 }
                 GUESS => false,
@@ -350,7 +350,7 @@ impl TsDemuxer {
         for (i, (s, t)) in self.streams.iter_mut().zip(&mut self.tracks).enumerate() {
             (s.index, t.index) = (i, i);
             // Announced, but nothing like it is there: DTS Express, for one.
-            if matches!(s.codec, Codec::Ac3 | Codec::Eac3 | Codec::Dts) && s.sample_rate == 0 {
+            if matches!(s.codec, Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::TrueHd) && s.sample_rate == 0 {
                 (s.codec, t.codec) = (Codec::Unknown, Codec::Unknown);
             }
         }
@@ -476,7 +476,7 @@ impl TsDemuxer {
                 let keyframe = entry || is_key(&unit, t.codec);
                 self.ready.push_back(Packet { stream: i, pts, dts: dts.map_or(pts, time), duration: self.frame, keyframe, data: unit });
             }
-            Codec::Aac | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts => {
+            Codec::Aac | Codec::Mp3 | Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::TrueHd => {
                 let Some(pts) = pts.or(t.last) else { return };
                 t.frames.push(&unit, t.codec, i, time(pts), &mut self.ready);
             }
@@ -583,9 +583,10 @@ fn streams_of(s: &[u8]) -> Vec<(u16, StreamKind, Codec, Option<String>)> {
             // DTS and the two kinds of DTS-HD.
             0x82 | 0x85 | 0x86 => (StreamKind::Audio, Codec::Dts),
             0x01 | 0x02 => (StreamKind::Video, Codec::Mpeg2),
-            // MPEG-4 and VC-1; then LATM and TrueHD.
+            0x83 => (StreamKind::Audio, Codec::TrueHd),
+            // MPEG-4 and VC-1; then LATM.
             0x10 | 0xea => (StreamKind::Video, Codec::Unknown),
-            0x11 | 0x83 => (StreamKind::Audio, Codec::Unknown),
+            0x11 => (StreamKind::Audio, Codec::Unknown),
             // European broadcasts name AC-3, E-AC-3 and DTS in a descriptor.
             0x06 if let Some(codec) = tags(about).find_map(named) => (StreamKind::Audio, codec),
             // Nameless: found out from what is in it, unless it is known to be

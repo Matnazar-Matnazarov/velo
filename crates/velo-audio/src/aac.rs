@@ -3,7 +3,7 @@
 use ruaac::{AacDecoder, AudioSpecificConfig, ChannelPosition};
 use velo_core::{Error, Extradata, Result, StreamInfo};
 
-use crate::mix::{Place, stereo};
+use crate::mix::{Place, Speakers, mix};
 
 /// Packets in which to look for what the file does not announce.
 const LOOK_AT: u32 = 64;
@@ -24,13 +24,15 @@ fn bad(e: impl std::fmt::Display) -> Error {
 fn place(p: &ChannelPosition) -> Place {
     use ChannelPosition::*;
     match p {
-        FrontLeft | FrontLeftOfCenter | TopFrontLeft => Place::LEFT,
-        FrontRight | FrontRightOfCenter | TopFrontRight => Place::RIGHT,
-        FrontCenter => Place::CENTRE,
-        SideLeft | BackLeft => Place::SIDE_LEFT,
-        SideRight | BackRight => Place::SIDE_RIGHT,
-        Lfe => Place::LFE,
-        _ => Place::BACK,
+        FrontLeft | FrontLeftOfCenter | TopFrontLeft => Place::Left,
+        FrontRight | FrontRightOfCenter | TopFrontRight => Place::Right,
+        FrontCenter => Place::Centre,
+        SideLeft => Place::SideLeft,
+        SideRight => Place::SideRight,
+        BackLeft => Place::BackLeft,
+        BackRight => Place::BackRight,
+        Lfe => Place::Low,
+        _ => Place::Back,
     }
 }
 
@@ -55,9 +57,9 @@ impl Aac {
         }
     }
 
-    /// Decodes a packet into `out`. Returns the channels, two at most, and the
-    /// sample rate.
-    pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<(usize, u32)> {
+    /// Decodes a packet into `out`; more than two channels for the speakers in
+    /// `to`. Returns the channels it has then, and the sample rate.
+    pub fn decode(&mut self, data: &[u8], to: Speakers, out: &mut Vec<f32>) -> Result<(usize, u32)> {
         if self.seen < LOOK_AT {
             self.seen += 1;
             self.look(data);
@@ -70,10 +72,10 @@ impl Aac {
             2 => out.extend((0..n).flat_map(|i| [planes[i], planes[n + i]])),
             _ => {
                 let places: Vec<Place> = self.decoder.channel_layout().iter().map(place).collect();
-                stereo(out, &places, n, |c, i| planes[c * n + i]);
+                mix(out, &places, to, n, |c, i| planes[c * n + i]);
             }
         }
-        Ok((got.channels.min(2), got.sample_rate))
+        Ok((if got.channels > 2 { to.count() } else { got.channels }, got.sample_rate))
     }
 
     /// Files often do not say that they have the upper half of the sound (SBR)

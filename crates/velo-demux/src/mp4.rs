@@ -99,6 +99,7 @@ fn sound_codec(name: &[u8; 4]) -> Option<Codec> {
         b"ac-3" => Codec::Ac3,
         b"ec-3" => Codec::Eac3,
         b"dtsc" | b"dtsh" | b"dtsl" => Codec::Dts,
+        b"mlpa" => Codec::TrueHd,
         b"sowt" | b"twos" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" | b"lpcm" | b"ipcm" | b"fpcm" => Codec::Pcm,
         _ => return None,
     })
@@ -158,7 +159,11 @@ impl<'a> Entry<'a> {
         if self.is_long() {
             f64::from_bits((self.u32(32) as u64) << 32 | self.u32(36) as u64) as u32
         } else {
-            self.u32(24) >> 16
+            // The rate of TrueHD is written without a fraction.
+            match self.u32(24) {
+                whole @ 1..=0xffff => whole,
+                r => r >> 16,
+            }
         }
     }
 

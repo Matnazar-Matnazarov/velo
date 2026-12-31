@@ -49,9 +49,11 @@ ffmpeg $q -f lavfi -i "$five" -c:a pcm_f32le "$t/five.wav"
 for as in "aac surround_aac.mp4" "ac3 surround_ac3.mkv" "ac3 surround_ac3.mp4" "ac3 surround_ac3.ts" "eac3 surround_eac3.mkv" \
   "eac3 surround_eac3.mp4" "eac3 surround_eac3.ts" "dca surround_dts.mkv" "dca surround_dts.ts" "libopus surround_opus.mkv" \
   "libopus surround_opus.mp4" "libvorbis surround_vorbis.mkv" "flac surround_flac.mkv" "flac surround_flac.mp4" \
-  "pcm_s24le surround_pcm.mkv" "pcm_s16be surround_pcm.mov"; do
+  "pcm_s24le surround_pcm.mkv" "pcm_s16be surround_pcm.mov" "truehd surround_truehd.mkv" "truehd surround_truehd.mp4"; do
   ffmpeg $q -i "$t/five.wav" -af aformat=channel_layouts=5.1 -strict -2 -c:a ${as% *} "$d/${as#* }"
 done
+# As on discs.
+ffmpeg $q -i "$d/surround_truehd.mkv" -c copy -mpegts_m2ts_mode 1 "$d/surround_truehd.m2ts"
 # The same under a small picture.
 for as in "ac3 film_ac3.mkv" "eac3 film_eac3.mp4" "dca film_dts.ts" "dca film_dts.mkv" "flac film_flac.mp4" "pcm_s16be film_pcm.mov"; do
   ffmpeg $q -i "$d/h264_base.mp4" -i "$t/five.wav" -map 0:v -map 1:a -vf scale=320:180 -c:v libx264 -g 30 \

@@ -4,7 +4,7 @@
 
 use velo_core::{Codec, Codes, Micros, Packet, Result, pixel_aspect};
 
-use crate::bits::{AudioFrame, Size, ac3, adts, dts, mpeg_audio, start_code};
+use crate::bits::{AudioFrame, Size, ac3, adts, dts, mpeg_audio, start_code, truehd, truehd_size};
 
 /// Bytes needed to tell whether a sound frame starts, at most.
 const LONGEST_HEADER: usize = 12;
@@ -412,16 +412,22 @@ impl Picture {
 pub struct Frames {
     /// Left over from the piece before: frames may straddle pieces.
     rest: Vec<u8>,
+    /// What the last unit of TrueHD that told was like; most do not.
+    known: Option<AudioFrame>,
 }
 
 impl Frames {
     pub fn clear(&mut self) {
         self.rest.clear();
+        self.known = None;
     }
 
     /// Takes the next piece of stream `index`, whose first frame starts at
     /// `time`, and puts the frames that are whole into `out`.
     pub fn push(&mut self, piece: &[u8], codec: Codec, index: usize, time: Micros, out: &mut impl Extend<Packet>) {
+        if codec == Codec::TrueHd {
+            return self.push_truehd(piece, index, time, out);
+        }
         let kept = self.rest.len();
         let mut data = std::mem::take(&mut self.rest);
         data.extend_from_slice(piece);
@@ -453,10 +459,56 @@ impl Frames {
             self.rest.clear();
         }
     }
+
+    /// The same for TrueHD, whose units are so short that all of a piece make
+    /// one packet.
+    fn push_truehd(&mut self, piece: &[u8], index: usize, time: Micros, out: &mut impl Extend<Packet>) {
+        // On discs the same stream has AC-3 in it, for older devices.
+        if ac3(piece).is_some() {
+            return;
+        }
+        let kept = self.rest.len();
+        let mut data = std::mem::take(&mut self.rest);
+        data.extend_from_slice(piece);
+        let mut from = 0;
+        if self.known.is_none() {
+            // Units have no mark, but follow each other from one that does.
+            let found = (0..data.len()).find_map(|at| Some((at, truehd(&data[at..])?)));
+            let Some((at, unit)) = found else {
+                self.rest = data.split_off(data.len().saturating_sub(32));
+                return;
+            };
+            self.known = Some(unit);
+            from = at;
+        }
+        let Some(known) = self.known else { return };
+        let (mut at, mut units, mut before) = (from, 0, 0);
+        while let Some(size) = truehd_size(&data[at..]) {
+            if at + size > data.len() {
+                break;
+            }
+            before += i64::from(at < kept);
+            units += 1;
+            at += size;
+        }
+        if data.len() - at > 1 && truehd_size(&data[at..]).is_none() {
+            // Lost: nothing has a length of 0.
+            self.known = None;
+            at = data.len();
+        }
+        let lasts = |units: i64| units * known.samples as i64 * 1_000_000 / known.rate as i64;
+        if units > 0 {
+            let (pts, duration) = (time - lasts(before), lasts(units));
+            let data = data[from..at].to_vec();
+            out.extend([Packet { stream: index, pts, dts: pts, duration, keyframe: true, data }]);
+        }
+        self.rest = data.split_off(at);
+    }
 }
 
 pub fn frame_header(b: &[u8], codec: Codec) -> Option<AudioFrame> {
     match codec {
+        Codec::TrueHd => truehd(b),
         Codec::Aac => adts(b),
         Codec::Ac3 | Codec::Eac3 => ac3(b),
         Codec::Dts => dts(b),
@@ -471,7 +523,7 @@ pub fn find_frame(b: &[u8], codec: Codec) -> Option<AudioFrame> {
         let next = b.get(at + h.size..)?;
         // What follows a DTS frame may be the rest of DTS-HD; its mark is long
         // enough not to be a chance match either.
-        (codec == Codec::Dts || next.len() < 8 || frame_header(next, codec).is_some()).then_some(h)
+        (matches!(codec, Codec::Dts | Codec::TrueHd) || next.len() < 8 || frame_header(next, codec).is_some()).then_some(h)
     })
 }
 

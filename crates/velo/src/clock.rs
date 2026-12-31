@@ -80,6 +80,11 @@ impl Clock {
         self.set(now);
     }
 
+    /// Whether the device needs no change for sound with this many channels.
+    pub fn is_heard_as(&self, channels: u16) -> bool {
+        self.audio.as_ref().is_none_or(|a| a.is_lost() || a.is_for(channels))
+    }
+
     /// Whether there is a device that takes sound.
     pub fn is_heard(&self) -> bool {
         self.audio.as_ref().is_some_and(|a| !a.is_lost())

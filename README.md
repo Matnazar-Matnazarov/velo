@@ -145,15 +145,16 @@ Also:
 
 **Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`) and
 program streams (`.mpg`, and `.vob` of DVDs without copy protection).<br>
-**Audio:** AAC and HE-AAC, AC-3, E-AC-3, DTS, Opus, Vorbis, FLAC, MP3, MP2, PCM.
+**Audio:** AAC and HE-AAC, AC-3, E-AC-3, DTS, TrueHD, Opus, Vorbis, FLAC, MP3, MP2, PCM.
 
 Interlaced video, as from television, DVDs and camcorders, is shown without combs
 on what moves.
 
-Surround sound is mixed down to stereo, with speech in the middle. Of DTS-HD the
-DTS core is played.
+Surround sound goes to every speaker there is, up to 7.1, and is mixed for two
+with speech in the middle. Of DTS-HD the DTS core is played, and of Dolby Atmos
+its 7.1 channels.
 
-Not there yet: ASS styling, more than two speakers, TrueHD, network streams.
+Not there yet: ASS styling, network streams.
 
 ## Keys
 
