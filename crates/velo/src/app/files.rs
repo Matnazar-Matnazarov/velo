@@ -30,7 +30,7 @@ impl Player {
             }
         };
         // Where it was left, right away: not first the start and then a seek.
-        let from = self.positions.get(&path).unwrap_or(0);
+        let from = library::Positions::load().get(&path).unwrap_or(0);
         let mut pipeline = Pipeline::start(path.clone(), self.mode, from, open_audio, move || {
             if hungry.swap(false, Ordering::SeqCst) {
                 let _ = proxy.send_event(Wake::Frames);
@@ -105,7 +105,7 @@ impl Player {
             self.land_at(from);
         }
         self.welcome = None;
-        self.recent.touch(&self.path);
+        library::Recent::touch(&self.path);
         if self.window.is_some() {
             self.greet();
             self.publish(true);
@@ -136,11 +136,11 @@ impl Player {
         }
         self.title.clear();
         self.subtitle.clear();
-        let recent = self
-            .recent
+        let positions = library::Positions::load();
+        let recent = library::Recent::load()
             .existing(welcome::MAX)
             .into_iter()
-            .map(|path| welcome::Entry { resume: self.positions.get(&path), path })
+            .map(|path| welcome::Entry { resume: positions.get(&path), path })
             .collect();
         self.welcome = Some(welcome::Welcome { recent, error, ..Default::default() });
         if let Some(w) = &self.window {
@@ -195,8 +195,7 @@ impl Player {
         if self.pipeline.is_some() && self.started {
             let d = self.duration();
             let pos = if self.ended { d.unwrap_or(0) } else { self.shown_pts };
-            self.positions.set(&self.path.clone(), pos, d);
-            self.positions.save();
+            library::Positions::save(&self.path, pos, d);
         }
     }
 
@@ -308,7 +307,13 @@ pub fn spawn_window(file: Option<&std::path::Path>) {
     if let Some(f) = file {
         cmd.arg(f);
     }
-    if let Err(e) = cmd.stdin(std::process::Stdio::null()).spawn() {
-        log::warn!("new window: {e}");
+    match cmd.stdin(std::process::Stdio::null()).spawn() {
+        Ok(mut child) => {
+            // Somebody has to take note of its end, or it stays in the list of
+            // processes as long as this window is open.
+            let wait = move || drop(child.wait());
+            let _ = std::thread::Builder::new().name("velo-window".into()).stack_size(64 << 10).spawn(wait);
+        }
+        Err(e) => log::warn!("new window: {e}"),
     }
 }

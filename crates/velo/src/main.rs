@@ -13,6 +13,7 @@ mod playlist;
 mod scale;
 mod settings;
 mod shot;
+mod store;
 mod subs;
 mod thumbs;
 mod tracks;
@@ -91,7 +92,11 @@ fn main() {
                 println!("velo {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            _ => paths.push(PathBuf::from(a)),
+            url => paths.push(match url.and_then(desktop::file_path) {
+                Some(file) => file,
+                // A video has to be found again from any folder.
+                None => std::path::absolute(&a).unwrap_or(a.into()),
+            }),
         }
     }
     if let Some(s) = bench_secs {

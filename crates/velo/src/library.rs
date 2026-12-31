@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use velo_core::Micros;
 
+use crate::store;
+
 const MAX_ENTRIES: usize = 300;
 const VIDEO_EXT: [&str; 10] = ["mp4", "m4v", "mkv", "webm", "mov", "mk3d", "mp4v", "ts", "m2ts", "mts"];
 
@@ -14,15 +16,6 @@ fn state_file() -> Option<PathBuf> {
 
 fn state_path(name: &str) -> Option<PathBuf> {
     Some(crate::desktop::state()?.join("velo").join(name))
-}
-
-fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file)
 }
 
 /// Recently opened videos, newest first, one path per line.
@@ -35,26 +28,35 @@ impl Recent {
     const KEEP: usize = 30;
 
     pub fn load() -> Self {
-        let text = state_path("recent").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        Self::parse(&state_path("recent").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
         Self { paths: text.lines().filter(|l| !l.is_empty()).map(PathBuf::from).take(Self::KEEP).collect() }
     }
 
     /// Moves `path` to the front and saves.
-    pub fn touch(&mut self, path: &Path) {
+    pub fn touch(path: &Path) {
+        let Some(file) = state_path("recent") else { return };
+        let change = |old: &str| {
+            let mut new = Self::parse(old);
+            new.put_first(path);
+            new.to_text()
+        };
+        if let Err(e) = store::update(&file, change) {
+            log::warn!("recent list not saved: {e}");
+        }
+    }
+
+    fn put_first(&mut self, path: &Path) {
         self.paths.retain(|p| p != path);
         self.paths.insert(0, path.to_path_buf());
         self.paths.truncate(Self::KEEP);
-        let text: String = self
-            .paths
-            .iter()
-            .filter(|p| !p.to_string_lossy().contains('\n'))
-            .map(|p| format!("{}\n", p.display()))
-            .collect();
-        if let Some(f) = state_path("recent")
-            && let Err(e) = write_atomic(&f, &text)
-        {
-            log::warn!("recent list not saved: {e}");
-        }
+    }
+
+    fn to_text(&self) -> String {
+        let writable = self.paths.iter().filter(|p| !p.to_string_lossy().contains('\n'));
+        writable.map(|p| format!("{}\n", p.display())).collect()
     }
 
     /// Up to `n` entries whose files still exist.
@@ -93,7 +95,7 @@ impl Positions {
 
     /// Remembers `pos` for `path`, or forgets it when there is nothing worth
     /// resuming (short videos, the very start, the last seconds).
-    pub fn set(&mut self, path: &Path, pos: Micros, duration: Option<Micros>) {
+    fn set(&mut self, path: &Path, pos: Micros, duration: Option<Micros>) {
         self.entries.retain(|(_, p)| p != path);
         let worth = match duration {
             Some(d) => d >= 120_000_000 && pos >= 15_000_000 && pos <= d - 20_000_000,
@@ -113,9 +115,15 @@ impl Positions {
             .collect()
     }
 
-    pub fn save(&self) {
+    /// Does what `set` does to the saved positions.
+    pub fn save(path: &Path, pos: Micros, duration: Option<Micros>) {
         let Some(file) = state_file() else { return };
-        if let Err(e) = write_atomic(&file, &self.to_text()) {
+        let change = |old: &str| {
+            let mut new = Self::parse(old);
+            new.set(path, pos, duration);
+            new.to_text()
+        };
+        if let Err(e) = store::update(&file, change) {
             log::warn!("positions not saved: {e}");
         }
     }
@@ -189,6 +197,14 @@ mod tests {
         let mut v = vec!["ep10.mp4", "ep2.mp4", "Ep1.mp4", "b.mkv"];
         v.sort_by_cached_key(|s| natural_key(s));
         assert_eq!(v, ["b.mkv", "Ep1.mp4", "ep2.mp4", "ep10.mp4"]);
+    }
+
+    #[test]
+    fn recent_videos_come_first_and_once() {
+        let mut r = Recent::parse("/a.mp4\n/b.mp4\n");
+        r.put_first(Path::new("/b.mp4"));
+        r.put_first(Path::new("/c.mp4"));
+        assert_eq!(r.to_text(), "/c.mp4\n/b.mp4\n/a.mp4\n");
     }
 
     #[test]

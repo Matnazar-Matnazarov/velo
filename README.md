@@ -93,9 +93,10 @@ cargo build --release       # or only build it
 
 Also:
 
+- HDR10 and HLG videos in the right colours on an ordinary screen
 - turning the picture left, right and upside down, and mirroring it
 - pictures over the seek bar, chapters, stepping by single frames
-- audio and subtitle tracks, SRT and WebVTT files, subtitle delay and size
+- audio and subtitle tracks, SRT, WebVTT and ASS files, subtitle delay and size
 - A-B repeat with marks you can drag and the frames between them
 - the current picture as PNG and on the clipboard
 - media keys: MPRIS on Linux, the media overlay on Windows

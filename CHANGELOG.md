@@ -24,6 +24,17 @@ Versions follow [Semantic Versioning](https://semver.org).
   showing its beginning first
 - Keeping the pitch at speeds other than 1x takes a twentieth of the processor
   time it did
+- SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a
+  `Subs` folder next to the video are found
+- Subtitles in Windows-1251 and UTF-16 are readable, lines that are on at the
+  same time are all shown, and "I <3 you" keeps its end
+- Shortcuts work on a Cyrillic keyboard layout, and holding a key that switches
+  something, such as `F`, no longer makes it flicker
+- Several windows no longer undo each other's settings, positions and recent
+  videos
+- A video opened from a terminal by its name alone is found again among the
+  recent ones, and the desktop shows the right address of files with spaces or
+  other special characters in their names
 - Plays MP4 and MKV files whose header lacks the parameter sets of H.264 or
   HEVC, as when a stream was saved as it came: they are taken from the
   pictures. Before, such a file "failed to fill whole buffer". `avc3` tracks

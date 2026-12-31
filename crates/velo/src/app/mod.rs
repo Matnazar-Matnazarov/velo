@@ -6,6 +6,7 @@
 mod context;
 mod files;
 mod input;
+mod keys;
 mod options;
 mod overlay;
 mod playback;
@@ -20,7 +21,7 @@ use velo_render::ui::{Icon, Painter};
 use velo_render::{Aspect, Renderer, Turn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
@@ -119,8 +120,6 @@ struct Player {
     media: Option<desktop::MediaControls>,
     media_at: Instant,
     url: String,
-    positions: library::Positions,
-    recent: library::Recent,
     /// The compositor lays out the windows itself.
     tiled: bool,
     /// Start screen, while no video is open.
@@ -264,8 +263,6 @@ impl Player {
             media: None,
             media_at: Instant::now(),
             url: String::new(),
-            positions: library::Positions::load(),
-            recent: library::Recent::load(),
             tiled: desktop::tiles_windows(),
             welcome: None,
             playlist: Playlist::default(),
@@ -461,8 +458,12 @@ impl ApplicationHandler<Wake> for Player {
                     window.request_redraw();
                 }
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } => {
-                self.on_key(event_loop, &logical_key);
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let key = keys::latin(event.logical_key, event.physical_key, self.modifiers.shift_key());
+                if event.repeat && !keys::repeats(&key) {
+                    return;
+                }
+                self.on_key(event_loop, &key);
                 self.window().request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {

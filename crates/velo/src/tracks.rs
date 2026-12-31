@@ -1,6 +1,7 @@
 //! The subtitle tracks of a video (files next to it and tracks inside it),
 //! which one is shown, and how tracks are called on screen.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
@@ -130,7 +131,7 @@ impl SubTracks {
     }
 
     /// Text to show at media time `t`.
-    pub fn at(&self, t: Micros) -> Option<&str> {
+    pub fn at(&self, t: Micros) -> Option<Cow<'_, str>> {
         self.tracks[self.selected()?].subs.at(t - self.delay)
     }
 }
@@ -169,19 +170,19 @@ mod tests {
         tx.send((4, Cue { start: 0, end: 100, text: "uz".into() })).unwrap();
         tx.send((9, Cue { start: 0, end: 100, text: "?".into() })).unwrap();
         s.collect(&rx);
-        assert_eq!(s.at(50), Some("uz"));
+        assert_eq!(s.at(50).as_deref(), Some("uz"));
         s.delay = 80;
-        assert_eq!((s.at(50), s.at(150)), (None, Some("uz")));
+        assert_eq!((s.at(50).as_deref(), s.at(150).as_deref()), (None, Some("uz")));
         s.delay = 0;
         // uzb, off, rus, uzb
         assert_eq!(s.cycle(), "Subtitr o\u{2018}chirildi");
-        assert_eq!(s.at(50), None);
+        assert_eq!(s.at(50).as_deref(), None);
         s.cycle();
-        assert_eq!(s.at(50), Some("ru"));
+        assert_eq!(s.at(50).as_deref(), Some("ru"));
         s.toggle();
         assert_eq!(s.selected(), None);
         s.toggle();
-        assert_eq!(s.at(50), Some("ru"));
+        assert_eq!(s.at(50).as_deref(), Some("ru"));
     }
 
     #[test]
@@ -189,6 +190,6 @@ mod tests {
         let mut s = SubTracks::default();
         s.open(Path::new("/nowhere/film.mkv"), &[]);
         assert_eq!((s.toggle(), s.cycle()), ("Subtitr yo\u{2018}q".into(), "Subtitr yo\u{2018}q".into()));
-        assert_eq!(s.at(0), None);
+        assert_eq!(s.at(0).as_deref(), None);
     }
 }

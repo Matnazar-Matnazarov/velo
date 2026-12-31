@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use crate::lang::{Lang, t};
 use crate::playlist::Repeat;
+use crate::store;
 
 /// How seeks by keyboard land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,11 +67,14 @@ pub struct Settings {
     pub remaining: bool,
     /// Language of the interface; `None` follows the system.
     pub language: Option<Lang>,
+    /// What this window last read or wrote, to tell its own changes from
+    /// those of others.
+    saved: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false, remaining: false, language: None }
+        Self { seek_short: 5, seek_long: 30, seek_mode: SeekMode::Auto, volume_step: 5, volume: 1.0, repeat: Repeat::Next, shuffle: false, sub_size: 100, sub_box: false, remaining: false, language: None, saved: String::new() }
     }
 }
 
@@ -80,10 +84,12 @@ fn path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
+        let mut s = path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default();
+        s.saved = s.to_text();
+        s
     }
 
-    pub fn parse(text: &str) -> Self {
+    fn parse(text: &str) -> Self {
         // A file that does not mention the language is from when there was
         // only Uzbek: whoever has it is used to that.
         let mut s = Self { language: Some(Lang::Uz), ..Self::default() };
@@ -125,7 +131,7 @@ impl Settings {
         s
     }
 
-    pub fn to_text(&self) -> String {
+    fn to_text(&self) -> String {
         format!(
             "# velo settings\nseek_short = {}\nseek_long = {}\nseek_mode = {}\nvolume_step = {}\nvolume = {:.2}\n\
              repeat = {}\nshuffle = {}\nsub_size = {}\nsub_box = {}\nremaining = {}\nlanguage = {}\n",
@@ -143,20 +149,27 @@ impl Settings {
         )
     }
 
-    /// Writes the file atomically (temp file + rename). Errors are logged:
-    /// losing a preference must not interrupt playback.
-    pub fn save(&self) {
+    /// The file as it is now, with what was changed in this window.
+    fn merged(&self, file: &str) -> String {
+        let now = self.to_text();
+        if file.is_empty() {
+            return now;
+        }
+        let mut text = Self::parse(file).to_text();
+        for line in now.lines().filter(|l| !self.saved.lines().any(|s| s == *l)) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        Self::parse(&text).to_text()
+    }
+
+    /// Saves what was changed here. Errors are logged: losing a preference must
+    /// not interrupt playback.
+    pub fn save(&mut self) {
         let Some(p) = path() else { return };
-        let write = || -> std::io::Result<()> {
-            if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = p.with_extension("conf.tmp");
-            std::fs::write(&tmp, self.to_text())?;
-            std::fs::rename(&tmp, &p)
-        };
-        if let Err(e) = write() {
-            log::warn!("settings not saved: {e}");
+        match store::update(&p, |old| self.merged(old)) {
+            Ok(()) => self.saved = self.to_text(),
+            Err(e) => log::warn!("settings not saved: {e}"),
         }
     }
 }
@@ -167,10 +180,27 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true, remaining: true, language: Some(Lang::Ru) };
+        let s = Settings { seek_short: 10, seek_long: 60, seek_mode: SeekMode::Fast, volume_step: 2, volume: 0.75, repeat: Repeat::One, shuffle: true, sub_size: 130, sub_box: true, remaining: true, language: Some(Lang::Ru), saved: String::new() };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let s = Settings::default();
         assert_eq!(Settings::parse(&s.to_text()), s, "follows the system");
+    }
+
+    #[test]
+    fn windows_do_not_undo_each_other() {
+        let file = Settings::default().to_text();
+        let opened = || Settings { saved: file.clone(), ..Settings::parse(&file) };
+        let (mut one, mut two) = (opened(), opened());
+        one.shuffle = true;
+        let file_after_one = one.merged(&file);
+        two.sub_size = 130;
+        let both = Settings::parse(&two.merged(&file_after_one));
+        assert!(both.shuffle && both.sub_size == 130);
+        // What is set back counts as well.
+        one.saved = one.to_text();
+        one.shuffle = false;
+        assert!(!Settings::parse(&one.merged(&both.to_text())).shuffle);
+        assert_eq!(Settings::parse(&one.merged("")).seek_short, 5, "the file is gone");
     }
 
     #[test]

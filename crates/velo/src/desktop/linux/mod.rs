@@ -66,7 +66,21 @@ pub fn short_path(path: String) -> String {
 
 /// The address of a file for other programs; empty when it has none.
 pub fn file_url(path: &Path) -> String {
-    std::fs::canonicalize(path).map(|p| format!("file://{}", p.display())).unwrap_or_default()
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::fs::canonicalize(path) else { return String::new() };
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b'/' | b'-' | b'.' | b'_' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => url.push(b as char),
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
+
+/// The file an address like that is for.
+pub fn file_path(url: &str) -> Option<PathBuf> {
+    dialog::file_path(url)
 }
 
 /// The locale the user runs programs in, such as `ru_RU.UTF-8`.
@@ -120,6 +134,19 @@ mod tests {
         assert_eq!(p("# x\nXDG_PICTURES_DIR=\"$HOME/Rasmlar\"\n"), Some("/home/a/Rasmlar".into()));
         assert_eq!(p("XDG_PICTURES_DIR=\"/data/pics\""), Some("/data/pics".into()));
         assert_eq!(p("XDG_MUSIC_DIR=\"$HOME/M\""), None);
+    }
+
+    /// Media controls of the desktop read these addresses.
+    #[test]
+    fn addresses_lead_back_to_the_file() {
+        let path = std::env::temp_dir().join(format!("velo 100% #1? кино {}.mp4", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let url = file_url(&path);
+        let back = file_path(&url);
+        let real = std::fs::canonicalize(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(url.is_ascii() && !url.contains([' ', '#', '?']), "{url}");
+        assert_eq!(back, Some(real));
     }
 
     #[test]
