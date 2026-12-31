@@ -61,6 +61,7 @@ velo (bin)          window, input, UI overlay, playback state machine
 ├─ velo-demux       Matroska (matroska-demuxer) + MP4 (re_mp4) -> Packets
 ├─ velo-video       decoders: vaapi (cros-codecs), sw (h264/hevc/vp9/av1)
 ├─ velo-audio       symphonia decode + cpal output; drives the master clock
+├─ velo-subs        SRT, WebVTT, ASS -> pictures; fonts of the system and the file
 └─ velo-render      wgpu: YUV->RGB shader (BT.601/709/2020, limited/full),
                     scaling, OSD/text (glyphon)
 ```

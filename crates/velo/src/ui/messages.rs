@@ -1,7 +1,8 @@
-//! What is written over the picture: subtitles, short messages, technical
+//! What lies over the picture: subtitles, short messages, technical
 //! details and the list of keys.
 
-use velo_render::ui::{Icon, Painter, Rect};
+use velo_render::ui::{Caption, Icon, Painter, Rect};
+use velo_subs::Shown;
 
 use super::theme::*;
 use crate::lang::{self, t};
@@ -47,48 +48,17 @@ pub fn paint_help(p: &mut Painter, w: f32, h: f32, a: f32) {
     }
 }
 
-/// Breaks `text` into lines no wider than `max_w`.
-fn wrap(p: &mut Painter, text: &str, size: f32, max_w: f32) -> Vec<String> {
-    let mut out = Vec::new();
-    for para in text.lines() {
-        let mut line = String::new();
-        for word in para.split_whitespace() {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && p.measure(&candidate, size) > max_w {
-                out.push(std::mem::replace(&mut line, word.to_string()));
-            } else {
-                line = candidate;
-            }
-        }
-        if !line.is_empty() {
-            out.push(line);
-        }
-    }
-    out
-}
-
-pub fn paint_caption(p: &mut Painter, text: &str, (w, h): (f32, f32), lift: f32, scale: f32, boxed: bool) {
-    let size = (h * 0.042).clamp(16.0, 46.0) * scale;
-    let line_h = size * 1.32;
-    let lines = wrap(p, text, size, w * 0.86);
-    let mut y = h - (h * 0.055).max(18.0) - lift - line_h * lines.len() as f32;
-    for line in &lines {
-        let tw = p.measure(line, size);
-        let (x, base) = ((w - tw) / 2.0, y + line_h * 0.76);
-        if boxed {
-            let pad = size * 0.32;
-            p.rect(Rect::new(x - pad, y, tw + 2.0 * pad, line_h), size * 0.18, black(0.62));
-        } else {
-            // A black outline keeps the text readable on any picture.
-            let o = (size * 0.055).max(1.0);
-            let d = o * std::f32::consts::FRAC_1_SQRT_2;
-            for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (-d, -d), (d, -d), (-d, d), (d, d)] {
-                p.text(x + dx, base + dy, line, size, black(0.85));
-            }
-        }
-        p.text(x, base, line, size, white(0.97));
-        y += line_h;
-    }
+pub fn paint_captions(p: &mut Painter, shown: &[Shown]) {
+    let captions = shown.iter().map(|s| Caption {
+        id: s.picture.id,
+        size: (s.picture.area.width() as u32, s.picture.area.height() as u32),
+        rgba: &s.picture.rgba,
+        at: s.at,
+        scale: s.scale,
+        alpha: s.alpha,
+        within: s.within,
+    });
+    p.captions(&captions.collect::<Vec<_>>());
 }
 
 /// `t` runs from 0 to 1 while the message is shown.

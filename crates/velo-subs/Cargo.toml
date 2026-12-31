@@ -1,0 +1,11 @@
+[package]
+name = "velo-subs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velo-core.workspace = true
+log.workspace = true
+# Outlines of letters. The interface's font library is built on it as well.
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts", "gvar-alloc"] }

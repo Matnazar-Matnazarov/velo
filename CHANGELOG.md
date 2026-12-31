@@ -55,8 +55,13 @@ Versions follow [Semantic Versioning](https://semver.org).
 - Dolby TrueHD plays, without losing a bit, in MKV, MP4 and `.m2ts`
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
-- SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a
-  `Subs` folder next to the video are found
+- SubStation subtitles (`.ass`, `.ssa`, and inside MKV) look as they were made:
+  fonts, colours, outlines, places, turning, movement, fading, drawn shapes and
+  karaoke. The fonts come from the video itself or from the system
+- Subtitles in SRT and WebVTT keep their italics, bold and colours, and letters
+  that the font of Velo lacks, as those of Chinese, come from the
+  fonts of the system
+- Subtitles in a `Subs` folder next to the video are found
 - Subtitles in Windows-1251 and UTF-16 are readable, lines that are on at the
   same time are all shown, and "I <3 you" keeps its end
 - Shortcuts work on a Cyrillic keyboard layout, and holding a key that switches

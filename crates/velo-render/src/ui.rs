@@ -8,7 +8,8 @@ use std::collections::HashMap;
 pub use crate::icons::Icon;
 use crate::view::Turn;
 
-const FONT: &[u8] = include_bytes!("../assets/ui.ttf");
+/// The font of the interface.
+pub const FONT: &[u8] = include_bytes!("../assets/ui.ttf");
 const ATLAS: u32 = 1024;
 
 /// The picture atlas: a grid of equal tiles on the left, and one bigger
@@ -22,6 +23,11 @@ pub const TILES: usize = (TILE_COLUMNS * (IMAGES.1 / TILE.1)) as usize;
 const PREVIEW_AT: (u32, u32) = (1536, 0);
 /// Longest side of the preview picture.
 pub const PREVIEW_MAX: u32 = 512;
+
+/// The atlas of subtitles: as high as it has to be, but not higher than all
+/// graphics cards can.
+const CAPTIONS: (u32, u32) = (4096, 256);
+const CAPTIONS_MOST: u32 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -75,6 +81,53 @@ enum Kind {
     Image = 5,
     /// Rounded box whose edge fades out over `extra` on both sides.
     Shadow = 6,
+    /// Part of the subtitle atlas, whose colours are multiplied by their
+    /// opacity already.
+    Caption = 7,
+}
+
+/// A picture that lies over the video, as subtitles do.
+#[derive(Clone, Copy)]
+pub struct Caption<'a> {
+    /// The same for the same picture only.
+    pub id: u64,
+    pub size: (u32, u32),
+    /// Its colours are multiplied by the opacity.
+    pub rgba: &'a [u8],
+    /// Its left upper corner, in pixels of the screen.
+    pub at: (f32, f32),
+    /// How many times larger it is than what is given.
+    pub scale: f32,
+    pub alpha: f32,
+    /// Left, top, right and bottom of where it may be seen.
+    pub within: Option<[f32; 4]>,
+}
+
+/// Where the subtitles are in their atlas.
+#[derive(Default)]
+struct Captions {
+    /// 0 until there are any.
+    height: u32,
+    /// By id: left upper corner and size.
+    placed: Vec<(u64, [u32; 4])>,
+    /// Where the next one goes, and how high its row is.
+    shelf: (u32, u32, u32),
+}
+
+impl Captions {
+    /// A free place for a picture of `size`, if there is one.
+    fn place(&mut self, (w, h): (u32, u32), height: u32) -> Option<(u32, u32)> {
+        let (mut x, mut y, mut row) = self.shelf;
+        if x + w > CAPTIONS.0 {
+            (x, y, row) = (0, y + row, 0);
+        }
+        if w > CAPTIONS.0 || y + h > height {
+            return None;
+        }
+        // A pixel apart, as they are filtered when they move.
+        self.shelf = (x + w + 1, y, row.max(h + 1));
+        Some((x, y))
+    }
 }
 
 #[repr(C)]
@@ -129,6 +182,9 @@ pub struct Painter {
     images: Vec<(u32, u32, u32, u32, Vec<u8>)>,
     /// Size of the preview picture last given.
     preview: (u32, u32),
+    captions: Captions,
+    /// The same for the atlas of subtitles.
+    written: Vec<(u32, u32, u32, u32, Vec<u8>)>,
     pub scale: f32,
 }
 
@@ -148,6 +204,8 @@ impl Painter {
             atlas_reset: false,
             images: Vec::new(),
             preview: (0, 0),
+            captions: Captions::default(),
+            written: Vec::new(),
             scale: 1.0,
         }
     }
@@ -248,6 +306,54 @@ impl Painter {
     /// that were squeezed into it.
     pub fn whole_tile(&mut self, slot: usize, r: Rect, radius: f32, alpha: f32, turn: Turn) {
         self.image(tile_at(slot), (0.0, 0.0, TILE.0 as f32, TILE.1 as f32), r, radius, alpha, turn);
+    }
+
+    /// Draws subtitles, the first below the others.
+    pub fn captions(&mut self, all: &[Caption]) {
+        if !self.place_captions(all) {
+            // Most in the atlas are of no use any more: start over, in a
+            // larger one if need be.
+            let mut height = self.captions.height.max(CAPTIONS.1);
+            loop {
+                self.captions = Captions { height, ..Captions::default() };
+                self.written.clear();
+                if self.place_captions(all) || height >= CAPTIONS_MOST {
+                    break;
+                }
+                height *= 2;
+            }
+        }
+        for c in all {
+            let Some(&(_, [x, y, w, h])) = self.captions.placed.iter().find(|p| p.0 == c.id) else { continue };
+            let (x0, y0) = c.at;
+            let all = [x0, y0, x0 + w as f32 * c.scale, y0 + h as f32 * c.scale];
+            let b = c.within.map_or(all, |b| [all[0].max(b[0]), all[1].max(b[1]), all[2].min(b[2]), all[3].min(b[3])]);
+            let u = |sx: f32| (x as f32 + (sx - x0) / c.scale) / CAPTIONS.0 as f32;
+            let v = |sy: f32| (y as f32 + (sy - y0) / c.scale) / self.captions.height as f32;
+            let uv = [u(b[0]), v(b[1]), u(b[2]), v(b[3])];
+            let k = 1.0 / self.scale;
+            let r = Rect::new(b[0] * k, b[1] * k, (b[2] - b[0]) * k, (b[3] - b[1]) * k);
+            self.push(r, [1.0, 1.0, 1.0, c.alpha], 0.0, Kind::Caption, 0.0, uv);
+        }
+    }
+
+    /// Puts the new ones of `all` into the atlas; `false` if it is full.
+    fn place_captions(&mut self, all: &[Caption]) -> bool {
+        for c in all {
+            if self.captions.placed.iter().any(|p| p.0 == c.id) {
+                continue;
+            }
+            let Some((x, y)) = self.captions.place(c.size, self.captions.height) else { return false };
+            self.captions.placed.push((c.id, [x, y, c.size.0, c.size.1]));
+            self.written.push((x, y, c.size.0, c.size.1, c.rgba.to_vec()));
+        }
+        true
+    }
+
+    /// Forgets all subtitles, which frees their memory.
+    pub fn forget_captions(&mut self) {
+        self.captions = Captions::default();
+        self.written.clear();
     }
 
     /// Draws the preview picture, cut to the shape of `r`.
@@ -410,6 +516,7 @@ struct Screen { size: vec4<f32> };
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var images: texture_2d<f32>;
 @group(0) @binding(4) var filtered: sampler;
+@group(0) @binding(5) var captions: texture_2d<f32>;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -433,7 +540,7 @@ fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     // One pixel of margin for anti-aliasing (none for glyphs and pictures,
     // whose texture coordinates are exact).
-    let exact = i.params.y == 1.0 || i.params.y == 5.0;
+    let exact = i.params.y == 1.0 || i.params.y == 5.0 || i.params.y == 7.0;
     let pad = select(select(1.0, i.params.z, i.params.y == 6.0), 0.0, exact);
     let p = i.rect.xy - vec2<f32>(pad) + corner * (i.rect.zw + vec2<f32>(2.0 * pad));
     var o: Out;
@@ -465,6 +572,9 @@ fn edge(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 @fragment
 fn fs(o: Out) -> @location(0) vec4<f32> {
     let kind = o.params.y;
+    if kind == 7.0 {
+        return textureSampleLevel(captions, filtered, o.uv, 0.0) * o.color.a;
+    }
     // Distances are in logical pixels; scale to physical for a 1-device-pixel edge.
     let px = screen.size.z;
     var a = 1.0;
@@ -510,8 +620,10 @@ pub struct UiPipeline {
     /// What `screen` holds.
     screen_is: [f32; 4],
     atlas: wgpu::Texture,
-    /// The picture atlas; as small as can be until there is a picture.
-    images: Option<wgpu::Texture>,
+    /// The atlases of pictures and of subtitles; as small as can be until there
+    /// are any.
+    images: wgpu::Texture,
+    captions: wgpu::Texture,
     samplers: [wgpu::Sampler; 2],
     instances: wgpu::Buffer,
     capacity: usize,
@@ -556,6 +668,7 @@ impl UiPipeline {
                 sampled(2),
                 texture(3),
                 sampled(4),
+                texture(5),
             ],
         });
         let screen = device.create_buffer(&wgpu::BufferDescriptor {
@@ -565,7 +678,8 @@ impl UiPipeline {
             mapped_at_creation: false,
         });
         let atlas = Self::make_texture(device, "ui atlas", (ATLAS, ATLAS), wgpu::TextureFormat::R8Unorm);
-        let none = Self::make_texture(device, "ui images", (1, 1), wgpu::TextureFormat::Rgba8Unorm);
+        let images = Self::make_texture(device, "ui images", (1, 1), wgpu::TextureFormat::Rgba8Unorm);
+        let captions = Self::make_texture(device, "ui captions", (1, 1), wgpu::TextureFormat::Rgba8Unorm);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ui"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -579,7 +693,7 @@ impl UiPipeline {
             ..Default::default()
         });
         let samplers = [sampler, filtered];
-        let bind = Self::make_bind(device, &layout, &screen, &atlas, &none, &samplers);
+        let bind = Self::make_bind(device, &layout, &screen, [&atlas, &images, &captions], &samplers);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ui"),
             bind_group_layouts: &[Some(&layout)],
@@ -624,7 +738,8 @@ impl UiPipeline {
             screen,
             screen_is: [0.0; 4],
             atlas,
-            images: None,
+            images,
+            captions,
             samplers,
             instances,
             capacity,
@@ -654,8 +769,7 @@ impl UiPipeline {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         screen: &wgpu::Buffer,
-        atlas: &wgpu::Texture,
-        images: &wgpu::Texture,
+        [atlas, images, captions]: [&wgpu::Texture; 3],
         samplers: &[wgpu::Sampler; 2],
     ) -> wgpu::BindGroup {
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
@@ -668,6 +782,7 @@ impl UiPipeline {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samplers[0]) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view(images)) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&samplers[1]) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&view(captions)) },
             ],
         })
     }
@@ -708,17 +823,29 @@ impl UiPipeline {
         for (x, y, w, h, data) in painter.pending.drain(..) {
             write(&self.atlas, (x, y, w, h), 1, &data);
         }
-        if !painter.images.is_empty() {
-            // Eight megabytes, so only made for those who look at pictures.
-            // They are gamma-encoded like everything else drawn here.
-            let images = self.images.get_or_insert_with(|| {
-                let t = Self::make_texture(device, "ui images", IMAGES, wgpu::TextureFormat::Rgba8Unorm);
-                self.bind = Self::make_bind(device, &self.layout, &self.screen, &self.atlas, &t, &self.samplers);
-                t
-            });
-            for (x, y, w, h, data) in painter.images.drain(..) {
-                write(images, (x, y, w, h), 4, &data);
-            }
+        // Many megabytes, so only made for those who look at pictures, and for
+        // videos with subtitles. They are gamma-encoded like everything else
+        // drawn here.
+        let made = |label, size| Self::make_texture(device, label, size, wgpu::TextureFormat::Rgba8Unorm);
+        let mut other = false;
+        if !painter.images.is_empty() && self.images.width() == 1 {
+            self.images = made("ui images", IMAGES);
+            other = true;
+        }
+        let height = painter.captions.height;
+        if self.captions.height() != height.max(1) {
+            self.captions = made("ui captions", if height == 0 { (1, 1) } else { (CAPTIONS.0, height) });
+            other = true;
+        }
+        if other {
+            let textures = [&self.atlas, &self.images, &self.captions];
+            self.bind = Self::make_bind(device, &self.layout, &self.screen, textures, &self.samplers);
+        }
+        for (x, y, w, h, data) in painter.images.drain(..) {
+            write(&self.images, (x, y, w, h), 4, &data);
+        }
+        for (x, y, w, h, data) in painter.written.drain(..) {
+            write(&self.captions, (x, y, w, h), 4, &data);
         }
         if painter.insts.is_empty() {
             return;
@@ -792,6 +919,38 @@ mod tests {
         }
         p.set_tile(3, vec![0; (TILE.0 * TILE.1 * 4) as usize]);
         assert_eq!(p.images.len(), 2);
+    }
+
+    #[test]
+    fn subtitles_find_room() {
+        let mut p = Painter::new();
+        let one = vec![0; 1000 * 100 * 4];
+        let large = vec![0; 2000 * 1000 * 4];
+        let caption = |id, size, rgba| Caption { id, size, rgba, at: (0.0, 0.0), scale: 1.0, alpha: 1.0, within: None };
+        p.captions(&[caption(1, (1000, 100), &one)]);
+        p.captions(&[caption(1, (1000, 100), &one), caption(2, (1000, 100), &one)]);
+        assert_eq!((p.captions.height, p.written.len()), (CAPTIONS.1, 2));
+        // More than one row, but no more than the height they need.
+        for id in 3..200 {
+            p.captions(&[caption(id, (1000, 100), &one)]);
+        }
+        assert_eq!(p.captions.height, CAPTIONS.1);
+        let all: Vec<Caption> = (300..306).map(|id| caption(id, (2000, 1000), &large[..])).collect();
+        p.captions(&all);
+        assert_eq!(p.captions.height, 4096);
+        let places: Vec<[u32; 4]> = p.captions.placed.iter().map(|p| p.1).collect();
+        for (i, a) in places.iter().enumerate() {
+            assert!(a[0] + a[2] <= CAPTIONS.0 && a[1] + a[3] <= p.captions.height);
+            for b in &places[..i] {
+                assert!(a[0] >= b[0] + b[2] || b[0] >= a[0] + a[2] || a[1] >= b[1] + b[3] || b[1] >= a[1] + a[3]);
+            }
+        }
+        // Outside of where it may be seen, nothing is drawn.
+        let drawn = p.insts.len();
+        p.captions(&[Caption { within: Some([5000.0, 0.0, 6000.0, 9.0]), ..caption(300, (2000, 1000), &large) }]);
+        assert_eq!(p.insts.len(), drawn);
+        p.forget_captions();
+        assert_eq!(p.captions.height, 0);
     }
 
     #[test]

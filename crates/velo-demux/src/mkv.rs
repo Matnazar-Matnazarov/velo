@@ -35,6 +35,8 @@ pub struct MkvDemuxer {
     tick_ns: u64,
     duration: Option<Micros>,
     chapters: Vec<Chapter>,
+    /// Where the fonts are that came with the subtitles.
+    fonts: Vec<(u64, u64)>,
     /// Index of the video in `streams`.
     video: Option<usize>,
     /// Keyframes and the clusters they are in, by time; empty if the file has
@@ -224,6 +226,7 @@ struct About {
     tracks: Vec<u8>,
     chapters: Option<Vec<u8>>,
     cues: Option<Vec<u8>>,
+    fonts: Vec<(u64, u64)>,
     /// Where the contents of the segment start; places are counted from there.
     segment: u64,
     first: u64,
@@ -265,6 +268,9 @@ impl About {
         let mut get = |id| found.iter().filter(|f| f.0 == id).find_map(|f| file.element(f.1, id));
         let (info, tracks) = (get(ebml::INFO).unwrap_or_default(), get(ebml::TRACKS)?);
         let (chapters, cues) = (get(ebml::CHAPTERS), get(ebml::CUES));
+        // Not listed in every file, and not to be read as a whole.
+        let attached = found.iter().find(|f| f.0 == ebml::ATTACHMENTS).map(|f| f.1);
+        let fonts = attached.map(|at| fonts(file, at)).unwrap_or_default();
         let get_info = |id| elements(&info).find(|e| e.0 == id).map(|e| e.1);
         let ticks = get_info(ebml::DURATION).map_or(0.0, |b| match b.len() {
             4 => f32::from_bits(unsigned(b) as u32) as f64,
@@ -272,7 +278,7 @@ impl About {
         });
         let tick_ns = get_info(ebml::TIMESTAMP_SCALE).map(unsigned).filter(|n| *n > 0).unwrap_or(1_000_000);
         let first = if is_cluster(file, at) { at } else { find_cluster(file, segment, LOOK).unwrap_or(at) };
-        Some(Self { tick_ns, ticks, tracks, chapters, cues, segment, first })
+        Some(Self { tick_ns, ticks, tracks, chapters, cues, fonts, segment, first })
     }
 
     /// Has the library read a small file with nothing but the tracks and
@@ -343,6 +349,39 @@ impl About {
         index.shrink_to_fit();
         index
     }
+}
+
+/// The parts of the element at `at`, if it is `id`: where they and their
+/// contents begin, and how long those are. Reads nothing but their heads.
+fn parts(file: &mut Window, at: u64, id: u32) -> Vec<(u32, u64, u64, u64)> {
+    let mut parts = Vec::new();
+    let Some(h) = file.head(at).filter(|h| h.id == id) else { return parts };
+    let mut at = at + h.len as u64;
+    let end = at.saturating_add(h.size.unwrap_or(0));
+    while at < end && parts.len() < 1000 {
+        let Some((h, size)) = file.head(at).and_then(|h| Some((h, h.size?))) else { break };
+        parts.push((h.id, at, at + h.len as u64, size));
+        at = at.saturating_add(h.len as u64).saturating_add(size);
+    }
+    parts
+}
+
+/// The fonts among the files that the element at `at` holds.
+fn fonts(file: &mut Window, at: u64) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    for (_, at, ..) in parts(file, at, ebml::ATTACHMENTS) {
+        let inside = parts(file, at, ebml::ATTACHED_FILE);
+        let mut text = |id| {
+            let (_, _, at, len) = *inside.iter().find(|p| p.0 == id)?;
+            Some(String::from_utf8_lossy(file.peek(at, len.min(1000) as usize)).to_ascii_lowercase())
+        };
+        let (name, kind) = (text(ebml::FILE_NAME).unwrap_or_default(), text(ebml::FILE_TYPE).unwrap_or_default());
+        let is_font = kind.contains("font") || [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| name.ends_with(e));
+        if let Some(&(_, _, at, len)) = inside.iter().find(|p| p.0 == ebml::FILE_DATA).filter(|_| is_font) {
+            found.push((at, len));
+        }
+    }
+    found
 }
 
 /// Damaged files say anything; sums of what this gives do not overflow.
@@ -485,6 +524,7 @@ impl MkvDemuxer {
             subtitles: about.subtitles(&texts),
             index: number.map(|n| about.index(n)).unwrap_or_default(),
             chapters: chapters(&header),
+            fonts: about.fonts,
             first: about.first,
             place: Place::at(about.first),
             file,
@@ -859,6 +899,10 @@ impl Demuxer for MkvDemuxer {
         self.chapters.clone()
     }
 
+    fn fonts(&self) -> Vec<(u64, u64)> {
+        self.fonts.clone()
+    }
+
     fn keyframes(&self) -> Vec<Micros> {
         self.index.iter().map(|i| i.0).collect()
     }
@@ -1021,6 +1065,25 @@ mod tests {
     }
 
     /// Whatever is wrong with a file, it is read to some end.
+    #[test]
+    fn attached_fonts_are_found_where_they_are() {
+        let attached = |name: &[u8], kind: &[u8], data: &[u8]| {
+            let (name, kind) = (element(ebml::FILE_NAME, name), element(ebml::FILE_TYPE, kind));
+            let parts = [name, kind, element(ebml::FILE_DATA, data)];
+            element(ebml::ATTACHED_FILE, &parts.concat())
+        };
+        let files = [
+            attached(b"cover.jpg", b"image/jpeg", b"picture"),
+            attached(b"A.TTF", b"application/octet-stream", b"first font"),
+            attached(b"b", b"application/x-truetype-font", b"second"),
+        ];
+        let rest = [element(ebml::ATTACHMENTS, &files.concat()), cluster(0, &[simple(1, 0, 0x80, &[1])])];
+        let bytes = file(&[track(1, 1, "V_VP9", &[])], &rest);
+        let d = open("fonts", &bytes).unwrap();
+        let found: Vec<&[u8]> = d.fonts().iter().map(|&(at, len)| &bytes[at as usize..][..len as usize]).collect();
+        assert_eq!(found, [&b"first font"[..], b"second"]);
+    }
+
     #[test]
     fn damaged_bytes_do_no_harm() {
         let blocks = |c: u8| (0..4).map(|i| simple(1, i * 10, if i == 0 { 0x80 } else { 0x06 }, &[1, 0x81, c, 3])).collect::<Vec<_>>();

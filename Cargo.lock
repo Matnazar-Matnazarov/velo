@@ -2828,6 +2828,7 @@ dependencies = [
  "velo-core",
  "velo-demux",
  "velo-render",
+ "velo-subs",
  "velo-video",
  "windows",
  "winit",
@@ -2883,6 +2884,15 @@ dependencies = [
  "thiserror 2.0.21",
  "velo-core",
  "wgpu",
+]
+
+[[package]]
+name = "velo-subs"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "ttf-parser",
+ "velo-core",
 ]
 
 [[package]]

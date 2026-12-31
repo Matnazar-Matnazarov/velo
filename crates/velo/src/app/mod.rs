@@ -31,7 +31,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 use crate::clock::Clock;
 use crate::lang::{Lang, fill, t};
 use crate::ui::{self, Cover, Do, Flash, Hit, Item, Kind, Osd, Row, STRIP, Setting, View, tab, welcome};
-use crate::{desktop, lang, library, shot, subs, tracks};
+use crate::{desktop, lang, library, shot, tracks};
 use crate::pipeline::{Output, Pipeline};
 use crate::playlist::{After, Playlist, Repeat};
 use crate::settings::{LONG_STEPS, SHORT_STEPS, SUB_SIZES, SeekMode, Settings, VOLUME_STEPS};
@@ -289,7 +289,7 @@ impl Player {
             failures: 0,
             failure: None,
             broken: None,
-            subs: SubTracks::default(),
+            subs: SubTracks::new(desktop::fonts()),
             audio_track: None,
             sound_tries: 0,
             graphics_tries: 0,
@@ -459,7 +459,7 @@ impl ApplicationHandler<Wake> for Player {
             WindowEvent::ScaleFactorChanged { .. } => self.window().request_redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(path)
-                if subs::is_subtitle(&path) =>
+                if velo_subs::is_subtitle(&path) =>
             {
                 self.load_subtitles(&path);
                 self.window().request_redraw();

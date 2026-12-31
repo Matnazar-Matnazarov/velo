@@ -25,7 +25,7 @@ use velo_render::ui::{Painter, Rect};
 pub use bar::{chapter_at, frame, peek_step};
 pub use list::Cover;
 pub use menu::{Do, Item, first as first_menu, turns as turn_items};
-pub use messages::Flash;
+pub use messages::{Flash, paint_captions};
 pub use panel::{Kind, Row, tab};
 #[cfg(test)]
 pub use panel::{TABS, option_room, tab_room};
@@ -165,12 +165,6 @@ pub struct View<'a> {
     pub loop_ab: Option<(Micros, Option<Micros>)>,
     /// Technical details to show, one per line; empty when switched off.
     pub info: Vec<String>,
-    /// Subtitle size, 1.0 = normal.
-    pub caption_scale: f32,
-    /// Draw a dark box behind subtitles (otherwise they are outlined).
-    pub caption_box: bool,
-    /// Subtitle text to show now.
-    pub caption: Option<&'a str>,
     /// Playback speed (1.0 = normal).
     pub speed: f64,
 }
@@ -456,7 +450,9 @@ impl Osd {
         (redraw, next)
     }
 
-    pub fn paint(&mut self, p: &mut Painter, v: &View) {
+    /// Draws everything. `captions` draws the subtitles, which lie under it, and
+    /// is told how much is to stay free at the bottom.
+    pub fn paint(&mut self, p: &mut Painter, v: &View, captions: impl FnOnce(&mut Painter, f32)) {
         let (w, h) = v.size;
         let l = self.layout();
         let a = ease(self.shown);
@@ -469,11 +465,8 @@ impl Osd {
             _ => None,
         };
 
-        if let Some(text) = v.caption {
-            // Sit above the controls while they are shown.
-            let lift = (BOTTOM_H - 20.0 + self.strip.as_ref().map_or(0.0, |s| s.card.h + 4.0)) * a;
-            messages::paint_caption(p, text, v.size, lift, v.caption_scale, v.caption_box);
-        }
+        // Above the controls while those are shown.
+        captions(p, (BOTTOM_H + 16.0 + self.strip.as_ref().map_or(0.0, |s| s.card.h + 4.0)) * a);
         if let Some((f, at)) = &self.flash {
             let t = at.elapsed().as_secs_f32() / FLASH.as_secs_f32();
             messages::paint_flash(p, f, t.min(1.0), v.size);

@@ -10,8 +10,31 @@
 use super::*;
 use crate::lang::{self, Lang, t};
 use velo_render::ui::{Icon, TILE};
+use velo_subs::{Fonts, Screen, Stage, Subtitles};
 
 const MIN: Micros = 60_000_000;
+
+/// Subtitles that use what SubStation has to offer.
+const SIGNS: &str = "[Script Info]
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Alignment, \
+        Outline, Shadow, BorderStyle, MarginL, MarginR, MarginV
+Style: Default,,52,&H00FFFFFF,&H0000D7FF,&H00301808,&H90000000,-1,2,3,2,1,60,60,40
+Style: Song,,40,&H0080FFFF,&H00FFFFFF,&H00602060,&H90000000,0,8,2,0,1,60,60,30
+
+[Events]
+Format: Layer, Start, End, Style, Text
+Dialogue: 0,0:00:00.00,0:00:09.00,Default,The {\\i1}oldest{\\i0} road leads\\Nto the {\\c&H40A0FF&}lighthouse{\\r}.
+Dialogue: 0,0:00:00.00,0:00:09.00,Song,{\\k40}Far {\\kf120}away {\\k60}from here
+Dialogue: 1,0:00:00.00,0:00:09.00,Default,{\\an7\\pos(130,250)\\p1\\frz8\\c&H4060A0&\\3c&H203050&}\
+        m 0 0 l 300 0 340 45 300 90 0 90{\\p0}
+Dialogue: 2,0:00:00.00,0:00:09.00,Default,{\\an7\\pos(165,262)\\org(130,250)\\frz8\\fs46\\bord0\\shad0}To the sea
+Dialogue: 1,0:00:00.00,0:00:09.00,Default,{\\an5\\pos(1030,330)\\fry-40\\blur6\\bord5\\3c&HC06020&}Open
+";
 
 /// Size and RGBA pixels.
 type Pixels = ((u32, u32), Vec<u8>);
@@ -76,6 +99,20 @@ fn write(path: &std::path::Path, s: &velo_render::Shot) {
 
 /// Draws the controls over the backdrop after `set` has arranged them.
 fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
+    shot_with(name, size, "", set);
+}
+
+/// The same with `subtitles`, as they are after a second.
+fn shot_with(name: &str, size: (f32, f32), subtitles: &str, set: impl FnOnce(&mut Osd, &mut View)) {
+    let subs = Subtitles::parse(subtitles);
+    let mut fonts = Fonts::new(velo_render::ui::FONT, crate::desktop::fonts());
+    let mut stage = Stage::default();
+    let (w, h) = (size.0 * 1.25, size.1 * 1.25);
+    let video = [0.0, 0.0, w, h];
+    let screen = Screen { window: (w, h), video, source: (1920, 1080), scale: 1.25, size: 1.0, boxed: false };
+    let mut captions = |p: &mut Painter, lift: f32| {
+        paint_captions(p, &stage.show(&subs, 1_000_000, &screen, lift * 1.25, &mut fonts));
+    };
     let names: Vec<String> =
         (1..=40).map(|i| format!("Journey into space {i:02} - Towards the far stars 1080p.mkv")).collect();
     let chapters = [0, 14, 33, 61].map(|m| Chapter { start: m * MIN, title: format!("Chapter {m}") });
@@ -99,7 +136,6 @@ fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
         list: &names,
         list_at: Some(2),
         chapters: &chapters,
-        caption_scale: 1.0,
         speed: 1.0,
         ..Default::default()
     };
@@ -117,7 +153,7 @@ fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
     let Some(&((w, h), ref film)) = film().filter(|(s, _)| *s == ((size.0 * 1.25) as u32, (size.1 * 1.25) as u32)) else {
         let mut p = painter();
         p.preview(whole, 0.0, 1.0);
-        o.paint(&mut p, &v);
+        o.paint(&mut p, &v, captions);
         return save(name, &mut p, size);
     };
     // Pictures for the drawing are small, so a sharp film is put behind it
@@ -125,7 +161,7 @@ fn shot(name: &str, size: (f32, f32), set: impl FnOnce(&mut Osd, &mut View)) {
     let mut over = |behind| {
         let mut p = painter();
         p.rect(whole, 0.0, behind);
-        o.paint(&mut p, &v);
+        o.paint(&mut p, &v, &mut captions);
         velo_render::draw_offscreen(&mut p, (w, h))
     };
     let (Some(mut dark), Some(light)) = (over([0.0, 0.0, 0.0, 1.0]), over(white(1.0))) else { return eprintln!("skip: no GPU") };
@@ -149,11 +185,11 @@ fn gallery() {
     let chosen = std::env::var("VELO_UI_LANG").unwrap_or_default();
     lang::set(Lang::ALL.into_iter().find(|l| l.key() == chosen).or(Some(Lang::Uz)));
     let hd = (1180.0, 664.0);
-    shot("bar", hd, |o, v| {
-        v.caption = Some("This land is full of dragons.");
+    shot_with("bar", hd, "00:00.000 --> 00:09.000\nThis land is full of dragons.", |o, v| {
         over(o, layout(hd, true).seek);
         v.peek = Some((0, 16.0 / 9.0));
     });
+    shot_with("subtitles", hd, SIGNS, |o, _| o.shown = 0.0);
     shot("bar-paused-tooltip", hd, |o, v| {
         (v.paused, v.speed, v.muted, v.subtitles_on, v.remaining) = (true, 1.25, true, true, true);
         over(o, layout(hd, true).shot);

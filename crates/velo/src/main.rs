@@ -14,7 +14,6 @@ mod scale;
 mod settings;
 mod shot;
 mod store;
-mod subs;
 mod thumbs;
 mod tracks;
 mod ui;

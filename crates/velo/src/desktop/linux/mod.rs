@@ -47,6 +47,25 @@ pub fn pictures() -> Option<PathBuf> {
     Some(text.ok().and_then(|t| parse_user_dirs(&t, &home)).unwrap_or_else(|| home.join("Pictures")))
 }
 
+/// The folders with fonts in them.
+pub fn fonts() -> Vec<PathBuf> {
+    let shared = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+    let shared = shared.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join("fonts"));
+    let usual = [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        // Of NixOS, and of the system around a Flatpak.
+        "/run/current-system/sw/share/X11/fonts",
+        "/run/host/fonts",
+    ];
+    let own = [xdg("XDG_DATA_HOME", ".local/share").map(|d| d.join("fonts")), home().map(|h| h.join(".fonts"))];
+    let usual = usual.map(PathBuf::from).into_iter();
+    let mut all: Vec<PathBuf> = usual.chain(shared).chain(own.into_iter().flatten()).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
 fn parse_user_dirs(text: &str, home: &Path) -> Option<PathBuf> {
     let value = text.lines().find_map(|l| l.trim().strip_prefix("XDG_PICTURES_DIR="))?.trim().trim_matches('"');
     match value.strip_prefix("$HOME") {

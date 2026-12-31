@@ -20,7 +20,7 @@ use velo_audio::{AudioDecoder, AudioSink};
 use velo_core::{Chapter, Codec, Demuxer, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
 use velo_video::Mode;
 
-use crate::subs::{self, Cue};
+use velo_subs::Cue;
 
 /// Frames decoded ahead of the clock. Small on purpose: memory stays low and
 /// a seek never has to wait for a long queue to empty.
@@ -69,6 +69,8 @@ pub struct MediaInfo {
     pub audio_tracks: Vec<StreamInfo>,
     pub subtitle_tracks: Vec<StreamInfo>,
     pub chapters: Vec<Chapter>,
+    /// Where in the file the fonts of the subtitles are, and their lengths.
+    pub fonts: Vec<(u64, u64)>,
     pub duration: Option<Micros>,
     pub decoder: &'static str,
     /// Video keyframe times, ascending; empty if the container has no index.
@@ -166,7 +168,7 @@ impl Pipeline {
         let sink = audio.as_ref().map(|a| a.sink.clone());
         let duration = demux.duration();
         let keyframes = demux.keyframes();
-        let chapters = demux.chapters();
+        let (chapters, fonts) = (demux.chapters(), demux.fonts());
 
         // The file may have changed since it was left there.
         let from = duration.map_or(from, |d| from.min(d - 1)).max(0);
@@ -227,7 +229,18 @@ impl Pipeline {
             })
             .map_err(|e| e.to_string())?;
         let decoder = ready_rx.recv().map_err(|_| "decode thread died".to_string())??;
-        let info = MediaInfo { video, audio: audio_info, no_sound, audio_tracks, subtitle_tracks, chapters, duration, decoder, keyframes };
+        let info = MediaInfo {
+            video,
+            audio: audio_info,
+            no_sound,
+            audio_tracks,
+            subtitle_tracks,
+            chapters,
+            fonts,
+            duration,
+            decoder,
+            keyframes,
+        };
 
         Ok(Self { cmd: cmd_tx, frames: out_rx, cues: cue_rx, thread: Some(thread), sink, playhead, from, info })
     }
@@ -574,7 +587,7 @@ impl<W: Fn()> Worker<W> {
                 }
             }
         } else if let Some(&(_, codec)) = self.text_codecs.iter().find(|(i, _)| *i == p.stream)
-            && let Some(cue) = subs::cue_from_packet(codec, &p)
+            && let Some(cue) = velo_subs::cue_from_packet(codec, &p)
         {
             let _ = self.cues.send((p.stream, cue));
         }
@@ -686,7 +699,7 @@ mod track_tests {
             while !matches!(p.frames.recv_timeout(Duration::from_secs(10)).expect("stalled"), Output::End { .. }) {}
             let first = p.info.subtitle_tracks[0].index;
             let cues: Vec<_> = p.cues.try_iter().filter(|(i, _)| *i == first).map(|(_, c)| c).collect();
-            let text: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
+            let text: Vec<_> = cues.iter().map(|c| c.words()).collect();
             assert_eq!(text, ["Salom dunyo", "Ikkinchi\nqator"], "{name}");
             // Older versions of FFmpeg start the pictures and the text of an
             // MP4 file 23 ms later, as long as AAC takes to begin.

@@ -234,6 +234,20 @@ impl Renderer {
         self.picture.show(f);
     }
 
+    /// Where the picture is in the window, in pixels: left, top, right and
+    /// bottom. All of the window without one.
+    pub fn picture_at(&self, view: &View) -> [f32; 4] {
+        let (w, h) = (self.config.width as f32, self.config.height as f32);
+        let size = self.picture.size();
+        if size == (0, 0) {
+            return [0.0, 0.0, w, h];
+        }
+        let p = view.place(size, (self.config.width, self.config.height));
+        let (x, y) = ((1.0 + p.shift.0) * w / 2.0, (1.0 - p.shift.1) * h / 2.0);
+        let (dx, dy) = (p.scale.0 * w / 2.0, p.scale.1 * h / 2.0);
+        [x - dx, y - dy, x + dx, y + dy]
+    }
+
     /// Moves a zoomed-in picture by a fraction of the window's half-size.
     pub fn pan(&self, view: &mut View, d: (f32, f32)) {
         view.pan_by(d, self.picture.size(), (self.config.width, self.config.height));

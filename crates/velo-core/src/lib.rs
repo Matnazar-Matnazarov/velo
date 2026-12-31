@@ -291,6 +291,11 @@ pub trait Demuxer: Send {
     fn keyframes(&self) -> Vec<Micros> {
         Vec::new()
     }
+    /// Where in the file the fonts are that its subtitles were made with, and
+    /// how long they are.
+    fn fonts(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
     /// Chapters in time order (empty when the container has none).
     fn chapters(&self) -> Vec<Chapter> {
         Vec::new()
