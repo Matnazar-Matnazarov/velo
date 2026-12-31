@@ -46,11 +46,13 @@ clear() { # when
   segment 23 "$1" 1 0 1 64 2 88 2 128 0 60
   segment 128 "$1"
 }
+# Each a run of 640 pixels in the first colour.
+rows=$(for _ in $(seq 60); do echo 0 194 128 1 0 0; done)
 block() { # from, to
   segment 22 "$1" 5 0 2 208 16 0 0 128 0 0 1 0 0 0 0 1 64 2 88
   segment 23 "$1" 1 0 1 64 2 88 2 128 0 60
   segment 20 "$1" 0 0 1 235 128 128 255
-  segment 21 "$1" 0 0 0 192 0 1 108 2 128 0 60 $(for _ in $(seq 60); do echo 0 194 128 1 0 0; done)
+  segment 21 "$1" 0 0 0 192 0 1 108 2 128 0 60 $rows
   segment 128 "$1"
   clear "$2"
 }
