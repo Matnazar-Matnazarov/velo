@@ -2,14 +2,13 @@
 //! sample data is read on demand with positioned reads.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use velo_core::{Chapter, Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrakBox, TrexBox, TrunBox};
 
 use crate::mend::{self, boxes};
-use crate::{chapters, read_exact_at};
+use crate::{Source, chapters};
 use crate::samples::{Pieces, Sample, Samples, Table};
 
 struct TrackState {
@@ -26,7 +25,7 @@ impl TrackState {
 }
 
 pub struct Mp4Demuxer {
-    file: File,
+    file: Source,
     size: u64,
     streams: Vec<StreamInfo>,
     tracks: Vec<TrackState>,
@@ -330,12 +329,12 @@ struct TopBox {
 impl TopBox {
     /// Its contents, after eight bytes in place of the header: the parser
     /// looks back at where that would be.
-    fn read(&self, file: &File) -> Option<Contents> {
+    fn read(&self, file: &Source) -> Option<Contents> {
         if self.len > 256 << 20 {
             return None;
         }
         let mut buf = vec![0u8; 8 + (self.len - self.header) as usize];
-        read_exact_at(file, &mut buf[8..], self.at + self.header).ok()?;
+        file.read_exact_at(&mut buf[8..], self.at + self.header).ok()?;
         let mut c = Contents::new(buf);
         c.bytes.set_position(8);
         Some(c)
@@ -391,18 +390,18 @@ fn index(raw: Vec<u8>) -> Result<(MoovBox, Vec<u8>)> {
 }
 
 /// The boxes of the file, up to one that is damaged or cut off.
-fn top_boxes(file: &File, size: u64) -> impl Iterator<Item = TopBox> + '_ {
+fn top_boxes(file: &Source, size: u64) -> impl Iterator<Item = TopBox> + '_ {
     let mut at = 0u64;
     std::iter::from_fn(move || {
         if at.checked_add(8)? > size {
             return None;
         }
         let mut h = [0u8; 16];
-        read_exact_at(file, &mut h[..8], at).ok()?;
+        file.read_exact_at(&mut h[..8], at).ok()?;
         let mut len = u32::from_be_bytes(h[..4].try_into().ok()?) as u64;
         let mut header = 8;
         if len == 1 {
-            read_exact_at(file, &mut h[8..16], at + 8).ok()?;
+            file.read_exact_at(&mut h[8..16], at + 8).ok()?;
             len = u64::from_be_bytes(h[8..16].try_into().ok()?);
             header = 16;
         } else if len == 0 {
@@ -487,19 +486,19 @@ fn opus_head(d: &[u8]) -> Option<(Vec<u8>, u16, u32)> {
 }
 
 /// `size` is that of the file.
-fn read_sample(file: &File, size: u64, s: &Sample) -> Result<Vec<u8>> {
+fn read_sample(file: &Source, size: u64, s: &Sample) -> Result<Vec<u8>> {
     // A damaged index can claim any size: check before allocating.
     if s.offset.saturating_add(s.size as u64) > size {
         return Err(Error::Malformed("mp4: sample past the end of the file".into()));
     }
     let mut data = vec![0u8; s.size as usize];
-    read_exact_at(file, &mut data, s.offset)?;
+    file.read_exact_at(&mut data, s.offset)?;
     Ok(data)
 }
 
 impl Mp4Demuxer {
-    pub fn open(file: File) -> Result<Self> {
-        let size = file.metadata()?.len();
+    pub fn open(file: Source) -> Result<Self> {
+        let size = file.size()?;
         // A damaged file may be full of empty boxes, hence the limit.
         let raw_moov = top_boxes(&file, size)
             .take(100_000)
@@ -843,6 +842,8 @@ impl Demuxer for Mp4Demuxer {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
     use re_mp4::Mp4;
     use std::path::PathBuf;
@@ -876,7 +877,7 @@ mod tests {
             file.extend(name);
             file.extend([0; 8]);
             std::fs::write(&path, &file).unwrap();
-            let opened = Mp4Demuxer::open(File::open(&path).unwrap());
+            let opened = Mp4Demuxer::open(File::open(&path).unwrap().into());
             assert!(opened.is_err(), "{} {size}", String::from_utf8_lossy(name));
         }
         std::fs::remove_file(&path).unwrap();
@@ -899,7 +900,7 @@ mod tests {
         let handler = wrap(b"hdlr", [&[0; 8][..], b"mdir", &[0; 13]].concat());
         let meta = wrap(b"meta", [vec![0; 4], handler, list].concat());
         std::fs::write(&path, wrap(b"moov", wrap(b"udta", meta))).unwrap();
-        let opened = Mp4Demuxer::open(File::open(&path).unwrap());
+        let opened = Mp4Demuxer::open(File::open(&path).unwrap().into());
         std::fs::remove_file(&path).unwrap();
         let error = opened.err().unwrap().to_string();
         assert!(error.contains("impossible size"), "{error}");
@@ -911,7 +912,7 @@ mod tests {
         let Ok(file) = File::open("/var/tmp/velo-fixtures/chapters.mp4") else {
             return eprintln!("skip chapters.mp4: fixture missing");
         };
-        let mut d = Mp4Demuxer::open(file).unwrap();
+        let mut d = Mp4Demuxer::open(file.into()).unwrap();
         d.size = d.size * 6 / 10;
         let video = d.video.unwrap();
         let n = std::iter::from_fn(|| d.read_packet().unwrap()).filter(|p| p.stream == video).count();
@@ -932,7 +933,7 @@ mod tests {
             };
             let size = file.metadata().unwrap().len();
             let mp4 = Mp4::read(std::io::BufReader::new(&file), size).unwrap();
-            let mut ours = Mp4Demuxer::open(File::open(&path).unwrap()).unwrap();
+            let mut ours = Mp4Demuxer::open(File::open(&path).unwrap().into()).unwrap();
             assert_eq!(ours.tracks.len(), mp4.tracks().len(), "a file with only known tracks is needed");
             for ((id, track), ours) in mp4.tracks().iter().zip(&mut ours.tracks) {
                 let ours = &mut ours.samples;

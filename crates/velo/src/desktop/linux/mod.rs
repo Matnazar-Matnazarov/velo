@@ -124,6 +124,19 @@ fn is_tiling(desktop: &str) -> bool {
     desktop.split(':').any(|d| TILING.iter().any(|t| d.eq_ignore_ascii_case(t)))
 }
 
+/// What is on the clipboard, if it is text.
+pub fn clipboard_text() -> Option<String> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let (program, args): (_, &[&str]) = if wayland {
+        ("wl-paste", &["--no-newline", "--type", "text"])
+    } else {
+        ("xclip", &["-selection", "clipboard", "-o"])
+    };
+    let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let out = out.inspect_err(|e| log::warn!("{program}: {e}")).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Puts the picture, already saved as `png`, on the clipboard. The helper programs stay behind to hand it
 /// out, so it survives closing the player. `false` when none is installed.
 pub fn copy_picture(_shot: &Shot, png: &Path) -> bool {

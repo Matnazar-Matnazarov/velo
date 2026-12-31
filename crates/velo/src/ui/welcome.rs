@@ -2,15 +2,18 @@
 //! hint, recently watched videos (with a picture and how far they were
 //! watched) and the last error, if opening something failed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use velo_core::Micros;
 use velo_render::ui::{Icon, Painter, Rect, rgba};
 
 use super::list::{Cover, paint_cover};
+use super::messages::paint_wait;
 use super::theme::*;
 use super::{Hit as Control, frame};
 use crate::lang::{fill, t};
+use crate::library;
 
 /// How many videos are shown at most.
 pub const MAX: usize = 8;
@@ -42,6 +45,8 @@ pub struct Welcome {
     pub hover: Option<Hit>,
     /// True while the file chooser is open (button shows it is busy).
     pub picking: bool,
+    /// The video a server is being asked for, and since when.
+    pub opening: Option<(String, Instant)>,
 }
 
 struct Layout {
@@ -140,8 +145,11 @@ impl Welcome {
         };
         frame(w, window_buttons).paint(p, over, maximized, 0.9);
 
-        let hint = self.error.as_deref().unwrap_or(t().welcome_hint);
-        let hint_color = if self.error.is_some() { rgba(0xff8a7a, 1.0) } else { white(0.55) };
+        let opening = self.opening.as_ref().map(|(name, _)| fill(t().opening, &[name]));
+        let hint = opening.as_deref().or(self.error.as_deref()).unwrap_or(t().welcome_hint);
+        let hint_color = if opening.is_some() {
+            white(0.9)
+        } else if self.error.is_some() { rgba(0xff8a7a, 1.0) } else { white(0.55) };
         let r = l.words;
         if l.cards.is_empty() {
             paint_logo(p, l.logo.0, l.logo.1, 68.0);
@@ -153,6 +161,11 @@ impl Welcome {
             p.text_fit(r.x, r.y + 41.0, hint, 12.5, r.w, hint_color);
         }
 
+        if let Some((_, since)) = &self.opening {
+            paint_wait(p, l.open.center(), l.open.h / 2.0 - 4.0, since.elapsed().as_secs_f32(), 1.0);
+            // Opening another one takes its place.
+            return self.paint_recent(p, &l, covers, hover);
+        }
         // Primary action.
         p.rect(l.open, l.open.h / 2.0, accent(if hover == Hit::Open { 1.0 } else { 0.9 }));
         let words = if self.picking { t().choosing } else { t().open_video };
@@ -161,6 +174,10 @@ impl Welcome {
         p.icon(Icon::Folder, (x + 10.0, l.open.center().1), 21.0, white(1.0));
         p.text_fit(x + 28.0, l.open.center().1 + 5.0, words, 14.0, l.open.w - 60.0, white(1.0));
 
+        self.paint_recent(p, &l, covers, hover);
+    }
+
+    fn paint_recent(&self, p: &mut Painter, l: &Layout, covers: &[Cover], hover: Hit) {
         if let Some(first) = l.cards.first() {
             p.text(first.x, first.y - 14.0, t().recent, 13.5, white(0.7));
         }
@@ -186,15 +203,15 @@ impl Welcome {
                     accent(1.0),
                 );
             }
-            let name = e.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let file = library::name(&e.path);
+            let name = Path::new(&file).file_stem().map(|n| n.to_string_lossy()).unwrap_or_default();
             let y = picture.y + picture.h;
             p.text_fit(r.x + 2.0, y + 25.0, &name, 13.0, r.w - 4.0, white(0.94));
-            let folder = e.path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
             let mut x = r.x + 2.0;
             if let Some(at) = e.resume {
                 x += p.text(x, y + 43.0, &fill(t().resume_from, &[&format_time(at)]), 11.5, accent(0.95)) + 10.0;
             }
-            p.text_fit(x, y + 43.0, &folder.unwrap_or_default(), 11.5, r.x + r.w - x, white(0.48));
+            p.text_fit(x, y + 43.0, &library::place(&e.path), 11.5, r.x + r.w - x, white(0.48));
         }
     }
 }

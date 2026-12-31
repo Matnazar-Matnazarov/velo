@@ -2,6 +2,10 @@ use super::*;
 
 impl Player {
     pub(super) fn seek_to(&mut self, to: Micros) {
+        if self.is_live() {
+            self.osd.flash(Flash::Text(t().no_seeking.into()));
+            return;
+        }
         let to = match self.pipeline.as_ref().and_then(|p| p.info.duration) {
             Some(d) => to.clamp(0, (d - 1).max(0)),
             None => to.max(0),
@@ -75,6 +79,21 @@ impl Player {
                     self.decoder = d;
                     self.subtitle = self.subtitle.replace("GPU", "CPU");
                 }
+                Output::Lost { generation, .. } if generation != self.generation => {}
+                Output::Lost { why: e, .. } => {
+                    log::error!("{e}");
+                    if !self.started {
+                        self.broken = Some(fill(t().no_connection, &[&e]));
+                        return None;
+                    }
+                    // Playing on seeks to the same place, which asks again.
+                    self.clock.hold(false);
+                    self.clock.pause();
+                    (self.stalled, self.stepped) = (None, true);
+                    self.osd.flash(Flash::Text(t().connection_lost.into()));
+                    self.osd.poke();
+                    self.window().request_redraw();
+                }
                 Output::Error(e) => {
                     log::error!("{e}");
                     if !self.started {
@@ -122,6 +141,8 @@ impl Player {
                 self.failures = 0;
                 self.clock.set(frame.pts);
                 self.clock.resume();
+                // The network was waited for already: gather enough first.
+                self.clock.hold(self.stalled.is_some());
             }
             let seeking = self.seek_target.is_some();
             let now = self.clock.now();
@@ -184,11 +205,60 @@ impl Player {
                 return Some(self.clock.instant_of(end));
             }
         }
+        let network = self.mind_network();
         if self.clock.paused() || self.ended {
+            return network;
+        }
+        let Some(pts) = self.next.as_ref().map(|f| f.pts) else { return network };
+        if self.stalled.is_some() { network } else { Some(self.clock.instant_of(pts)) }
+    }
+
+    /// A stream without an end: there is only what is sent now.
+    pub(super) fn is_live(&self) -> bool {
+        self.pipeline.as_ref().is_some_and(|p| {
+            p.info.duration.is_none() && p.stream.as_ref().is_some_and(|s| s.len().is_none() && !s.can_jump())
+        })
+    }
+
+    /// Stands still while the network does not keep up, until there is enough
+    /// to go on for a while. Returns when to look again.
+    fn mind_network(&mut self) -> Option<Instant> {
+        /// So far behind the clock is a picture that is missing.
+        const BEHIND: Micros = 60_000;
+        let p = self.pipeline.as_ref()?;
+        let stream = p.stream.as_ref()?;
+        let seeking = self.seek_target.is_some() || !self.started;
+        let idle = self.clock.paused() && !seeking && self.stalled.is_none();
+        if idle || self.ended || self.finish_at.is_some() {
             return None;
         }
-        let pts = self.next.as_ref()?.pts;
-        Some(self.clock.instant_of(pts))
+        let s = stream.state();
+        let second = p.rate.unwrap_or(256 << 10);
+        if self.stalled.is_none() {
+            // It is the network, and not a slow decoder.
+            let short = !s.full && s.ahead < second / 4;
+            let behind = self.clock.now() > self.shown_pts + self.frame_time + BEHIND;
+            let missing = self.next.is_none() && (seeking || behind);
+            if short && missing {
+                // At the start and after a seek there is nothing ready yet.
+                self.stalls += !seeking as u64;
+                log::debug!("waiting for the network, {} bytes ahead", s.ahead);
+                self.stalled = Some(Instant::now());
+                self.clock.hold(true);
+                if !seeking {
+                    // Nothing is late when it goes on.
+                    self.clock.set(self.shown_pts + self.frame_time);
+                }
+            }
+        } else {
+            // The more often it happens, the more is kept ready.
+            let enough = second * (1 + self.stalls.min(9));
+            if self.next.is_some() && (s.full || s.ahead >= enough || self.clock.paused()) {
+                self.stalled = None;
+                self.clock.hold(false);
+            }
+        }
+        Some(Instant::now() + Duration::from_millis(50))
     }
 
     pub(super) fn duration(&self) -> Option<Micros> {
@@ -201,7 +271,7 @@ impl Player {
             self.clock.resume();
         } else {
             if self.stepped {
-                self.seek_to(self.shown_pts);
+                self.seek_to(self.seek_target.unwrap_or(self.shown_pts));
             }
             self.clock.toggle();
         }

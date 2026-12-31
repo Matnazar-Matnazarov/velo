@@ -2,6 +2,7 @@
 //! which one is shown, and how tracks are called on screen.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use velo_core::{Codec, Extradata, Micros, StreamInfo};
@@ -55,7 +56,7 @@ impl SubTracks {
     /// put them there on purpose. On/off carries over from the last video.
     /// `fonts` are places in the video.
     pub fn open(&mut self, video: &Path, streams: &[StreamInfo], fonts: &[(u64, u64)]) {
-        let inside: Vec<Bytes> = fonts.iter().map(|&(at, len)| Bytes { path: video.into(), at, len }).collect();
+        let inside: Vec<Bytes> = fonts.iter().map(|&(at, len)| Bytes::of(video, at, len)).collect();
         self.fonts.attach(&inside);
         self.tracks.clear();
         self.delay = 0;
@@ -145,6 +146,12 @@ impl SubTracks {
             None => {}
         }
         self.describe()
+    }
+
+    /// The fonts of the open video, which came later than the rest.
+    pub fn attach(&mut self, fonts: Vec<Arc<[u8]>>) {
+        self.fonts.attach(&fonts.into_iter().map(Bytes::held).collect::<Vec<_>>());
+        self.stage = Stage::default();
     }
 
     /// Whether there is anything to show at media time `t`.

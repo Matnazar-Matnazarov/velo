@@ -55,6 +55,14 @@ pub enum Key {
     Peek(PathBuf, Micros),
 }
 
+impl Key {
+    pub fn video(&self) -> &Path {
+        match self {
+            Key::Cover(v) | Key::Frame(v, _) | Key::Peek(v, _) => v,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Facts {
     pub duration: Option<Micros>,

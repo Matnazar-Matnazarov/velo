@@ -3,15 +3,13 @@
 //! long as they like and say themselves what they hold.
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{Seek, SeekFrom};
 use std::ops::Range;
 
 use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 
 use crate::bits::start_code;
 use crate::mpeg::{Frames, Picture, Pictures, Piecewise, STEP, find_frame, find_key, micros, mpeg2_header, stamps};
-use crate::read_full;
+use crate::Source;
 
 /// How much of the start is read to learn about the streams: at least and at
 /// most. They are only known once something of them has come by.
@@ -45,7 +43,7 @@ struct Piece {
 }
 
 pub struct PsDemuxer {
-    file: File,
+    file: Source,
     len: u64,
     /// Read-ahead: `buf[at..]` is still to be used.
     buf: Vec<u8>,
@@ -62,8 +60,8 @@ pub struct PsDemuxer {
 }
 
 impl PsDemuxer {
-    pub fn open(file: File) -> Result<Self> {
-        let len = file.metadata()?.len();
+    pub fn open(file: Source) -> Result<Self> {
+        let len = file.size()?;
         let mut d = Self {
             file,
             len,
@@ -78,13 +76,14 @@ impl PsDemuxer {
             duration: None,
         };
         d.learn()?;
-        d.duration = d.find_end()?.map(|end| micros(end - d.base)).filter(|d| *d > 0);
+        if !d.file.is_endless() {
+            d.duration = d.find_end()?.map(|end| micros(end - d.base)).filter(|d| *d > 0);
+        }
         d.go(0)?;
         Ok(d)
     }
 
     fn go(&mut self, to: u64) -> Result<()> {
-        self.file.seek(SeekFrom::Start(to))?;
         self.pos = to;
         self.buf.clear();
         self.at = 0;
@@ -110,7 +109,7 @@ impl PsDemuxer {
             self.at = 0;
             let old = self.buf.len();
             self.buf.resize(old + READ.max(n), 0);
-            let got = read_full(&mut self.file, &mut self.buf[old..])?;
+            let got = self.file.read_at(&mut self.buf[old..], self.pos)?;
             self.buf.truncate(old + got);
             self.pos += got as u64;
         }
@@ -449,6 +448,9 @@ impl Demuxer for PsDemuxer {
     }
 
     fn seek(&mut self, to: Micros) -> Result<Micros> {
+        if self.file.is_endless() {
+            return Err(Error::Unsupported("a stream without an end has no places to go to".into()));
+        }
         let (pos, time) = find_key(self, 0, self.len, to)?;
         self.go(pos)?;
         Ok(time)

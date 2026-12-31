@@ -43,7 +43,7 @@ lot of memory. velo fixes that by design:
 
 ## Non-goals (for now)
 
-- Network streams, DVD/Blu-ray menus, video editing, encoding.
+- DVD/Blu-ray menus, video editing, encoding.
 - Windows/macOS. (Code stays portable where it is free to do so.)
 
 ## Anti-goals
@@ -58,6 +58,7 @@ lot of memory. velo fixes that by design:
 ```
 velo (bin)          window, input, UI overlay, playback state machine
 ├─ velo-core        Packet, Frame, Timestamp, Clock, Decoder/Demuxer traits
+├─ velo-net         HTTP/1.1 over rustls; a file on a server read like one on the disk
 ├─ velo-demux       Matroska (matroska-demuxer) + MP4 (re_mp4) -> Packets
 ├─ velo-video       decoders: vaapi (cros-codecs), sw (h264/hevc/vp9/av1)
 ├─ velo-audio       symphonia decode + cpal output; drives the master clock

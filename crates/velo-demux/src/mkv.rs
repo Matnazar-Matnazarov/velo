@@ -3,7 +3,6 @@
 //! and have to play all the same.
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::Cursor;
 
 use matroska_demuxer::{
@@ -12,6 +11,7 @@ use matroska_demuxer::{
 };
 use velo_core::{Chapter, Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 
+use crate::Source;
 use crate::ebml::{self, Head, Window, element, elements, number, unsigned};
 use crate::mend;
 
@@ -439,7 +439,7 @@ fn sizes(b: &[u8], lacing: u8, len: u64) -> Option<(Vec<u64>, usize)> {
 }
 
 impl MkvDemuxer {
-    pub fn open(file: File) -> Result<Self> {
+    pub fn open(file: Source) -> Result<Self> {
         let mut file = Window::new(file)?;
         let about = About::read(&mut file).ok_or_else(|| Error::Malformed("matroska: no description of the tracks".into()))?;
         let header = about
@@ -539,7 +539,7 @@ impl MkvDemuxer {
             others_from: Micros::MIN,
         };
         demuxer.find_sets();
-        if demuxer.duration.is_none() {
+        if demuxer.duration.is_none() && !demuxer.file.is_endless() {
             demuxer.measure();
         }
         Ok(demuxer)
@@ -991,7 +991,7 @@ mod tests {
     fn open(name: &str, bytes: &[u8]) -> Result<MkvDemuxer> {
         let path = std::env::temp_dir().join(format!("velo-mkv-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let opened = MkvDemuxer::open(File::open(&path).unwrap());
+        let opened = MkvDemuxer::open(std::fs::File::open(&path).unwrap().into());
         std::fs::remove_file(&path).unwrap();
         opened
     }

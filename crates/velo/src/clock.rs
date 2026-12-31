@@ -19,6 +19,8 @@ pub struct Clock {
     base: Micros,
     anchor: Instant,
     paused: bool,
+    /// It stands still only until more has come over the network.
+    held: bool,
     audio: Option<AudioOutput>,
     last_audio: Option<Micros>,
     volume: f32,
@@ -41,6 +43,7 @@ impl Clock {
             base: 0,
             anchor: Instant::now(),
             paused: true,
+            held: false,
             audio: None,
             last_audio: None,
             volume: 1.0,
@@ -155,12 +158,24 @@ impl Clock {
         self.playhead.stand(pos);
     }
 
+    /// Whether the viewer has stopped it.
     pub fn paused(&self) -> bool {
-        self.paused
+        self.paused && !self.held
+    }
+
+    /// Stands still without being paused, or goes on after that.
+    pub fn hold(&mut self, on: bool) {
+        if on && !self.paused {
+            self.pause();
+            self.held = true;
+        } else if !on && self.held {
+            self.held = false;
+            self.resume();
+        }
     }
 
     pub fn resume(&mut self) {
-        if self.paused {
+        if self.paused && !self.held {
             self.anchor = Instant::now();
             self.paused = false;
             if let Some(a) = &self.audio {
@@ -173,6 +188,7 @@ impl Clock {
     }
 
     pub fn pause(&mut self) {
+        self.held = false;
         if !self.paused {
             self.base = self.system_now();
             self.paused = true;
@@ -184,7 +200,7 @@ impl Clock {
     }
 
     pub fn toggle(&mut self) {
-        if self.paused { self.resume() } else { self.pause() }
+        if self.paused() { self.resume() } else { self.pause() }
     }
 
     /// Media time at which the sound queued so far ends.
@@ -265,6 +281,31 @@ mod tests {
         assert!(p.now().unwrap().1);
         c.pause();
         assert!(!p.now().unwrap().1);
+    }
+
+    #[test]
+    fn held_is_not_paused() {
+        let mut c = Clock::new();
+        c.hold(true);
+        // It was the viewer who stopped it, or it has not begun.
+        assert!(c.paused());
+        c.hold(false);
+        assert!(c.paused());
+        c.resume();
+        c.hold(true);
+        let t = c.now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!c.paused() && c.now() == t);
+        c.hold(false);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(c.now() > t);
+        // Pausing while it is held stays when there is enough again.
+        c.hold(true);
+        c.toggle();
+        c.hold(false);
+        assert!(c.paused());
+        c.toggle();
+        assert!(!c.paused());
     }
 
     #[test]

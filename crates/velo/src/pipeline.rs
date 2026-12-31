@@ -10,17 +10,21 @@
 //! it hurt most, and pictures are left out until the rest is on time again.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use velo_audio::{AudioDecoder, AudioSink};
-use velo_core::{Chapter, Codec, Demuxer, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
+use velo_core::{
+    Chapter, Codec, Demuxer, Error, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame,
+};
+use velo_demux::{Source, Stream};
+use velo_subs::Cue;
 use velo_video::Mode;
 
-use velo_subs::Cue;
+use crate::lang::{fill, t};
 
 /// Frames decoded ahead of the clock. Small on purpose: memory stays low and
 /// a seek never has to wait for a long queue to empty.
@@ -57,6 +61,8 @@ pub enum Output {
     /// The first decoder failed and another one took over.
     Decoder(&'static str),
     Error(String),
+    /// The network is gone, and nothing more comes until the next seek.
+    Lost { generation: u64, why: String },
 }
 
 pub struct MediaInfo {
@@ -77,6 +83,65 @@ pub struct MediaInfo {
     pub keyframes: Vec<Micros>,
 }
 
+/// A video that is open. On the network this takes a while.
+pub struct Media {
+    demux: Box<dyn Demuxer>,
+    pub stream: Option<Stream>,
+    /// Bytes in a second of it, if that is known.
+    pub rate: Option<u64>,
+}
+
+impl Media {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let source = Source::open(path).map_err(|e| explain(path, e))?;
+        let stream = source.stream().cloned();
+        let demux = velo_demux::open_source(source).map_err(|e| match stream.as_ref().and_then(Stream::broken) {
+            // It is not the file that is damaged.
+            Some(why) => fill(t().no_connection, &[&why]),
+            None => explain(path, e),
+        })?;
+        let len = stream.as_ref().and_then(Stream::len);
+        let duration = demux.duration().filter(|d| *d > 0);
+        let rate = len.zip(duration).map(|(l, d)| (l as u128 * 1_000_000 / d as u128) as u64);
+        if let (Some(s), Some(r)) = (&stream, rate) {
+            s.set_rate(r);
+        }
+        Ok(Self { demux, stream, rate })
+    }
+
+    /// The contents of the fonts in a video on the network, which cannot be
+    /// read by whoever draws the subtitles.
+    pub fn load_fonts(stream: &Stream, places: &[(u64, u64)]) -> Vec<Arc<[u8]>> {
+        const MOST: u64 = 64 << 20;
+        let mut left = MOST;
+        let read = |&(at, len): &(u64, u64)| {
+            left = left.checked_sub(len)?;
+            let mut b = vec![0; len as usize];
+            (stream.read_at(&mut b, at).ok()? == b.len()).then(|| b.into())
+        };
+        places.iter().filter_map(read).collect()
+    }
+}
+
+/// What is wrong, in words that help who wants to watch.
+fn explain(path: &Path, e: Error) -> String {
+    use std::io::ErrorKind;
+    log::warn!("{}: {e}", crate::library::name(path));
+    let remote = velo_demux::address(path).is_some();
+    match e {
+        Error::Malformed(_) => t().damaged.to_string(),
+        // A web page saved under the name of a film, for one.
+        Error::Unsupported(_) => t().no_video.to_string(),
+        Error::Io(e) if remote => match e.kind() {
+            ErrorKind::NotFound => t().not_there.to_string(),
+            ErrorKind::PermissionDenied => t().not_let_in.to_string(),
+            _ => fill(t().no_connection, &[&e]),
+        },
+        Error::Io(e) => e.to_string(),
+        e => e.to_string(),
+    }
+}
+
 pub struct Pipeline {
     cmd: mpsc::Sender<Command>,
     pub frames: Receiver<Output>,
@@ -90,6 +155,9 @@ pub struct Pipeline {
     /// Where decoding started.
     pub from: Micros,
     pub info: MediaInfo,
+    /// If it comes from the network.
+    pub stream: Option<Stream>,
+    pub rate: Option<u64>,
 }
 
 struct Audio {
@@ -99,10 +167,7 @@ struct Audio {
 }
 
 impl Pipeline {
-    /// Opens the file and starts decoding at `from`. `open_audio` is given the audio
-    /// sample rate and returns where to send sound (or `None` to play mute).
-    /// `wake` is called after every output so the UI thread can sleep until
-    /// there is something to show.
+    /// Opens the file and starts decoding at `from`.
     pub fn start(
         path: PathBuf,
         mode: Mode,
@@ -110,32 +175,34 @@ impl Pipeline {
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        Self::start_with(path, mode, from, velo_video::open, open_audio, wake)
+        Self::play(Media::open(&path)?, mode, from, open_audio, wake)
     }
 
-    fn start_with(
-        path: PathBuf,
+    /// Starts decoding at `from`. `open_audio` is given the audio
+    /// sample rate and returns where to send sound (or `None` to play mute).
+    /// `wake` is called after every output so the UI thread can sleep until
+    /// there is something to show.
+    pub fn play(
+        media: Media,
+        mode: Mode,
+        from: Micros,
+        open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::play_with(media, mode, from, velo_video::open, open_audio, wake)
+    }
+
+    fn play_with(
+        media: Media,
         mode: Mode,
         from: Micros,
         open: OpenDecoder,
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let mut demux = velo_demux::open(&path).map_err(|e| match e {
-            // What exactly is wrong with it is of no use to who wants to watch.
-            velo_core::Error::Malformed(why) => {
-                log::warn!("{}: {why}", path.display());
-                crate::lang::t().damaged.to_string()
-            }
-            // A web page saved under the name of a film, for one.
-            velo_core::Error::Unsupported(why) => {
-                log::warn!("{why}");
-                crate::lang::t().no_video.to_string()
-            }
-            e => e.to_string(),
-        })?;
+        let Media { mut demux, stream, rate } = media;
         let streams = demux.streams();
-        let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or(crate::lang::t().no_video)?;
+        let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or(t().no_video)?;
         let audio_tracks: Vec<StreamInfo> = streams.iter().filter(|s| s.kind == StreamKind::Audio).cloned().collect();
         let subtitle_tracks: Vec<StreamInfo> =
             streams.iter().filter(|s| s.kind == StreamKind::Subtitle && s.codec.is_text()).cloned().collect();
@@ -172,11 +239,6 @@ impl Pipeline {
 
         // The file may have changed since it was left there.
         let from = duration.map_or(from, |d| from.min(d - 1)).max(0);
-        if from > 0
-            && let Err(e) = demux.seek(from)
-        {
-            log::warn!("seek failed: {e}");
-        }
 
         let (cmd_tx, commands) = mpsc::channel::<Command>();
         let (cues, cue_rx) = mpsc::channel();
@@ -185,11 +247,11 @@ impl Pipeline {
         // GPU decoders are bound to the thread that creates them, so the
         // decoder is opened in the decode thread and reports back.
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<&'static str, String>>(1);
-        let (stream, head) = (video.clone(), playhead.clone());
+        let (track, head, net) = (video.clone(), playhead.clone(), stream.clone());
         let thread = std::thread::Builder::new()
             .name("velo-decode".into())
             .spawn(move || {
-                let decoder = match open(&stream, mode) {
+                let decoder = match open(&track, mode) {
                     Ok(d) => {
                         let _ = ready_tx.send(Ok(d.name()));
                         d
@@ -199,9 +261,16 @@ impl Pipeline {
                         return;
                     }
                 };
+                // After the answer: on the network this takes a while.
+                if from > 0
+                    && let Err(e) = demux.seek(from)
+                {
+                    log::warn!("seek failed: {e}");
+                }
                 let mut worker = Worker {
                     demux,
-                    video: stream,
+                    stream: net,
+                    video: track,
                     open,
                     mode,
                     decoder,
@@ -242,7 +311,18 @@ impl Pipeline {
             keyframes,
         };
 
-        Ok(Self { cmd: cmd_tx, frames: out_rx, cues: cue_rx, thread: Some(thread), sink, playhead, from, info })
+        Ok(Self {
+            cmd: cmd_tx,
+            frames: out_rx,
+            cues: cue_rx,
+            thread: Some(thread),
+            sink,
+            playhead,
+            from,
+            info,
+            stream,
+            rate,
+        })
     }
 
     /// Switches the sound to `stream` (an `index` from `audio_tracks`). The
@@ -270,6 +350,10 @@ impl Pipeline {
     pub fn seek(&self, to: Micros) {
         // Nothing the decode thread does from now on is late.
         self.playhead.forget();
+        // What the thread may be waiting for is of no use any more.
+        if let Some(s) = &self.stream {
+            s.stop();
+        }
         let _ = self.cmd.send(Command::Seek(to.max(0)));
         // Unblock a decode thread waiting for room in the audio buffer.
         if let Some(s) = &self.sink {
@@ -337,6 +421,7 @@ impl Place {
 /// All the decode thread has.
 struct Worker<W: Fn()> {
     demux: Box<dyn Demuxer>,
+    stream: Option<Stream>,
     video: StreamInfo,
     open: OpenDecoder,
     mode: Mode,
@@ -425,6 +510,9 @@ impl<W: Fn()> Worker<W> {
                     self.generation += 1;
                     self.failures = 0;
                     self.decoder.reset();
+                    if let Some(s) = &self.stream {
+                        s.go_on();
+                    }
                     self.go_to(to);
                 }
             }
@@ -561,7 +649,12 @@ impl<W: Fn()> Worker<W> {
 
     /// Reads the next packet of the file.
     fn read(&mut self) -> Step {
-        let p = match self.demux.read_packet() {
+        let read = self.demux.read_packet();
+        // Whatever was read while a seek is on its way may be cut short.
+        if !matches!(read, Ok(Some(_))) && self.stream.as_ref().is_some_and(Stream::is_stopped) {
+            return Ok(());
+        }
+        let p = match read {
             Ok(Some(p)) => p,
             Ok(None) => {
                 self.place.eof = true;
@@ -569,6 +662,9 @@ impl<W: Fn()> Worker<W> {
             }
             Err(e) => {
                 self.place.eof = true;
+                if self.stream.as_ref().is_some_and(|s| s.broken().is_some()) {
+                    return Ok(());
+                }
                 return self.send(Output::Error(e.to_string()));
             }
         };
@@ -602,6 +698,9 @@ impl<W: Fn()> Worker<W> {
             return Ok(());
         }
         self.place.ended = true;
+        if let Some(why) = self.stream.as_ref().and_then(Stream::broken) {
+            return self.send(Output::Lost { generation: self.generation, why });
+        }
         self.pictured |= self.failures == 0 && self.place.position > 0;
         if !self.pictured && !self.last_error.is_empty() {
             let e = std::mem::take(&mut self.last_error);
@@ -623,6 +722,9 @@ fn trim_before(len: usize, pts: Micros, channels: usize, rate: u32, from: Micros
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        if let Some(s) = &self.stream {
+            s.stop();
+        }
         let _ = self.cmd.send(Command::Stop);
         if let Some(s) = &self.sink {
             s.interrupt();
@@ -742,13 +844,14 @@ mod failure_tests {
             eprintln!("skip: fixture missing");
             return None;
         }
-        let p = Pipeline::start_with(CLIP.into(), Mode::Auto, 0, open, |_| None, || {}).unwrap();
+        let media = Media::open(Path::new(CLIP)).unwrap();
+        let p = Pipeline::play_with(media, Mode::Auto, 0, open, |_| None, || {}).unwrap();
         let (mut frames, mut decoders, mut errors) = (0, Vec::new(), Vec::new());
         loop {
             match p.frames.recv_timeout(Duration::from_secs(10)).expect("pipeline stalled") {
                 Output::Frame { .. } => frames += 1,
                 Output::Decoder(d) => decoders.push(d),
-                Output::Error(e) => errors.push(e),
+                Output::Error(e) | Output::Lost { why: e, .. } => errors.push(e),
                 Output::End { .. } => return Some((frames, decoders, errors)),
             }
         }
@@ -795,6 +898,75 @@ mod failure_tests {
     }
 }
 
+/// A video on a server that is not always there.
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+    use velo_net::testing::{Server, Way};
+
+    const CLIP: &str = "/var/tmp/velo-fixtures/h264_1080p_30s.mp4";
+
+    fn next(p: &Pipeline) -> Output {
+        p.frames.recv_timeout(Duration::from_secs(10)).expect("pipeline stalled")
+    }
+
+    /// The time of the next picture after a seek.
+    fn picture(p: &Pipeline, wanted: u64) -> Micros {
+        loop {
+            match next(p) {
+                Output::Frame { generation, frame } if generation == wanted => return frame.pts,
+                Output::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_does_not_wait_for_what_was_asked_before() {
+        let Ok(film) = std::fs::read(CLIP) else { return };
+        let server = Server::of(film, Way { silent: 12 << 20..22 << 20, ..Way::default() });
+        let media = Media::open(server.url("/film.bin").to_string().as_ref()).unwrap();
+        assert!(media.rate.is_some_and(|r| (700_000..900_000).contains(&r)));
+        let p = Pipeline::play(media, Mode::Cpu, 0, |_| None, || {}).unwrap();
+        assert_eq!(picture(&p, 0), 0);
+        // Nothing comes from behind the middle: it waits there.
+        p.seek(28_000_000);
+        std::thread::sleep(Duration::from_millis(100));
+        let began = Instant::now();
+        p.seek(5_000_000);
+        assert!((0..=5_000_000).contains(&picture(&p, 2)));
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        p.seek(28_000_000);
+        std::thread::sleep(Duration::from_millis(50));
+        let began = Instant::now();
+        drop(p);
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_lost_network_is_no_end_and_can_come_back() {
+        let Ok(film) = std::fs::read(CLIP) else { return };
+        let server = Server::of(film, Way::default());
+        let media = Media::open(server.url("/film.bin").to_string().as_ref()).unwrap();
+        let stream = media.stream.clone().unwrap();
+        let p = Pipeline::play(media, Mode::Cpu, 0, |_| None, || {}).unwrap();
+        assert_eq!(picture(&p, 0), 0);
+        server.set_gone(true);
+        p.seek(28_000_000);
+        loop {
+            match next(&p) {
+                Output::Lost { generation: 1, .. } => break,
+                Output::End { .. } | Output::Error(_) => panic!("not the end"),
+                _ => {}
+            }
+        }
+        assert!(stream.broken().is_some());
+        server.set_gone(false);
+        p.seek(28_000_000);
+        assert!((27_000_000..=28_000_000).contains(&picture(&p, 2)));
+    }
+}
+
 /// What happens when the computer is too slow, and when the sound has holes.
 #[cfg(test)]
 mod timing_tests {
@@ -838,7 +1010,7 @@ mod timing_tests {
         }
         let mut device = None;
         let audio = |a: &StreamInfo| Some(device.insert(ManualDevice::new(a.sample_rate)).sink());
-        let p = Pipeline::start_with(CLIP.into(), Mode::Auto, 0, open, audio, || {}).unwrap();
+        let p = Pipeline::play_with(Media::open(Path::new(CLIP)).unwrap(), Mode::Auto, 0, open, audio, || {}).unwrap();
         let chunk = p.info.audio.as_ref().unwrap().sample_rate as usize / 20;
         let device = device.unwrap();
 

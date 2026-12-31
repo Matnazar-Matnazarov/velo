@@ -1,0 +1,16 @@
+[package]
+name = "velo-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# A server for tests.
+testing = []
+
+[dependencies]
+log.workspace = true
+# HTTPS. `ring` needs no other tools to be built, unlike the usual choice.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Trusts whom the system trusts.
+rustls-platform-verifier = "0.7"

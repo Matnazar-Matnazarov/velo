@@ -20,6 +20,22 @@ fn state_path(name: &str) -> Option<PathBuf> {
     Some(crate::desktop::state()?.join("velo").join(name))
 }
 
+/// What a video is called: the name of its file, also when it is on a server.
+pub fn name(path: &Path) -> String {
+    match velo_demux::address(path) {
+        Some(url) => url.name(),
+        None => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
+/// Where it is: the name of the folder or of the server.
+pub fn place(path: &Path) -> String {
+    match velo_demux::address(path) {
+        Some(url) => url.host,
+        None => path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
 /// Recently opened videos, newest first, one path per line.
 #[derive(Default)]
 pub struct Recent {
@@ -61,9 +77,9 @@ impl Recent {
         writable.map(|p| format!("{}\n", p.display())).collect()
     }
 
-    /// Up to `n` entries whose files still exist.
+    /// Up to `n` entries whose files still exist. Servers are not asked.
     pub fn existing(&self, n: usize) -> Vec<PathBuf> {
-        self.paths.iter().filter(|p| p.is_file()).take(n).cloned().collect()
+        self.paths.iter().filter(|p| velo_demux::address(p).is_some() || p.is_file()).take(n).cloned().collect()
     }
 }
 

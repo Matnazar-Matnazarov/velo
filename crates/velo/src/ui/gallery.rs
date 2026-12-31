@@ -137,6 +137,7 @@ fn shot_with(name: &str, size: (f32, f32), subtitles: &str, set: impl FnOnce(&mu
         list_at: Some(2),
         chapters: &chapters,
         speed: 1.0,
+        waits: None,
         ..Default::default()
     };
     set(&mut o, &mut v);
@@ -276,6 +277,7 @@ fn gallery() {
         v.strip = [Some(0); STRIP];
         v.info = vec!["Video: 1920×1080 H264, h264/vaapi, zero-copy".into(), "GPU: Intel(R) UHD Graphics".into()];
     });
+    shot("loading", hd, |_, v| v.waits = Some(1.3));
     shot("help", hd, |o, _| o.toggle_help());
     shot("volume", hd, |o, v| {
         v.volume = 1.3;
@@ -301,6 +303,17 @@ fn gallery() {
         w.paint(&mut p, size, &covers, true, false);
         save(name, &mut p, size);
     }
+    let mut p = Painter::new();
+    p.scale = 1.25;
+    let since = Instant::now() - Duration::from_millis(700);
+    welcome::Welcome { opening: Some(("Journey into space.mkv".into(), since)), ..Default::default() }.paint(
+        &mut p,
+        (900.0, 560.0),
+        &[],
+        true,
+        false,
+    );
+    save("welcome-opening", &mut p, (900.0, 560.0));
     // All icons, large.
     let mut p = Painter::new();
     p.scale = 2.0;

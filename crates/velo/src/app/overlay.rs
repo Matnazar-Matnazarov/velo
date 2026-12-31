@@ -33,7 +33,7 @@ impl Player {
             return;
         }
         // Most of the time there is only the picture: nothing to work out.
-        if !self.osd.visible() && !self.info_on && !self.subs.any(self.shown_pts) {
+        if !self.osd.visible() && !self.info_on && self.stalled.is_none() && !self.subs.any(self.shown_pts) {
             return;
         }
         let rows = self.arrange();
@@ -77,6 +77,8 @@ impl Player {
             loop_ab: self.loop_ab,
             info: self.info(),
             speed: self.clock.speed(),
+            // Shorter ones are not worth a word.
+            waits: self.stalled.map(|t| t.elapsed().as_secs_f32()).filter(|t| *t > 0.3),
         };
         let (subs, at) = (&mut self.subs, self.shown_pts);
         self.osd.paint(&mut self.painter, &view, |p, lift| {
@@ -147,9 +149,11 @@ impl Player {
         let covers = self.covered().into_iter().map(Thumb::Cover);
         let frames = self.strip_keys().into_iter().flatten();
         let mut wanted: Vec<Thumb> = self.peek_key().into_iter().chain(covers).chain(frames).collect();
-        wanted.retain(|k| self.shelf.missing(k));
+        // Whole videos would be loaded for the pictures of those on servers.
+        wanted.retain(|k| self.shelf.missing(k) && velo_demux::address(k.video()).is_none());
         self.thumbs.want(wanted);
         let video = self.previewed_item().and_then(|i| self.playlist.items().get(i));
+        let video = video.filter(|v| velo_demux::address(v).is_none());
         if self.thumbs.play(video.map(PathBuf::as_path)) {
             self.preview = None;
         }

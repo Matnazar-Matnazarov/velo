@@ -1,10 +1,9 @@
 //! The elements Matroska files are made of: an id, a size and the contents,
 //! which often are elements again.
 
-use std::fs::File;
 use std::io::{self, ErrorKind};
 
-use crate::read_exact_at;
+use crate::Source;
 
 pub const EBML: u32 = 0x1a45_dfa3;
 pub const SEGMENT: u32 = 0x1853_8067;
@@ -104,7 +103,7 @@ pub fn element(id: u32, contents: &[u8]) -> Vec<u8> {
 /// Reads a file from wherever it is asked to. What comes next is mostly close
 /// by, so a little more is read each time.
 pub struct Window {
-    file: File,
+    file: Source,
     size: u64,
     at: u64,
     buf: Vec<u8>,
@@ -117,14 +116,18 @@ impl Window {
     /// large one, which is read past it.
     const LEN: usize = 16 << 10;
 
-    pub fn new(file: File) -> io::Result<Self> {
-        Ok(Self { size: file.metadata()?.len(), file, at: 0, buf: Vec::new(), error: None })
+    pub fn new(file: Source) -> io::Result<Self> {
+        Ok(Self { size: file.size()?, file, at: 0, buf: Vec::new(), error: None })
+    }
+
+    pub fn is_endless(&self) -> bool {
+        self.file.is_endless()
     }
 
     /// Bytes in the file. It may still grow, as while it is downloaded.
     pub fn size(&mut self, wanted: u64) -> u64 {
         if wanted > self.size {
-            self.size = self.file.metadata().map_or(self.size, |m| m.len());
+            self.size = self.file.size().unwrap_or(self.size);
         }
         self.size
     }
@@ -138,13 +141,15 @@ impl Window {
             let len = (self.size.saturating_sub(at)).min(n.max(Self::LEN) as u64) as usize;
             self.buf.resize(len, 0);
             self.at = at;
-            if let Err(e) = read_exact_at(&self.file, &mut self.buf, at) {
-                self.buf.clear();
+            // Fewer than there should be if it is only now known where it ends.
+            let got = self.file.read_at(&mut self.buf, at).unwrap_or_else(|e| {
                 self.error = Some(e);
-            }
+                0
+            });
+            self.buf.truncate(got);
             0
         }) as usize;
-        self.buf.get(skip..skip + n).unwrap_or_default()
+        self.buf.get(skip..(skip + n).min(self.buf.len())).unwrap_or_default()
     }
 
     pub fn head(&mut self, at: u64) -> Option<Head> {
@@ -162,7 +167,7 @@ impl Window {
         to.extend(held);
         let (from, start) = (at + held.len() as u64, to.len());
         to.resize(start + len - held.len(), 0);
-        read_exact_at(&self.file, &mut to[start..], from)
+        self.file.read_exact_at(&mut to[start..], from)
     }
 
     /// The contents of the element at `at`, if it is `id` and not longer than
@@ -187,7 +192,7 @@ impl Window {
             let len = (end - at).min(STEP as u64) as usize;
             buf.resize(len, 0);
             // A part that cannot be read has nothing to be found in it.
-            if read_exact_at(&self.file, &mut buf, at).is_ok() {
+            if self.file.read_exact_at(&mut buf, at).is_ok() {
                 let mut i = 0;
                 while let Some(n) = buf[i..].iter().position(|b| *b == mark[0]) {
                     i += n;
@@ -232,7 +237,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("velo-window-{}", std::process::id()));
         let all: Vec<u8> = (0..700_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         std::fs::write(&path, &all).unwrap();
-        let mut w = Window::new(File::open(&path).unwrap()).unwrap();
+        let mut w = Window::new(std::fs::File::open(&path).unwrap().into()).unwrap();
         for (at, n) in [(0, 10), (5, 20), (16_380, 10), (3, 4), (100_000, 50_000), (699_995, 5), (699_995, 50), (800_000, 5)] {
             let want = &all[at.min(all.len())..(at + n).min(all.len())];
             assert_eq!(w.peek(at as u64, n), want, "{at}+{n}");

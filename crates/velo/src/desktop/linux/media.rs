@@ -143,7 +143,8 @@ impl Player {
         }
     }
     fn open_uri(&self, uri: &str) {
-        if let Some(p) = super::dialog::file_path(uri) {
+        let address = velo_demux::address(uri.as_ref()).map(|_| uri.into());
+        if let Some(p) = super::dialog::file_path(uri).or(address) {
             (self.send)(Cmd::Open(p))
         }
     }

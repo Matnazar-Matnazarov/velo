@@ -55,7 +55,7 @@ fn bench(path: PathBuf, mode: velo_video::Mode, seconds: f64) {
                 last = frame.pts;
             }
             Ok(Output::End { .. }) => break,
-            Ok(Output::Error(e)) => println!("error: {e}"),
+            Ok(Output::Error(e) | Output::Lost { why: e, .. }) => println!("error: {e}"),
             Ok(Output::Decoder(d)) => println!("switched to {d}"),
             Err(_) => {
                 println!("stalled");
@@ -93,6 +93,7 @@ fn main() {
             }
             url => paths.push(match url.and_then(desktop::file_path) {
                 Some(file) => file,
+                None if a.to_str().is_some_and(velo_demux::Url::is_one) => a.into(),
                 // A video has to be found again from any folder.
                 None => std::path::absolute(&a).unwrap_or(a.into()),
             }),
