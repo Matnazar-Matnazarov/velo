@@ -7,7 +7,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Matnazar-Matnazarov/velo/main/install.sh | sh -s -- --uninstall
 #
-# VELO_VERSION=0.3.0 picks a version, VELO_PREFIX another folder than ~/.local,
+# VELO_VERSION=0.4.0 picks a version, VELO_PREFIX another folder than ~/.local,
 # and VELO_URL another place to load the files from.
 # To build Velo from its source instead, use scripts/install.sh.
 set -eu

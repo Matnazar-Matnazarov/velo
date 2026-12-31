@@ -4,6 +4,8 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
 - One line in a terminal installs Velo or updates it, on Linux and on Windows:
   see the README. It needs no root, checks what it has loaded, and goes on where
   it stopped when the network breaks off

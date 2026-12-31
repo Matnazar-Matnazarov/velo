@@ -19,7 +19,8 @@ No FFmpeg, no GTK, no Qt.
 
 ## Why Velo
 
-- **Light.** About a quarter of the memory of VLC or mpv for the same film.
+- **Light.** A third of the memory of mpv for the same film, well under half of
+  that of VLC, and the least processor time of the three.
 - **No broken pictures.** After a seek or in a damaged file, Velo waits for the
   next clean picture instead of showing grey and green blocks.
 - **Straight from the graphics card.** On Linux a decoded picture is shown from
@@ -27,15 +28,15 @@ No FFmpeg, no GTK, no Qt.
 - **Everything within reach.** Playback in the middle, volume on the left, tools
   on the right, and the rest under the right mouse button.
 
-The same 1080p H.264 film, playing in a visible window:
+The same H.264 film (1920×834, 30 pictures a second), playing in a visible window:
 
 | | Memory | CPU (of one core) |
 | --- | ---: | ---: |
-| **Velo 0.1.0** | **47 MB** | **8–9 %** |
-| mpv 0.42.0, `--hwdec=auto` | 196 MB | 11–12 % |
-| VLC 3.0.24 | 202 MB | 13 % ¹ |
+| **Velo 0.4.0** | **66–71 MB** | **6–7 %** |
+| mpv 0.42.0, `--hwdec=auto` | 220–222 MB | 12–14 % |
+| VLC 3.0.24 | 168–169 MB | 10–12 % ¹ |
 
-<sub>One computer: Arch Linux, niri (Wayland), Intel UHD Graphics, VA-API. Memory is the proportional set size (PSS), CPU the mean of 10 seconds. ¹ VLC ran in a larger window (1600×1003 instead of 1280×720), so its CPU time is not quite comparable. Other hardware will give other numbers.</sub>
+<sub>One computer: Arch Linux, niri (Wayland), Intel UHD Graphics, VA-API. Memory is the proportional set size (PSS), CPU the mean of 10 seconds, both the range of three runs. ¹ VLC opened a larger window than the others, so its numbers are not quite comparable. Other hardware will give other numbers.</sub>
 
 ## Install
 
@@ -61,7 +62,7 @@ installs it, and changes nothing.
 
 ```sh
 url=https://raw.githubusercontent.com/Matnazar-Matnazarov/velo/main/install.sh
-curl -fsSL $url | VELO_VERSION=0.3.0 sh        # a certain version
+curl -fsSL $url | VELO_VERSION=0.4.0 sh        # a certain version
 curl -fsSL $url | sh -s -- --uninstall         # remove it; the settings stay
 ```
 
