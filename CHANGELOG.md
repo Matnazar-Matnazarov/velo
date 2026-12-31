@@ -6,7 +6,8 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 - Arch Linux: every release is now a repository for pacman, so `pacman -Syu` and
   `yay` install Velo and keep it up to date without the AUR. See the README
-- The recipes for building the Arch package were still those of 0.3.0
+- The recipes for building the Arch package were still those of 0.3.0, and asked
+  for `gcc-libs`, which Arch is about to remove
 
 ## [0.4.0] - 2027-01-01
 

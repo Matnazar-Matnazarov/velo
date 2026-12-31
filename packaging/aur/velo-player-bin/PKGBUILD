@@ -6,7 +6,7 @@ pkgdesc="Fast, light video player in Rust, without FFmpeg (ready-made)"
 arch=(x86_64)
 url="https://github.com/Matnazar-Matnazarov/velo"
 license=(MIT)
-depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libva libxkbcommon vulkan-icd-loader wayland)
+depends=(alsa-lib glibc hicolor-icon-theme libgcc libva libxkbcommon vulkan-icd-loader wayland)
 optdepends=(
   'intel-media-driver: decoding on Intel graphics'
   'libva-mesa-driver: decoding on AMD graphics'
