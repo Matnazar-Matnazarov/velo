@@ -5,8 +5,9 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -18,6 +19,9 @@ use crate::Url;
 const CONNECT: Duration = Duration::from_secs(5);
 /// The longest silence.
 const SILENCE: Duration = Duration::from_secs(12);
+/// Who waits looks this often whether it is still wanted: on Windows closing a
+/// connection does not wake whoever reads from it.
+const LOOK: Duration = Duration::from_millis(250);
 /// Connections kept for the next request.
 const IDLE: usize = 4;
 const REDIRECTS: usize = 8;
@@ -30,29 +34,53 @@ fn failed(why: impl Into<String>) -> io::Error {
 
 /// Ends a request from outside, whatever it is waiting for.
 #[derive(Default)]
-pub struct Line(Mutex<(bool, Option<TcpStream>)>);
+pub struct Line {
+    cut: Arc<AtomicBool>,
+    over: Mutex<Option<TcpStream>>,
+}
 
 impl Line {
     pub fn cut(&self) {
-        let mut l = self.0.lock().unwrap();
-        l.0 = true;
-        if let Some(s) = l.1.take() {
+        let mut over = self.over.lock().unwrap();
+        self.cut.store(true, Ordering::SeqCst);
+        if let Some(s) = over.take() {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
 
     /// The request goes over `to` from now on.
-    fn is_on(&self, to: &TcpStream) -> io::Result<()> {
-        let mut l = self.0.lock().unwrap();
-        if l.0 {
+    fn is_on(&self, to: &mut Connection) -> io::Result<()> {
+        let mut over = self.over.lock().unwrap();
+        if self.cut.load(Ordering::SeqCst) {
             return Err(failed("ended"));
         }
-        l.1 = Some(to.try_clone()?);
+        *over = Some(to.socket().try_clone()?);
+        to.cut = Some(self.cut.clone());
         Ok(())
     }
 
     fn is_off(&self) {
-        self.0.lock().unwrap().1 = None;
+        *self.over.lock().unwrap() = None;
+    }
+}
+
+/// Waits for what `read` waits for, unless it has been `cut` off meanwhile.
+fn patiently<T>(cut: &Option<Arc<AtomicBool>>, mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let began = Instant::now();
+    loop {
+        match read() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // Nothing has come for a moment, which each system says in its own way.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if cut.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(failed("ended"));
+                }
+                if began.elapsed() >= SILENCE {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+            }
+            got => return got,
+        }
     }
 }
 
@@ -69,6 +97,8 @@ struct Connection {
     at: usize,
     /// It has answered a request before, so that it may have been closed since.
     used: bool,
+    /// Whether the request it is used for has been ended.
+    cut: Option<Arc<AtomicBool>>,
 }
 
 impl Connection {
@@ -89,7 +119,7 @@ impl Connection {
 
     fn over(s: TcpStream, to: &Url) -> io::Result<Self> {
         s.set_nodelay(true)?;
-        s.set_read_timeout(Some(SILENCE))?;
+        s.set_read_timeout(Some(LOOK))?;
         s.set_write_timeout(Some(SILENCE))?;
         let io = if to.secure {
             let name = match to.host.parse::<IpAddr>() {
@@ -101,7 +131,7 @@ impl Connection {
         } else {
             Io::Plain(s)
         };
-        Ok(Self { to: to.clone(), io, buf: Vec::new(), at: 0, used: false })
+        Ok(Self { to: to.clone(), io, buf: Vec::new(), at: 0, used: false, cut: None })
     }
 
     fn socket(&self) -> &TcpStream {
@@ -114,23 +144,20 @@ impl Connection {
     fn send(&mut self, b: &[u8]) -> io::Result<()> {
         match &mut self.io {
             Io::Plain(s) => s.write_all(b),
-            Io::Secure(s) => s.write_all(b).and_then(|_| s.flush()),
+            Io::Secure(s) => {
+                while s.conn.is_handshaking() {
+                    patiently(&self.cut, || s.conn.complete_io(&mut s.sock))?;
+                }
+                s.write_all(b).and_then(|_| s.flush())
+            }
         }
     }
 
     fn receive(&mut self, to: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let got = match &mut self.io {
-                Io::Plain(s) => s.read(to),
-                Io::Secure(s) => s.read(to),
-            };
-            match got {
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                // What a socket says at the end of its patience.
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(ErrorKind::TimedOut.into()),
-                got => return got,
-            }
-        }
+        patiently(&self.cut, || match &mut self.io {
+            Io::Plain(s) => s.read(to),
+            Io::Secure(s) => s.read(to),
+        })
     }
 
     /// First what is held, then what comes.
@@ -288,7 +315,7 @@ pub struct Client {
 
 impl Client {
     fn put_back(&self, mut c: Connection) {
-        c.used = true;
+        (c.used, c.cut) = (true, None);
         let mut idle = self.idle.lock().unwrap();
         idle.push(c);
         if idle.len() > IDLE {
@@ -340,12 +367,12 @@ impl Client {
                 Some(c) => c,
                 None => Connection::open(url)?,
             };
-            line.is_on(c.socket())?;
+            line.is_on(&mut c)?;
             let head = c.send(request.as_bytes()).and_then(|_| head(&mut c));
             let (status, headers) = match head {
                 Ok(h) => h,
                 // It was closed while nobody used it.
-                Err(_) if c.used && line.is_on(c.socket()).is_ok() => {
+                Err(_) if c.used && line.is_on(&mut c).is_ok() => {
                     line.is_off();
                     continue;
                 }
