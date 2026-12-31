@@ -26,6 +26,7 @@ ffmpeg $q -i "$d/h264_high.mp4" -f lavfi -i sine=frequency=880:duration=5 -i "$t
   -metadata:s:a:0 language=uzb -metadata:s:a:1 language=eng -metadata:s:a:1 title=Commentary \
   -metadata:s:s:0 language=uzb -metadata:s:s:1 language=eng "$d/tracks.mkv"
 ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a -map 0:s:0 -c:v copy -c:a copy -c:s mov_text -map_chapters -1 "$d/tracks.mp4"
+ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a:0 -c copy "$d/chapters.mp4"
 ffmpeg $q -display_rotation:v:0 -90 -i "$d/h264_high.mp4" -c copy "$d/rotated.mp4"
 ffmpeg $q -i "$d/h264_high.mp4" -vf scale=720:576,setsar=64/45 -c:v libx264 -c:a copy "$d/anamorphic.mp4"
 

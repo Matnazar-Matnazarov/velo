@@ -8,4 +8,6 @@ license.workspace = true
 velo-core.workspace = true
 log.workspace = true
 matroska-demuxer = "0.8"
+# Subtitles in older MKV files are compressed.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 re_mp4 = "0.6"

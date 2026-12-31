@@ -24,6 +24,13 @@ Versions follow [Semantic Versioning](https://semver.org).
   showing its beginning first
 - Keeping the pitch at speeds other than 1x takes a twentieth of the processor
   time it did
+- MKV and WebM files that were cut off, as by a stopped download, play as far
+  as they go; before, they did not open at all. Behind a damaged place playback
+  goes on with the next keyframe instead of ending there
+- Seeking in MKV and WebM lands on the nearest keyframe at once, also in
+  recordings without an index, and those of browsers now have a length
+- Chapters of MP4 and MOV files are shown
+- An MP4 file with a place that cannot be read goes on behind it
 - SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a
   `Subs` folder next to the video are found
 - Subtitles in Windows-1251 and UTF-16 are readable, lines that are on at the

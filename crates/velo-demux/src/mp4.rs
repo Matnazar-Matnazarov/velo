@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
+use velo_core::{Chapter, Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, PcmFormat, Result, StreamInfo, StreamKind};
 use re_mp4::{MoofBox, MoovBox, ReadBox, StsdBoxContent, TrackKind, TrakBox, TrexBox, TrunBox};
 
 use crate::mend::{self, boxes};
-use crate::read_exact_at;
+use crate::{chapters, read_exact_at};
 use crate::samples::{Pieces, Sample, Samples, Table};
 
 struct TrackState {
@@ -32,6 +32,14 @@ pub struct Mp4Demuxer {
     tracks: Vec<TrackState>,
     duration: Option<Micros>,
     video: Option<usize>,
+    /// Chapters as far as the index has them, and where the names of others
+    /// are: those are only read when somebody asks.
+    chapters: Vec<Chapter>,
+    titles: Vec<(Micros, Sample)>,
+    /// A picture could not be read: those up to the next keyframe build on it.
+    lost: bool,
+    /// Samples that could not be read since the last one that could.
+    failed: u32,
 }
 
 fn us(t: i64, timescale: u64) -> Micros {
@@ -508,8 +516,22 @@ impl Mp4Demuxer {
         let movie_timescale = moov.mvhd.timescale as u64;
         // Where the picture starts, which is taken for 0.
         let mut picture = 0;
+        let index_bytes = raw_moov.get(8..).unwrap_or_default();
+        let of_chapters = chapters::tracks(index_bytes);
+        let mut titles = Vec::new();
 
         for trak in &mut moov.traks {
+            if of_chapters.contains(&trak.tkhd.track_id) {
+                let shift = edited(trak, movie_timescale);
+                let table = Table::new(std::mem::take(&mut trak.mdia.minf.stbl), trak.mdia.mdhd.duration);
+                let mut samples = Samples::table(table);
+                // There may be a second one, of pictures.
+                if titles.is_empty() && matches!(&trak.mdia.hdlr.handler_type.value, b"text" | b"sbtl") {
+                    let all = std::iter::from_fn(|| samples.next()).take(chapters::MOST);
+                    titles.extend(all.map(|s| (us(s.dts, trak.mdia.mdhd.timescale as u64) + shift, s)));
+                }
+                continue;
+            }
             let stsd = &trak.mdia.minf.stbl.stsd;
             let content = &stsd.contents;
             let (kind, codec) = match (stsd.kind(), content) {
@@ -540,7 +562,7 @@ impl Mp4Demuxer {
                 _ => None,
             };
             // The parser looks at eight bytes before the contents.
-            let entry = Entry::of(raw_moov.get(8..).unwrap_or_default(), trak.tkhd.track_id).unwrap_or(Entry(&[]));
+            let entry = Entry::of(index_bytes, trak.tkhd.track_id).unwrap_or(Entry(&[]));
             let (extradata, sample_rate, channels) = match content {
                 // Only AAC describes itself there.
                 StsdBoxContent::Mp4a(a) => {
@@ -674,7 +696,8 @@ impl Mp4Demuxer {
             t.shift = Some(t.shift - picture).filter(|s| s.abs() < 3_600_000_000).unwrap_or(0);
         }
 
-        Ok(Self { file, size, streams, tracks, duration, video })
+        titles.iter_mut().for_each(|t| t.0 = (t.0 - picture).max(0));
+        Ok(Self { file, size, streams, tracks, duration, video, chapters: chapters::listed(index_bytes), titles, lost: false, failed: 0 })
     }
 
     fn next_track(&self) -> Option<usize> {
@@ -698,18 +721,59 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {
-        let Some(i) = self.next_track() else { return Ok(None) };
-        let t = &mut self.tracks[i];
-        let Some(s) = t.samples.next() else { return Ok(None) };
-        let data = read_sample(&self.file, self.size, &s)?;
-        Ok(Some(Packet {
-            stream: i,
-            pts: t.time(s.pts()),
-            dts: t.time(s.dts),
-            duration: us(s.duration as i64, t.timescale),
-            keyframe: s.sync,
-            data,
-        }))
+        // A place on the disk that cannot be read takes a few samples with it;
+        // where all fail, the disk is gone.
+        const MOST: u32 = 50;
+        while let Some(i) = self.next_track() {
+            let t = &mut self.tracks[i];
+            let Some(s) = t.samples.next() else { break };
+            let is_video = Some(i) == self.video;
+            if is_video && self.lost && !s.sync {
+                continue;
+            }
+            // The file was cut off; the index goes on.
+            if s.offset.saturating_add(s.size as u64) > self.size {
+                self.lost |= is_video;
+                continue;
+            }
+            let data = match read_sample(&self.file, self.size, &s) {
+                Ok(data) => data,
+                Err(e) if self.failed >= MOST => return Err(e),
+                Err(e) => {
+                    log::warn!("mp4: a sample at {} cannot be read: {e}", s.offset);
+                    self.failed += 1;
+                    self.lost |= is_video;
+                    continue;
+                }
+            };
+            self.failed = 0;
+            self.lost &= !is_video;
+            return Ok(Some(Packet {
+                stream: i,
+                pts: t.time(s.pts()),
+                dts: t.time(s.dts),
+                duration: us(s.duration as i64, t.timescale),
+                keyframe: s.sync,
+                data,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn chapters(&self) -> Vec<Chapter> {
+        // The list has no more than 255; the track is the better one.
+        let read = |(start, s): &(Micros, Sample)| {
+            // A name is a few words; anything longer is something else.
+            let text = Some(s).filter(|s| s.size < 4096).and_then(|s| read_sample(&self.file, self.size, s).ok())?;
+            Some(Chapter { start: *start, title: chapters::title(&text) })
+        };
+        let mut found: Vec<Chapter> = self.titles.iter().filter_map(read).collect();
+        if found.len() < self.chapters.len() {
+            found = self.chapters.clone();
+        }
+        found.sort_by_key(|c| c.start);
+        found.dedup_by_key(|c| c.start);
+        found
     }
 
     fn keyframes(&self) -> Vec<Micros> {
@@ -719,6 +783,7 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn seek(&mut self, to: Micros) -> Result<Micros> {
+        self.lost = false;
         // Land on the last video sync sample at or before the target; every
         // other track resumes at the same decode time.
         let start = match self.video {
@@ -809,6 +874,19 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let error = opened.err().unwrap().to_string();
         assert!(error.contains("impossible size"), "{error}");
+    }
+
+    /// What is there of a file that was cut off plays to its end.
+    #[test]
+    fn a_file_that_was_cut_off_plays() {
+        let Ok(file) = File::open("/var/tmp/velo-fixtures/chapters.mp4") else {
+            return eprintln!("skip chapters.mp4: fixture missing");
+        };
+        let mut d = Mp4Demuxer::open(file).unwrap();
+        d.size = d.size * 6 / 10;
+        let video = d.video.unwrap();
+        let n = std::iter::from_fn(|| d.read_packet().unwrap()).filter(|p| p.stream == video).count();
+        assert!((60..120).contains(&n), "{n} pictures");
     }
 
     /// The tables give the samples that `re_mp4` writes out in full.
