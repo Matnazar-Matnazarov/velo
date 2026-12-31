@@ -84,13 +84,34 @@ There is also a `.tar.gz` for everything else with glibc 2.36 or newer. It needs
 
 ### Package for Arch Linux
 
+Every release is also a repository for pacman. Add it once, and `pacman -Syu`
+or `yay` updates Velo together with everything else:
+
 ```sh
-git clone --depth 1 https://github.com/Matnazar-Matnazarov/velo
-cd velo/packaging/aur/velo-player-bin   # ready-made; velo-player builds it on your computer
-makepkg -si
+sudo tee -a /etc/pacman.conf <<'END'
+
+[velo]
+SigLevel = Optional TrustAll
+Server = https://github.com/Matnazar-Matnazarov/velo/releases/latest/download
+END
+sudo pacman -Syu velo-player-bin
 ```
 
-It is not in the AUR yet, so `yay` does not find it.
+The package is not signed. `TrustAll` means that you trust what this project
+publishes on GitHub, as you do with the line at the top, and it holds for this
+repository alone.
+
+<details>
+<summary>Building it on your computer</summary>
+
+```sh
+git clone --depth 1 https://github.com/Matnazar-Matnazarov/velo
+cd velo/packaging/aur/velo-player
+makepkg -si
+```
+</details>
+
+It is not in the AUR: new accounts cannot be registered there for now.
 
 ### Windows by hand
 

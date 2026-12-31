@@ -62,9 +62,35 @@ jobs:
           name: windows
           path: dist/*
 
+  # The package for Arch Linux, and the lists that make a release a repository
+  # for pacman.
+  arch:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: linux
+      - name: Package and lists
+        run: |
+          mkdir dist
+          mv linux/*.tar.gz dist
+          useradd -m builder
+          chown -R builder .
+          runuser -u builder -- ./scripts/package-arch.sh
+          rm dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch
+          path: dist/*
+
   # The packages have to install on clean systems, with all they need.
   install:
-    needs: linux
+    needs: [linux, arch]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -77,12 +103,21 @@ jobs:
         with:
           name: linux
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch
+          path: repository
       - name: Install and start it
         run: |
           case ${{ matrix.system }} in
             debian*|ubuntu*) apt-get update && apt-get install -y --no-install-recommends ./dist/*.deb ;;
             fedora*) dnf install -y ./dist/*.rpm ;;
-            arch*) pacman -Syu --noconfirm libva alsa-lib && tar xf dist/*.tar.gz --strip-components=1 -C /usr ;;
+            arch*)
+              # Where pacman's own user can read it.
+              cp -r repository /srv/velo
+              printf '\n[velo]\nSigLevel = Optional TrustAll\nServer = file:///srv/velo\n' >> /etc/pacman.conf
+              pacman -Syu --noconfirm velo-player-bin
+              ;;
           esac
           velo --version
           test -f /usr/share/applications/velo.desktop
@@ -99,7 +134,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, install]
+    needs: [linux, arch, windows, install]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
