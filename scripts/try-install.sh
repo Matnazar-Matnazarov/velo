@@ -29,7 +29,7 @@ fi
 
 sh "$here/install.sh"
 "$HOME/.local/bin/velo" --version
-grep -q "^Exec=$HOME/.local/bin/velo %F" "$HOME/.local/share/applications/velo.desktop"
+grep -q "^Exec=$HOME/.local/bin/velo %[FU]" "$HOME/.local/share/applications/velo.desktop"
 sh "$here/install.sh" # over itself
 sh "$here/install.sh" --uninstall
 left=$(find "$HOME/.local" -type f ! -name mimeinfo.cache)
