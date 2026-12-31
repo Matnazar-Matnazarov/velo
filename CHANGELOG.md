@@ -13,6 +13,17 @@ Versions follow [Semantic Versioning](https://semver.org).
   dark in the shadows and too bright in the lights
 - AV1 on the CPU decodes up to half as fast again: its threads no longer wait
   for each other after every picture
+- Picture and sound stay together however long a video plays. Where the sound
+  card did not take the rate of the file, they drifted apart by about two
+  seconds an hour; that sound is also clearer now
+- A pause in the sound of a file is silence, not a jump of the picture, and
+  sound that starts later than the picture is waited for
+- On a computer too slow for a video the sound no longer breaks up: pictures are
+  left out instead, and the rest stay on time
+- A video that was watched before starts right where it was left, without
+  showing its beginning first
+- Keeping the pitch at speeds other than 1x takes a twentieth of the processor
+  time it did
 - Plays MP4 and MKV files whose header lacks the parameter sets of H.264 or
   HEVC, as when a stream was saved as it came: they are taken from the
   pictures. Before, such a file "failed to fill whole buffer". `avc3` tracks

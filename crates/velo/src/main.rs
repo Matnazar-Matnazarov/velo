@@ -36,7 +36,7 @@ fn bench(path: PathBuf, mode: velo_video::Mode, seconds: f64) {
     // Measures decoding as the player does it: GPU frames stay on the GPU.
     let zero_copy = std::env::var_os("VELO_NO_ZERO_COPY").is_none();
     velo_core::ZERO_COPY.store(zero_copy, std::sync::atomic::Ordering::Relaxed);
-    let p = match Pipeline::start(path, mode, |_| None, || {}) {
+    let p = match Pipeline::start(path, mode, 0, |_| None, || {}) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("velo: {e}");

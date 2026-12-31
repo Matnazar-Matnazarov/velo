@@ -59,21 +59,27 @@ impl Stretch {
         self.tail = None;
     }
 
+    /// Input frames whose sound has not come out yet.
+    pub fn held(&self) -> f64 {
+        self.frames() as f64 - self.pos
+    }
+
     fn frames(&self) -> usize {
         self.input.len() / self.channels
     }
 
-    /// Mono, decimated correlation of `tail` against input at frame `at`.
-    fn score(&self, tail: &[f32], at: usize) -> f32 {
+    /// The frame from `lo` to `hi` where the input is most like `tail`: looked
+    /// for in steps first, then around the best of them.
+    fn best_match(&self, tail: &[f32], lo: usize, hi: usize) -> usize {
         let ch = self.channels;
-        let (mut dot, mut energy) = (0.0f32, 1e-9f32);
-        for i in (0..self.overlap).step_by(DECIMATE) {
-            let a: f32 = tail[i * ch..i * ch + ch].iter().sum();
-            let b: f32 = self.input[(at + i) * ch..(at + i) * ch + ch].iter().sum();
-            dot += a * b;
-            energy += b * b;
-        }
-        dot / energy.sqrt()
+        let mono = |x: &[f32]| -> Vec<f32> { x.chunks_exact(ch).map(|f| f.iter().sum()).collect() };
+        let tail: Vec<f32> = mono(tail).into_iter().step_by(DECIMATE).collect();
+        let input = mono(&self.input[lo * ch..(hi + self.overlap) * ch]);
+        let best = |places: &mut dyn Iterator<Item = usize>| {
+            places.map(|at| (score(&tail, &input[at..]), at)).max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |b| b.1)
+        };
+        let near = best(&mut (0..=hi - lo).step_by(DECIMATE));
+        lo + best(&mut (near.saturating_sub(DECIMATE - 1)..=(near + DECIMATE - 1).min(hi - lo)))
     }
 
     /// Feeds interleaved samples and returns what can be produced so far.
@@ -97,9 +103,7 @@ impl Stretch {
                 }
                 Some(tail) => {
                     let lo = nominal.saturating_sub(s);
-                    let best = (lo..=nominal + s)
-                        .max_by(|&a, &b| self.score(tail, a).total_cmp(&self.score(tail, b)))
-                        .unwrap_or(nominal);
+                    let best = self.best_match(tail, lo, nominal + s);
                     for i in 0..l {
                         let w = self.window[i];
                         for c in 0..ch {
@@ -120,6 +124,16 @@ impl Stretch {
         }
         out
     }
+}
+
+/// How alike the decimated `tail` and `input` are, whatever their loudness.
+fn score(tail: &[f32], input: &[f32]) -> f32 {
+    let (mut dot, mut energy) = (0.0f32, 1e-9f32);
+    for (a, b) in tail.iter().zip(input.iter().step_by(DECIMATE)) {
+        dot += a * b;
+        energy += b * b;
+    }
+    dot / energy.sqrt()
 }
 
 #[cfg(test)]
@@ -151,6 +165,20 @@ mod tests {
             assert!((0.95..1.02).contains(&ratio), "speed {speed}: length ratio {ratio}");
             let p = pitch(&out, 48000);
             assert!((p - 440.0).abs() < 8.0, "speed {speed}: pitch {p}");
+        }
+    }
+
+    /// Segments are joined where the waves fit: no dips or bumps in a tone.
+    #[test]
+    fn joins_are_smooth() {
+        for (speed, freq) in [(1.5, 110.0), (2.0, 700.0), (0.75, 1900.0)] {
+            let mut s = Stretch::new(48000, 1);
+            s.set_speed(speed);
+            let out = s.process(&tone(freq, 48000, 1.0));
+            for (i, w) in out[720..].as_chunks::<720>().0.iter().enumerate() {
+                let rms = (w.iter().map(|x| x * x).sum::<f32>() / 720.0).sqrt();
+                assert!((rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.06, "{freq} Hz at {speed}: {rms} in part {i}");
+            }
         }
     }
 

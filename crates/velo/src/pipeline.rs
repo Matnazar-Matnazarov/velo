@@ -5,14 +5,19 @@
 //! a bounded audio buffer), so it uses no CPU while paused. Every seek bumps
 //! a generation number; frames from an older generation are discarded by the
 //! receiver.
+//!
+//! When the computer is too slow for a file, sound goes first, because gaps in
+//! it hurt most, and pictures are left out until the rest is on time again.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use velo_audio::{AudioDecoder, AudioSink};
-use velo_core::{Chapter, Micros, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
+use velo_core::{Chapter, Codec, Demuxer, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame};
 use velo_video::Mode;
 
 use crate::subs::{self, Cue};
@@ -26,6 +31,14 @@ const BACKLOG: Micros = 2_000_000;
 /// Decode errors in a row, with no picture between them, before the decoder is
 /// given up on. One damaged spot in a file costs one.
 const GIVE_UP_AFTER: u32 = 3;
+/// Pictures this late are not decoded if no other needs them.
+const LATE: Micros = 100_000;
+/// Pictures this late are given up, along with all up to the next keyframe if
+/// that is due as well.
+const LOST: Micros = 300_000;
+/// A pause in the sound is taken for real if the pictures go on at least up to
+/// this long before its end. Otherwise its end has a wrong time.
+const PLAUSIBLE: Micros = 10_000_000;
 
 type OpenDecoder = fn(&StreamInfo, Mode) -> velo_core::Result<Box<dyn VideoDecoder>>;
 
@@ -68,6 +81,10 @@ pub struct Pipeline {
     pub cues: Receiver<(usize, Cue)>,
     thread: Option<JoinHandle<()>>,
     sink: Option<AudioSink>,
+    /// Told by the clock where playback is.
+    pub playhead: Arc<Playhead>,
+    /// Where decoding started.
+    pub from: Micros,
     pub info: MediaInfo,
 }
 
@@ -78,22 +95,24 @@ struct Audio {
 }
 
 impl Pipeline {
-    /// Opens the file and starts decoding. `open_audio` is given the audio
+    /// Opens the file and starts decoding at `from`. `open_audio` is given the audio
     /// sample rate and returns where to send sound (or `None` to play mute).
     /// `wake` is called after every output so the UI thread can sleep until
     /// there is something to show.
     pub fn start(
         path: PathBuf,
         mode: Mode,
+        from: Micros,
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        Self::start_with(path, mode, velo_video::open, open_audio, wake)
+        Self::start_with(path, mode, from, velo_video::open, open_audio, wake)
     }
 
     fn start_with(
         path: PathBuf,
         mode: Mode,
+        from: Micros,
         open: OpenDecoder,
         open_audio: impl FnOnce(&StreamInfo) -> Option<AudioSink>,
         wake: impl Fn() + Send + 'static,
@@ -146,18 +165,26 @@ impl Pipeline {
         let keyframes = demux.keyframes();
         let chapters = demux.chapters();
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-        let (cue_tx, cue_rx) = mpsc::channel();
-        let (out_tx, out_rx) = mpsc::sync_channel::<Output>(AHEAD);
+        // The file may have changed since it was left there.
+        let from = duration.map_or(from, |d| from.min(d - 1)).max(0);
+        if from > 0
+            && let Err(e) = demux.seek(from)
+        {
+            log::warn!("seek failed: {e}");
+        }
+
+        let (cmd_tx, commands) = mpsc::channel::<Command>();
+        let (cues, cue_rx) = mpsc::channel();
+        let (out, out_rx) = mpsc::sync_channel::<Output>(AHEAD);
+        let playhead = Arc::new(Playhead::default());
         // GPU decoders are bound to the thread that creates them, so the
         // decoder is opened in the decode thread and reports back.
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<&'static str, String>>(1);
-        let video_for_thread = video.clone();
+        let (stream, head) = (video.clone(), playhead.clone());
         let thread = std::thread::Builder::new()
             .name("velo-decode".into())
             .spawn(move || {
-                let video = video_for_thread;
-                let mut decoder = match open(&video, mode) {
+                let decoder = match open(&stream, mode) {
                     Ok(d) => {
                         let _ = ready_tx.send(Ok(d.name()));
                         d
@@ -167,259 +194,39 @@ impl Pipeline {
                         return;
                     }
                 };
-                let mut generation = 0u64;
-                let mut ended = false;
-                // Demuxing reached the end of the file.
-                let mut eof = false;
-                // Compressed video waiting for room in the frame queue, and
-                // decoded pictures waiting to be handed over.
-                let mut packets: std::collections::VecDeque<velo_core::Packet> = Default::default();
-                let mut decoded: std::collections::VecDeque<VideoFrame> = Default::default();
-                // Decoded sound waiting for room in the device buffer: pushing
-                // never blocks, so pictures keep being decoded meanwhile.
-                let mut sound: Option<(Vec<f32>, usize, u32, Micros)> = None;
-                let mut seek_at: Option<std::time::Instant> = None;
-                // Media time the user asked for; earlier audio is cut so sound
-                // starts exactly where the picture does.
-                // What encoders need for a start comes before 0.
-                let mut audio_from: Micros = 0;
-                let mut skip_until: Micros = Micros::MIN;
-                // Decode errors since the last picture, the latest one, and
-                // whether this file has produced any picture at all.
-                let mut failures = 0u32;
-                let mut last_error = String::new();
-                let mut pictured = false;
-                // Where playback is, to resume there with another decoder.
-                let mut position: Micros = 0;
-                let mut mode = mode;
-                let send = |tx: &SyncSender<Output>, o: Output| {
-                    let ok = tx.send(o).is_ok();
-                    wake();
-                    ok
-                };
-                let mut run = || 'run: loop {
-                    // Commands first, so a seek never waits behind decoding.
-                    loop {
-                        let cmd = if ended {
-                            // Nothing to decode: sleep until told otherwise.
-                            match cmd_rx.recv_timeout(Duration::from_secs(3600)) {
-                                Ok(c) => c,
-                                Err(RecvTimeoutError::Timeout) => continue,
-                                Err(RecvTimeoutError::Disconnected) => break 'run,
-                            }
-                        } else {
-                            match cmd_rx.try_recv() {
-                                Ok(c) => c,
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => break 'run,
-                            }
-                        };
-                        match cmd {
-                            Command::Stop => break 'run,
-                            Command::Audio(stream, new) => {
-                                if let Some(a) = &mut audio {
-                                    a.stream = stream;
-                                    a.decoder = *new;
-                                    a.sink.clear();
-                                }
-                                sound = None;
-                            }
-                            Command::Seek(to) => {
-                                generation += 1;
-                                decoder.reset();
-                                if let Some(a) = &mut audio {
-                                    a.decoder.reset();
-                                    a.sink.clear();
-                                }
-                                audio_from = to;
-                                position = to;
-                                failures = 0;
-                                skip_until = to - 100_000;
-                                ended = false;
-                                eof = false;
-                                packets.clear();
-                                decoded.clear();
-                                sound = None;
-                                seek_at = Some(std::time::Instant::now());
-                                if let Err(e) = demux.seek(to) {
-                                    log::warn!("seek failed: {e}");
-                                }
-                            }
-                        }
-                    }
-
-                    // Hand finished pictures over without blocking: while the
-                    // frame queue is full, demuxing (and so sound) carries on.
-                    while let Some(frame) = decoded.pop_front() {
-                        position = position.max(frame.pts);
-                        match out_tx.try_send(Output::Frame { generation, frame }) {
-                            Ok(()) => {
-                                if let Some(t) = seek_at.take() {
-                                    log::debug!("decode: first frame after seek sent in {} ms", t.elapsed().as_millis());
-                                }
-                                wake()
-                            }
-                            Err(mpsc::TrySendError::Full(Output::Frame { frame, .. })) => {
-                                decoded.push_front(frame);
-                                break;
-                            }
-                            Err(_) => break 'run,
-                        }
-                    }
-                    let queue_full = !decoded.is_empty();
-                    if !queue_full && let Some(p) = packets.pop_front() {
-                        if let Err(e) = decoder.send(&p) {
-                            // The decoder has reset itself and waits for the next keyframe.
-                            log::warn!("{e}");
-                            failures += 1;
-                            last_error = e.to_string();
-                        }
-                        let before = decoded.len();
-                        decoded.extend(std::iter::from_fn(|| decoder.receive()));
-                        if decoded.len() > before {
-                            failures = 0;
-                            pictured = true;
-                        }
-                        // The GPU cannot decode this stream after all: the CPU
-                        // takes over from the same place.
-                        if failures >= GIVE_UP_AFTER && mode == Mode::Auto {
-                            mode = Mode::Cpu;
-                            failures = 0;
-                            match open(&video, mode) {
-                                Ok(d) => {
-                                    log::warn!("switching to {}", d.name());
-                                    decoder = d;
-                                    if !send(&out_tx, Output::Decoder(decoder.name())) {
-                                        break 'run;
-                                    }
-                                    if let Some(a) = &mut audio {
-                                        a.decoder.reset();
-                                        a.sink.clear();
-                                    }
-                                    audio_from = position;
-                                    skip_until = position - 100_000;
-                                    packets.clear();
-                                    decoded.clear();
-                                    sound = None;
-                                    eof = false;
-                                    if let Err(e) = demux.seek(position) {
-                                        log::warn!("seek failed: {e}");
-                                    }
-                                }
-                                Err(e) => log::warn!("{e}"),
-                            }
-                        }
-                        continue;
-                    }
-                    let backlog = match (packets.front(), packets.back()) {
-                        (Some(f), Some(l)) => l.pts - f.pts >= BACKLOG || packets.len() >= 1024,
-                        _ => false,
-                    };
-                    if eof || backlog {
-                        if queue_full {
-                            // Nothing else to do: wait for room (or a seek, which drains the queue).
-                            let frame = decoded.pop_front().expect("queue_full");
-                            if !send(&out_tx, Output::Frame { generation, frame }) {
-                                break 'run;
-                            }
-                            continue;
-                        }
-                        if eof && packets.is_empty() {
-                            // The last sound may wait here for room; a seek or
-                            // stop interrupts it.
-                            if let Some((samples, ch, rate, pts)) = sound.take()
-                                && let Some(a) = &audio
-                            {
-                                let _ = a.sink.push(&samples, ch, rate, pts);
-                                continue;
-                            }
-                            decoder.drain();
-                            let before = decoded.len();
-                            decoded.extend(std::iter::from_fn(|| decoder.receive()));
-                            pictured |= decoded.len() > before;
-                            if decoded.is_empty() {
-                                ended = true;
-                                pictured |= failures == 0 && position > 0;
-                                if !pictured && !last_error.is_empty() {
-                                    let e = std::mem::take(&mut last_error);
-                                    if !send(&out_tx, Output::Error(e)) {
-                                        break 'run;
-                                    }
-                                }
-                                if !send(&out_tx, Output::End { generation }) {
-                                    break 'run;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    if let Some((samples, ch, rate, pts)) = sound.take() {
-                        let a = audio.as_ref().expect("sound implies audio");
-                        if a.sink.room_frames() >= a.sink.frames_needed(samples.len() / ch.max(1), rate) {
-                            let _ = a.sink.push(&samples, ch, rate, pts);
-                        } else {
-                            sound = Some((samples, ch, rate, pts));
-                            if queue_full {
-                                // Both outputs are full: sleep in the frame queue (no CPU
-                                // while paused) until the picture side takes a frame.
-                                let frame = decoded.pop_front().expect("queue_full");
-                                if !send(&out_tx, Output::Frame { generation, frame }) {
-                                    break 'run;
-                                }
-                            } else if packets.is_empty() {
-                                // Waiting for the device to take some sound.
-                                std::thread::sleep(Duration::from_millis(5));
-                            }
-                            continue;
-                        }
-                    }
-                    if eof {
-                        continue;
-                    }
-
-                    match demux.read_packet() {
-                        Ok(Some(p)) if p.stream == video.index => {
-                            // Pictures before a seek target are decoded only to
-                            // rebuild references; ones nothing refers to are skipped.
-                            if p.pts < skip_until && decoder.disposable(&p) {
-                                continue;
-                            }
-                            packets.push_back(p);
-                        }
-                        Ok(Some(p)) => {
-                            if let Some(a) = audio.as_mut().filter(|a| a.stream == p.stream)
-                                && let Some((samples, pts, ch, rate)) = a.decoder.decode(&p)
-                            {
-                                let (samples, pts) = trim_before(samples, pts, ch, rate, audio_from);
-                                if !samples.is_empty() {
-                                    sound = Some((samples.to_vec(), ch, rate, pts));
-                                }
-                            } else if let Some(&(_, codec)) = text_codecs.iter().find(|(i, _)| *i == p.stream)
-                                && let Some(cue) = subs::cue_from_packet(codec, &p)
-                            {
-                                let _ = cue_tx.send((p.stream, cue));
-                            }
-                        }
-                        Ok(None) => eof = true,
-                        Err(e) => {
-                            send(&out_tx, Output::Error(e.to_string()));
-                            eof = true;
-                        }
-                    }
+                let mut worker = Worker {
+                    demux,
+                    video: stream,
+                    open,
+                    mode,
+                    decoder,
+                    audio,
+                    text_codecs,
+                    playhead: head,
+                    commands,
+                    out,
+                    cues,
+                    wake,
+                    generation: 0,
+                    place: Place::at(from),
+                    failures: 0,
+                    last_error: String::new(),
+                    pictured: false,
                 };
                 // A bug or a damaged file must not leave a frozen picture with no
                 // explanation: report the crash and end.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut run)).is_err() {
-                    let _ = out_tx.send(Output::Error("the decoder crashed on this file".into()));
-                    let _ = out_tx.send(Output::End { generation });
-                    wake();
+                let run = std::panic::AssertUnwindSafe(|| while worker.step().is_ok() {});
+                if std::panic::catch_unwind(run).is_err() {
+                    let _ = worker.out.send(Output::Error("the decoder crashed on this file".into()));
+                    let _ = worker.out.send(Output::End { generation: worker.generation });
+                    (worker.wake)();
                 }
             })
             .map_err(|e| e.to_string())?;
         let decoder = ready_rx.recv().map_err(|_| "decode thread died".to_string())??;
         let info = MediaInfo { video, audio: audio_info, no_sound, audio_tracks, subtitle_tracks, chapters, duration, decoder, keyframes };
 
-        Ok(Self { cmd: cmd_tx, frames: out_rx, cues: cue_rx, thread: Some(thread), sink, info })
+        Ok(Self { cmd: cmd_tx, frames: out_rx, cues: cue_rx, thread: Some(thread), sink, playhead, from, info })
     }
 
     /// Switches the sound to `stream` (an `index` from `audio_tracks`). The
@@ -435,6 +242,8 @@ impl Pipeline {
     }
 
     pub fn seek(&self, to: Micros) {
+        // Nothing the decode thread does from now on is late.
+        self.playhead.forget();
         let _ = self.cmd.send(Command::Seek(to.max(0)));
         // Unblock a decode thread waiting for room in the audio buffer.
         if let Some(s) = &self.sink {
@@ -443,14 +252,346 @@ impl Pipeline {
     }
 }
 
-/// Drops the samples of a packet that come before `from`.
-fn trim_before(samples: &[f32], pts: Micros, channels: usize, rate: u32, from: Micros) -> (&[f32], Micros) {
-    if pts >= from || rate == 0 {
-        return (samples, pts);
+/// The player is gone or wants the thread to end.
+struct Stopped;
+
+type Step = Result<(), Stopped>;
+
+/// Decoded sound waiting for room in the device buffer: pushing never blocks,
+/// so pictures keep being decoded meanwhile. The samples are in the decoder.
+struct Sound {
+    /// Samples at the start that are not to be heard.
+    skip: usize,
+    channels: usize,
+    rate: u32,
+    pts: Micros,
+}
+
+/// What is only of use until the next seek.
+struct Place {
+    /// Media time asked for. Earlier audio is cut, so sound starts exactly
+    /// where the picture does.
+    from: Micros,
+    /// Pictures before this are only decoded for others that need them. What
+    /// encoders need for a start comes before 0, so there is no such time there.
+    skip_until: Micros,
+    /// Everything is read, and everything is handed over.
+    eof: bool,
+    ended: bool,
+    /// Compressed video waiting for room in the frame queue, and decoded
+    /// pictures waiting to be handed over.
+    packets: VecDeque<Packet>,
+    decoded: VecDeque<VideoFrame>,
+    sound: Option<Sound>,
+    /// Where playback is, to resume there with another decoder.
+    position: Micros,
+    /// The latest time of a picture read so far.
+    newest: Micros,
+    /// When it started, until the first picture is out.
+    since: Option<Instant>,
+}
+
+impl Place {
+    fn at(from: Micros) -> Self {
+        Self {
+            from,
+            skip_until: if from > 0 { from - 100_000 } else { Micros::MIN },
+            eof: false,
+            ended: false,
+            packets: VecDeque::new(),
+            decoded: VecDeque::new(),
+            sound: None,
+            position: from,
+            newest: from,
+            since: Some(Instant::now()),
+        }
     }
-    let skip_frames = ((from - pts) as i128 * rate as i128 / 1_000_000) as usize;
-    let skip = (skip_frames * channels).min(samples.len());
-    (&samples[skip..], from)
+}
+
+/// All the decode thread has.
+struct Worker<W: Fn()> {
+    demux: Box<dyn Demuxer>,
+    video: StreamInfo,
+    open: OpenDecoder,
+    mode: Mode,
+    decoder: Box<dyn VideoDecoder>,
+    audio: Option<Audio>,
+    text_codecs: Vec<(usize, Codec)>,
+    playhead: Arc<Playhead>,
+    commands: Receiver<Command>,
+    out: SyncSender<Output>,
+    cues: mpsc::Sender<(usize, Cue)>,
+    wake: W,
+    generation: u64,
+    place: Place,
+    /// Decode errors since the last picture, the latest one, and whether this
+    /// file has produced any picture at all.
+    failures: u32,
+    last_error: String,
+    pictured: bool,
+}
+
+impl<W: Fn()> Worker<W> {
+    /// Does the most urgent thing there is, or sleeps until there is one.
+    fn step(&mut self) -> Step {
+        // Commands first, so a seek never waits behind decoding.
+        self.obey()?;
+        self.hand_over()?;
+        let sound_waits = !self.push_sound();
+        // Pictures cannot be taken now. Reading goes on, for the sound.
+        let full = !self.place.decoded.is_empty();
+        let may_read = !sound_waits && !self.place.eof && !self.read_enough();
+        if !full && !self.place.packets.is_empty() && !(may_read && self.needs_sound()) {
+            return self.decode();
+        }
+        if may_read {
+            return self.read();
+        }
+        if full {
+            // Nothing else to do: wait for room (or a seek, which drains the queue).
+            let frame = self.place.decoded.pop_front().expect("full");
+            return self.send(Output::Frame { generation: self.generation, frame });
+        }
+        if sound_waits {
+            let a = self.audio.as_ref().expect("sound implies audio");
+            // A seek or a stop ends this at once.
+            a.sink.wait_for_room(Duration::from_millis(500));
+            return Ok(());
+        }
+        self.finish()
+    }
+
+    fn send(&self, o: Output) -> Step {
+        let sent = self.out.send(o);
+        (self.wake)();
+        sent.map_err(|_| Stopped)
+    }
+
+    /// Does what the player has asked for in the meantime.
+    fn obey(&mut self) -> Step {
+        loop {
+            let command = if self.place.ended {
+                // Nothing to decode: sleep until told otherwise.
+                match self.commands.recv_timeout(Duration::from_secs(3600)) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Err(Stopped),
+                }
+            } else {
+                match self.commands.try_recv() {
+                    Ok(c) => c,
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => return Err(Stopped),
+                }
+            };
+            match command {
+                Command::Stop => return Err(Stopped),
+                Command::Audio(stream, new) => {
+                    if let Some(a) = &mut self.audio {
+                        a.stream = stream;
+                        a.decoder = *new;
+                        a.sink.clear();
+                    }
+                    self.place.sound = None;
+                }
+                Command::Seek(to) => {
+                    self.generation += 1;
+                    self.failures = 0;
+                    self.decoder.reset();
+                    self.go_to(to);
+                }
+            }
+        }
+    }
+
+    /// Goes on from `to`; the decoder is ready for that already.
+    fn go_to(&mut self, to: Micros) {
+        if let Some(a) = &mut self.audio {
+            a.decoder.reset();
+            a.sink.clear();
+        }
+        self.place = Place::at(to);
+        if let Err(e) = self.demux.seek(to) {
+            log::warn!("seek failed: {e}");
+        }
+    }
+
+    /// Hands finished pictures over as far as there is room, without waiting.
+    fn hand_over(&mut self) -> Step {
+        while let Some(frame) = self.place.decoded.pop_front() {
+            self.place.position = self.place.position.max(frame.pts);
+            match self.out.try_send(Output::Frame { generation: self.generation, frame }) {
+                Ok(()) => {
+                    if let Some(t) = self.place.since.take() {
+                        log::debug!("decode: first frame sent after {} ms", t.elapsed().as_millis());
+                    }
+                    (self.wake)();
+                }
+                Err(TrySendError::Full(Output::Frame { frame, .. })) => {
+                    self.place.decoded.push_front(frame);
+                    break;
+                }
+                Err(_) => return Err(Stopped),
+            }
+        }
+        Ok(())
+    }
+
+    /// Enough compressed video is waiting, counted from what is played now if
+    /// decoding is behind that.
+    fn read_enough(&self) -> bool {
+        let Some(first) = self.place.packets.front() else { return false };
+        let from = first.pts + self.playhead.past(first.pts);
+        // Some files have the sound of a moment long after its pictures.
+        let most = if self.needs_sound() { 5 * BACKLOG } else { BACKLOG };
+        self.place.newest - from >= most || self.place.packets.len() >= 1024
+    }
+
+    /// The device is about to run out of sound: that comes before pictures,
+    /// once there is one to look at.
+    fn needs_sound(&self) -> bool {
+        self.place.since.is_none() && self.audio.as_ref().is_some_and(|a| a.sink.runs_low())
+    }
+
+    /// Passes on the sound that waits, if there is any and the device has room
+    /// for it. `false` if it still waits.
+    fn push_sound(&mut self) -> bool {
+        let (Some(s), Some(a)) = (&self.place.sound, &self.audio) else { return true };
+        // Where silence would start from if the device has none left.
+        let now = match self.playhead.now() {
+            Some((pos, true)) => pos + a.sink.delay(),
+            Some((pos, false)) => pos,
+            None => self.place.from,
+        };
+        let believed = s.pts <= self.place.newest + PLAUSIBLE;
+        if believed && !a.sink.bridge(s.pts, now.max(self.place.from)) {
+            return false;
+        }
+        let samples = &a.decoder.samples()[s.skip..];
+        if !a.sink.takes(samples.len() / s.channels.max(1), s.rate) {
+            return false;
+        }
+        let _ = a.sink.push(samples, s.channels, s.rate, s.pts);
+        self.place.sound = None;
+        true
+    }
+
+    /// Decodes the next packet of the picture, unless it is too late for it.
+    fn decode(&mut self) -> Step {
+        let Some(p) = self.place.packets.pop_front() else { return Ok(()) };
+        let late = self.playhead.past(p.pts);
+        if late > LOST
+            && let Some(i) = self.place.packets.iter().rposition(|p| p.keyframe && self.playhead.past(p.pts) > 0)
+        {
+            log::debug!("{} ms behind: going on at the next keyframe", late / 1000);
+            self.place.packets.drain(..i);
+            self.decoder.reset();
+            return Ok(());
+        }
+        if late > LATE && self.decoder.disposable(&p) {
+            return Ok(());
+        }
+        if let Err(e) = self.decoder.send(&p) {
+            // The decoder has reset itself and waits for the next keyframe.
+            log::warn!("{e}");
+            self.failures += 1;
+            self.last_error = e.to_string();
+        }
+        if self.collect() {
+            self.failures = 0;
+        }
+        if self.failures >= GIVE_UP_AFTER && self.mode == Mode::Auto {
+            return self.change_decoder();
+        }
+        Ok(())
+    }
+
+    /// Takes what the decoder has finished; `false` if that is nothing.
+    fn collect(&mut self) -> bool {
+        let before = self.place.decoded.len();
+        self.place.decoded.extend(std::iter::from_fn(|| self.decoder.receive()));
+        let new = self.place.decoded.len() > before;
+        self.pictured |= new;
+        new
+    }
+
+    /// The GPU cannot decode this stream after all: the CPU takes over from the
+    /// same place.
+    fn change_decoder(&mut self) -> Step {
+        self.mode = Mode::Cpu;
+        self.failures = 0;
+        match (self.open)(&self.video, self.mode) {
+            Ok(d) => {
+                log::warn!("switching to {}", d.name());
+                self.decoder = d;
+                self.send(Output::Decoder(self.decoder.name()))?;
+                self.go_to(self.place.position);
+            }
+            Err(e) => log::warn!("{e}"),
+        }
+        Ok(())
+    }
+
+    /// Reads the next packet of the file.
+    fn read(&mut self) -> Step {
+        let p = match self.demux.read_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                self.place.eof = true;
+                return Ok(());
+            }
+            Err(e) => {
+                self.place.eof = true;
+                return self.send(Output::Error(e.to_string()));
+            }
+        };
+        if p.stream == self.video.index {
+            self.place.newest = self.place.newest.max(p.pts);
+            // Pictures before a seek target are decoded only to rebuild
+            // references; ones nothing refers to are skipped.
+            if p.pts >= self.place.skip_until || !self.decoder.disposable(&p) {
+                self.place.packets.push_back(p);
+            }
+        } else if let Some(a) = self.audio.as_mut().filter(|a| a.stream == p.stream) {
+            if let Some((samples, pts, channels, rate)) = a.decoder.decode(&p) {
+                let (skip, pts) = trim_before(samples.len(), pts, channels, rate, self.place.from);
+                if skip < samples.len() {
+                    self.place.sound = Some(Sound { skip, channels, rate, pts });
+                }
+            }
+        } else if let Some(&(_, codec)) = self.text_codecs.iter().find(|(i, _)| *i == p.stream)
+            && let Some(cue) = subs::cue_from_packet(codec, &p)
+        {
+            let _ = self.cues.send((p.stream, cue));
+        }
+        Ok(())
+    }
+
+    /// Everything is read and decoded: gets the last pictures out of the
+    /// decoder, then says that this was the end.
+    fn finish(&mut self) -> Step {
+        self.decoder.drain();
+        if self.collect() {
+            return Ok(());
+        }
+        self.place.ended = true;
+        self.pictured |= self.failures == 0 && self.place.position > 0;
+        if !self.pictured && !self.last_error.is_empty() {
+            let e = std::mem::take(&mut self.last_error);
+            self.send(Output::Error(e))?;
+        }
+        self.send(Output::End { generation: self.generation })
+    }
+}
+
+/// How many of `len` samples starting at `pts` come before `from`, and the time
+/// the rest starts at.
+fn trim_before(len: usize, pts: Micros, channels: usize, rate: u32, from: Micros) -> (usize, Micros) {
+    if pts >= from || rate == 0 {
+        return (0, pts);
+    }
+    let frames = ((from - pts) as i128 * rate as i128 / 1_000_000) as usize;
+    (frames.saturating_mul(channels).min(len), from)
 }
 
 impl Drop for Pipeline {
@@ -493,7 +634,7 @@ mod tests {
             eprintln!("skip: fixture missing");
             return;
         }
-        let p = Pipeline::start(CLIP.into(), velo_video::Mode::Cpu, |_| None, || {}).unwrap();
+        let p = Pipeline::start(CLIP.into(), velo_video::Mode::Cpu, 0, |_| None, || {}).unwrap();
         let all = frames_until_end(&p, 0);
         assert_eq!(all.len(), 150);
         assert!(all.windows(2).all(|w| w[0] < w[1]));
@@ -525,7 +666,7 @@ mod track_tests {
                 eprintln!("skip {name}: fixture missing");
                 continue;
             }
-            let p = Pipeline::start(path, Mode::Cpu, |_| None, || {}).unwrap();
+            let p = Pipeline::start(path, Mode::Cpu, 0, |_| None, || {}).unwrap();
             assert_eq!(p.info.audio_tracks.len(), 2, "{name}");
             assert_eq!(p.info.subtitle_tracks.len(), tracks, "{name}");
             while !matches!(p.frames.recv_timeout(Duration::from_secs(10)).expect("stalled"), Output::End { .. }) {}
@@ -574,7 +715,7 @@ mod failure_tests {
             eprintln!("skip: fixture missing");
             return None;
         }
-        let p = Pipeline::start_with(CLIP.into(), Mode::Auto, open, |_| None, || {}).unwrap();
+        let p = Pipeline::start_with(CLIP.into(), Mode::Auto, 0, open, |_| None, || {}).unwrap();
         let (mut frames, mut decoders, mut errors) = (0, Vec::new(), Vec::new());
         loop {
             match p.frames.recv_timeout(Duration::from_secs(10)).expect("pipeline stalled") {
@@ -627,19 +768,128 @@ mod failure_tests {
     }
 }
 
+/// What happens when the computer is too slow, and when the sound has holes.
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use velo_audio::ManualDevice;
+
+    const CLIP: &str = "/var/tmp/velo-fixtures/h264_high.mp4";
+
+    /// The CPU decoder on a computer that needs so long for every picture.
+    struct Slow(Box<dyn VideoDecoder>, Duration);
+
+    impl VideoDecoder for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn send(&mut self, p: &Packet) -> velo_core::Result<()> {
+            std::thread::sleep(self.1);
+            self.0.send(p)
+        }
+        fn receive(&mut self) -> Option<VideoFrame> {
+            self.0.receive()
+        }
+        fn drain(&mut self) {
+            self.0.drain()
+        }
+        fn reset(&mut self) {
+            self.0.reset()
+        }
+        fn disposable(&self, p: &Packet) -> bool {
+            self.0.disposable(p)
+        }
+    }
+
+    /// Plays 4.5 s with that decoder and a device that takes 50 ms of sound
+    /// every 50 ms. Gives the pictures shown, how late the latest of them was
+    /// in milliseconds, and how often sound was missing.
+    fn play(open: OpenDecoder) -> Option<(u32, Micros, u32)> {
+        if !std::path::Path::new(CLIP).exists() {
+            eprintln!("skip: fixture missing");
+            return None;
+        }
+        let mut device = None;
+        let audio = |a: &StreamInfo| Some(device.insert(ManualDevice::new(a.sample_rate)).sink());
+        let p = Pipeline::start_with(CLIP.into(), Mode::Auto, 0, open, audio, || {}).unwrap();
+        let chunk = p.info.audio.as_ref().unwrap().sample_rate as usize / 20;
+        let device = device.unwrap();
+
+        let first = p.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first, Output::Frame { .. }));
+        let start = Instant::now();
+        p.playhead.run(0, start, 1.0);
+        let (mut shown, mut worst, mut gaps) = (1, 0, 0);
+        for i in 1..=90u32 {
+            std::thread::sleep((start + i * Duration::from_millis(50)).saturating_duration_since(Instant::now()));
+            let (_, heard) = device.pull(chunk);
+            // The first ones only find what was there with the first picture.
+            gaps += (i > 2 && heard < chunk * 4 / 5) as u32;
+            let now = start.elapsed().as_micros() as Micros;
+            while let Ok(o) = p.frames.try_recv() {
+                if let Output::Frame { frame, .. } = o {
+                    shown += 1;
+                    worst = worst.max((now - frame.pts) / 1000);
+                }
+            }
+        }
+        Some((shown, worst, gaps))
+    }
+
+    /// Pictures come at 30 per second, more than can be decoded: those nothing
+    /// refers to are left out.
+    #[test]
+    fn a_slow_computer_leaves_out_pictures_not_sound() {
+        let open: OpenDecoder = |s, _| Ok(Box::new(Slow(velo_video::open(s, Mode::Cpu)?, Duration::from_millis(40))));
+        let Some((shown, worst, gaps)) = play(open) else { return };
+        assert_eq!(gaps, 0, "the sound stopped");
+        assert!(worst < 700 && shown > 60, "{shown} pictures, up to {worst} ms late");
+    }
+
+    /// Not even the others are decoded in time: on from keyframe to keyframe.
+    #[test]
+    fn a_very_slow_computer_keeps_up_too() {
+        let open: OpenDecoder = |s, _| Ok(Box::new(Slow(velo_video::open(s, Mode::Cpu)?, Duration::from_millis(120))));
+        let Some((shown, worst, gaps)) = play(open) else { return };
+        assert_eq!(gaps, 0, "the sound stopped");
+        assert!(worst < 1_800 && shown > 10, "{shown} pictures, up to {worst} ms late");
+    }
+
+    #[test]
+    fn starts_where_it_is_told_to() {
+        if !std::path::Path::new(CLIP).exists() {
+            return eprintln!("skip: fixture missing");
+        }
+        let mut device = None;
+        let audio = |a: &StreamInfo| Some(device.insert(ManualDevice::new(a.sample_rate)).sink());
+        let p = Pipeline::start(CLIP.into(), Mode::Cpu, 2_500_000, audio, || {}).unwrap();
+        assert_eq!(p.from, 2_500_000);
+        let Ok(Output::Frame { generation: 0, frame }) = p.frames.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no picture")
+        };
+        assert_eq!(frame.pts, 2_000_000, "from the keyframe before it");
+        let device = device.unwrap();
+        while p.frames.recv_timeout(Duration::from_millis(300)).is_ok() {}
+        assert_eq!(device.pull(100).0, Some(2_500_000), "sound from the place itself");
+
+        // Past the end, as when the file has become shorter.
+        let p = Pipeline::start(CLIP.into(), Mode::Cpu, 99_000_000, |_| None, || {}).unwrap();
+        assert!(p.from < 5_100_000);
+        assert!(p.frames.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+}
+
 #[cfg(test)]
 mod trim_tests {
     use super::trim_before;
 
     #[test]
     fn cuts_samples_before_the_seek_target() {
-        let s: Vec<f32> = (0..20).map(|i| i as f32).collect(); // 10 stereo frames
-        // 1000 Hz: one frame per ms. Packet at 0, target 3 ms -> skip 3 frames.
-        let (rest, pts) = trim_before(&s, 0, 2, 1000, 3000);
-        assert_eq!(pts, 3000);
-        assert_eq!(rest[0], 6.0);
-        let (all, _) = trim_before(&s, 5000, 2, 1000, 3000);
-        assert_eq!(all.len(), 20);
+        // 10 stereo frames at 1000 Hz: one frame per ms. Packet at 0, target
+        // 3 ms: 3 frames of two samples go.
+        assert_eq!(trim_before(20, 0, 2, 1000, 3000), (6, 3000));
+        assert_eq!(trim_before(20, 5000, 2, 1000, 3000), (0, 5000));
+        assert_eq!(trim_before(20, 0, 2, 1000, 1_000_000), (20, 1_000_000));
     }
 }
 
@@ -697,7 +947,7 @@ mod library_check {
     }
 
     fn check(path: PathBuf) -> Result<(), String> {
-        let p = Pipeline::start(path, velo_video::Mode::Auto, |_| None, || {})?;
+        let p = Pipeline::start(path, velo_video::Mode::Auto, 0, |_| None, || {})?;
         if take(&p, 0, 60)?.0 == 0 {
             return Err("no picture at the start".into());
         }
@@ -784,7 +1034,7 @@ mod damaged_files {
 
     /// Plays to the end, seeking once on the way.
     fn play(path: PathBuf, mode: Mode) -> Result<(), String> {
-        let Ok(p) = Pipeline::start(path, mode, |_| None, || {}) else { return Ok(()) };
+        let Ok(p) = Pipeline::start(path, mode, 0, |_| None, || {}) else { return Ok(()) };
         let mut generation = 0;
         let mut frames = 0;
         loop {

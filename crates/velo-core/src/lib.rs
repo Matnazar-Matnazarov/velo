@@ -4,10 +4,12 @@
 //! nothing downstream has to know about container time bases.
 
 mod color;
+mod playhead;
 
 use std::fmt;
 
 pub use color::{Codes, Color, ColorSpace, Cube, Transfer};
+pub use playhead::Playhead;
 
 /// Microseconds.
 pub type Micros = i64;

@@ -29,7 +29,9 @@ impl Player {
                 None
             }
         };
-        let mut pipeline = Pipeline::start(path.clone(), self.mode, open_audio, move || {
+        // Where it was left, right away: not first the start and then a seek.
+        let from = self.positions.get(&path).unwrap_or(0);
+        let mut pipeline = Pipeline::start(path.clone(), self.mode, from, open_audio, move || {
             if hungry.swap(false, Ordering::SeqCst) {
                 let _ = proxy.send_event(Wake::Frames);
             }
@@ -38,6 +40,8 @@ impl Player {
         if let Some(o) = audio_out {
             self.clock.attach_audio(o);
         }
+        self.clock.report_to(pipeline.playhead.clone());
+        let from = pipeline.from;
         self.clock.set_volume(volume);
         if muted {
             self.clock.toggle_mute();
@@ -97,10 +101,13 @@ impl Player {
             w.set_title(&format!("{name} \u{2014} velo"));
         }
         self.pipeline = Some(pipeline);
+        if from > 0 {
+            self.land_at(from);
+        }
         self.welcome = None;
         self.recent.touch(&self.path);
         if self.window.is_some() {
-            self.resume_position();
+            self.greet();
             self.publish(true);
         }
         Ok(())
@@ -193,10 +200,9 @@ impl Player {
         }
     }
 
-    /// Goes on where the video was left, and says so if it has no sound.
-    pub(super) fn resume_position(&mut self) {
-        if let Some(at) = self.positions.get(&self.path) {
-            self.seek_to(at);
+    /// Says that the video goes on where it was left, or why it has no sound.
+    pub(super) fn greet(&mut self) {
+        if let Some(at) = self.pipeline.as_ref().map(|p| p.from).filter(|&at| at > 0) {
             self.osd.flash(Flash::Text(fill(t().resuming, &[&ui::format_time(at)])));
             self.osd.poke();
         }

@@ -393,7 +393,7 @@ impl ApplicationHandler<Wake> for Player {
         self.window = Some(window);
         self.osd.window_buttons = self.window_buttons();
         if self.pipeline.is_some() {
-            self.resume_position();
+            self.greet();
         } else {
             self.show_welcome(failed);
         }

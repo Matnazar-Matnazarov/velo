@@ -109,6 +109,11 @@ impl AudioDecoder {
         }
     }
 
+    /// What the last [`AudioDecoder::decode`] gave.
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
     fn decode_into(&mut self, data: &[u8]) -> Result<()> {
         let out = &mut self.samples;
         match &mut self.inner {
