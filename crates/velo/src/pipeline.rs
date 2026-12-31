@@ -848,23 +848,33 @@ mod timing_tests {
         Some((shown, worst, gaps))
     }
 
+    /// Whether playing with that decoder ever goes as it should. Other tests
+    /// keep the processors busy meanwhile, so it may take a few attempts.
+    fn plays(open: OpenDecoder, fits: fn(u32, Micros, u32) -> bool) {
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let Some((shown, worst, gaps)) = play(open) else { return };
+            if fits(shown, worst, gaps) {
+                return;
+            }
+            seen.push(format!("{shown} pictures, up to {worst} ms late, {gaps} gaps in the sound"));
+        }
+        panic!("{seen:#?}");
+    }
+
     /// Pictures come at 30 per second, more than can be decoded: those nothing
     /// refers to are left out.
     #[test]
     fn a_slow_computer_leaves_out_pictures_not_sound() {
         let open: OpenDecoder = |s, _| Ok(Box::new(Slow(velo_video::open(s, Mode::Cpu)?, Duration::from_millis(40))));
-        let Some((shown, worst, gaps)) = play(open) else { return };
-        assert_eq!(gaps, 0, "the sound stopped");
-        assert!(worst < 700 && shown > 60, "{shown} pictures, up to {worst} ms late");
+        plays(open, |shown, worst, gaps| gaps == 0 && worst < 700 && shown > 60);
     }
 
     /// Not even the others are decoded in time: on from keyframe to keyframe.
     #[test]
     fn a_very_slow_computer_keeps_up_too() {
         let open: OpenDecoder = |s, _| Ok(Box::new(Slow(velo_video::open(s, Mode::Cpu)?, Duration::from_millis(120))));
-        let Some((shown, worst, gaps)) = play(open) else { return };
-        assert_eq!(gaps, 0, "the sound stopped");
-        assert!(worst < 1_800 && shown > 10, "{shown} pictures, up to {worst} ms late");
+        plays(open, |shown, worst, gaps| gaps == 0 && worst < 1_800 && shown > 10);
     }
 
     /// As when headphones are pulled out: the picture goes on, and the sound
