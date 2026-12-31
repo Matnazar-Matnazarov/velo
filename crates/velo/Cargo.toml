@@ -45,6 +45,7 @@ velo-core.workspace = true
 velo-demux.workspace = true
 velo-video = { path = "../velo-video" }
 velo-render = { path = "../velo-render" }
+velo-subs = { path = "../velo-subs" }
 velo-audio.workspace = true
 log.workspace = true
 png = "0.18"

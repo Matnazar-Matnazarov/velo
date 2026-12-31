@@ -33,14 +33,22 @@ impl Player {
             return;
         }
         // Most of the time there is only the picture: nothing to work out.
-        if !self.osd.visible() && !self.info_on && self.subs.at(self.shown_pts).is_none() {
+        if !self.osd.visible() && !self.info_on && !self.subs.any(self.shown_pts) {
             return;
         }
         let rows = self.arrange();
         let covers = self.covers();
         let strip = self.strip();
         let peek = self.peek();
-        let caption = self.subs.at(self.shown_pts);
+        let pixels = window.inner_size();
+        let screen = velo_subs::Screen {
+            window: (pixels.width as f32, pixels.height as f32),
+            video: self.renderer.as_ref().map_or([0.0; 4], |r| r.picture_at(&self.view)),
+            source: self.pipeline.as_ref().map_or((0, 0), |p| (p.info.video.width, p.info.video.height)),
+            scale: self.painter.scale,
+            size: self.settings.sub_size as f32 / 100.0,
+            boxed: self.settings.sub_box,
+        };
         let view = View {
             size,
             position: self.shown_pts,
@@ -68,12 +76,12 @@ impl Player {
             chapters: self.pipeline.as_ref().map_or(&[], |p| &p.info.chapters),
             loop_ab: self.loop_ab,
             info: self.info(),
-            caption_box: self.settings.sub_box,
-            caption_scale: self.settings.sub_size as f32 / 100.0,
             speed: self.clock.speed(),
-            caption: caption.as_deref(),
         };
-        self.osd.paint(&mut self.painter, &view);
+        let (subs, at) = (&mut self.subs, self.shown_pts);
+        self.osd.paint(&mut self.painter, &view, |p, lift| {
+            ui::paint_captions(p, &subs.show(at, &screen, lift * screen.scale));
+        });
     }
 
     /// The videos whose covers are in view: recent ones on the start screen,

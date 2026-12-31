@@ -19,7 +19,8 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_Pictures, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Fonts, FOLDERID_LocalAppData, FOLDERID_Pictures, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
 };
 use windows::core::GUID;
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -59,6 +60,12 @@ pub fn state() -> Option<PathBuf> {
 /// The user's picture folder.
 pub fn pictures() -> Option<PathBuf> {
     known_folder(&FOLDERID_Pictures)
+}
+
+/// The folders with fonts in them: for all users, and for this one.
+pub fn fonts() -> Vec<PathBuf> {
+    let own = known_folder(&FOLDERID_LocalAppData).map(|d| d.join("Microsoft\\Windows\\Fonts"));
+    known_folder(&FOLDERID_Fonts).into_iter().chain(own).collect()
 }
 
 /// Paths are shown in full: Windows has no short name for the home folder.

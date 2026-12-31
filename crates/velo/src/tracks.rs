@@ -1,14 +1,13 @@
 //! The subtitle tracks of a video (files next to it and tracks inside it),
 //! which one is shown, and how tracks are called on screen.
 
-use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use velo_core::{Micros, StreamInfo};
+use velo_core::{Codec, Extradata, Micros, StreamInfo};
+use velo_subs::{Bytes, Cue, Fonts, Screen, Shown, Stage, Subtitles};
 
 use crate::lang::{fill, t};
-use crate::subs::{Cue, Subtitles};
 
 /// `Ruscha dublyaj (rus)`, `rus` or `Trek 2`.
 pub fn name(s: &StreamInfo, i: usize) -> String {
@@ -35,19 +34,29 @@ struct Track {
     stream: Option<usize>,
 }
 
-#[derive(Default)]
 pub struct SubTracks {
     tracks: Vec<Track>,
     at: usize,
     off: bool,
     /// Added to the time of every cue; positive shows them later.
     pub delay: Micros,
+    stage: Stage,
+    fonts: Fonts,
 }
 
 impl SubTracks {
+    /// `fonts` are the folders of the system with fonts in them.
+    pub fn new(fonts: Vec<PathBuf>) -> Self {
+        let fonts = Fonts::new(velo_render::ui::FONT, fonts);
+        Self { tracks: Vec::new(), at: 0, off: false, delay: 0, stage: Stage::default(), fonts }
+    }
+
     /// Finds the subtitles of a newly opened video. Files come first: someone
     /// put them there on purpose. On/off carries over from the last video.
-    pub fn open(&mut self, video: &Path, streams: &[StreamInfo]) {
+    /// `fonts` are places in the video.
+    pub fn open(&mut self, video: &Path, streams: &[StreamInfo], fonts: &[(u64, u64)]) {
+        let inside: Vec<Bytes> = fonts.iter().map(|&(at, len)| Bytes { path: video.into(), at, len }).collect();
+        self.fonts.attach(&inside);
         self.tracks.clear();
         self.delay = 0;
         for path in Subtitles::find_for(video) {
@@ -55,7 +64,13 @@ impl SubTracks {
         }
         let files = self.tracks.len();
         for (i, s) in streams.iter().enumerate() {
-            self.tracks.push(Track { subs: Subtitles::named(name(s, i)), short: short_name(s, i), stream: Some(s.index) });
+            let header = match &s.extradata {
+                Extradata::Raw(h) if s.codec == Codec::Ass => Some(h.as_slice()),
+                _ => None,
+            };
+            let subs = Subtitles::named(name(s, i), header);
+            subs.prepare(&self.fonts);
+            self.tracks.push(Track { subs, short: short_name(s, i), stream: Some(s.index) });
         }
         // Without files, the track the video marks as its default.
         self.at = if files > 0 { 0 } else { streams.iter().position(|s| s.default).unwrap_or(0) };
@@ -63,7 +78,8 @@ impl SubTracks {
 
     fn load_quietly(&mut self, path: &Path) -> Option<usize> {
         let subs = Subtitles::load(path)?;
-        log::info!("subtitles: {} ({} cues)", subs.name, subs.len());
+        subs.prepare(&self.fonts);
+        log::info!("subtitles: {} ({} cues)", subs.name, subs.count());
         let short = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
         self.tracks.push(Track { subs, short, stream: None });
         Some(self.tracks.len() - 1)
@@ -80,6 +96,7 @@ impl SubTracks {
     pub fn collect(&mut self, cues: &Receiver<(usize, Cue)>) {
         for (stream, cue) in cues.try_iter() {
             if let Some(t) = self.tracks.iter_mut().find(|t| t.stream == Some(stream)) {
+                cue.prepare(&self.fonts);
                 t.subs.add(cue);
             }
         }
@@ -130,16 +147,25 @@ impl SubTracks {
         self.describe()
     }
 
-    /// Text to show at media time `t`.
-    pub fn at(&self, t: Micros) -> Option<Cow<'_, str>> {
-        self.tracks[self.selected()?].subs.at(t - self.delay)
+    /// Whether there is anything to show at media time `t`.
+    pub fn any(&self, t: Micros) -> bool {
+        self.selected().is_some_and(|i| self.tracks[i].subs.any(t - self.delay))
+    }
+
+    /// The pictures to show at media time `t`. `lift` pixels at the bottom are
+    /// to stay free.
+    pub fn show(&mut self, t: Micros, screen: &Screen, lift: f32) -> Vec<Shown<'_>> {
+        match self.selected() {
+            Some(i) => self.stage.show(&self.tracks[i].subs, t - self.delay, screen, lift, &mut self.fonts),
+            None => Vec::new(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velo_core::{Codec, Extradata, StreamKind};
+    use velo_core::StreamKind;
 
     fn stream(index: usize, language: &str, default: bool) -> StreamInfo {
         StreamInfo {
@@ -161,36 +187,41 @@ mod tests {
         }
     }
 
+    /// What is said at `t`.
+    fn said(s: &SubTracks, t: Micros) -> Option<String> {
+        s.tracks[s.selected()?].subs.words(t - s.delay)
+    }
+
     #[test]
     fn tracks_inside_a_video() {
-        let mut s = SubTracks::default();
-        s.open(Path::new("/nowhere/film.mkv"), &[stream(3, "rus", false), stream(4, "uzb", true)]);
+        let mut s = SubTracks::new(Vec::new());
+        s.open(Path::new("/nowhere/film.mkv"), &[stream(3, "rus", false), stream(4, "uzb", true)], &[]);
         assert_eq!(s.selected(), Some(1));
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send((3, Cue { start: 0, end: 100, text: "ru".into() })).unwrap();
-        tx.send((4, Cue { start: 0, end: 100, text: "uz".into() })).unwrap();
-        tx.send((9, Cue { start: 0, end: 100, text: "?".into() })).unwrap();
+        tx.send((3, Cue::plain(0, 100, "ru").unwrap())).unwrap();
+        tx.send((4, Cue::plain(0, 100, "uz").unwrap())).unwrap();
+        tx.send((9, Cue::plain(0, 100, "?").unwrap())).unwrap();
         s.collect(&rx);
-        assert_eq!(s.at(50).as_deref(), Some("uz"));
+        assert_eq!(said(&s, 50).as_deref(), Some("uz"));
         s.delay = 80;
-        assert_eq!((s.at(50).as_deref(), s.at(150).as_deref()), (None, Some("uz")));
+        assert_eq!((said(&s, 50).as_deref(), said(&s, 150).as_deref()), (None, Some("uz")));
         s.delay = 0;
         // uzb, off, rus, uzb
         assert_eq!(s.cycle(), "Subtitr o\u{2018}chirildi");
-        assert_eq!(s.at(50).as_deref(), None);
+        assert_eq!(said(&s, 50).as_deref(), None);
         s.cycle();
-        assert_eq!(s.at(50).as_deref(), Some("ru"));
+        assert_eq!(said(&s, 50).as_deref(), Some("ru"));
         s.toggle();
         assert_eq!(s.selected(), None);
         s.toggle();
-        assert_eq!(s.at(50).as_deref(), Some("ru"));
+        assert_eq!(said(&s, 50).as_deref(), Some("ru"));
     }
 
     #[test]
     fn a_video_without_subtitles() {
-        let mut s = SubTracks::default();
-        s.open(Path::new("/nowhere/film.mkv"), &[]);
+        let mut s = SubTracks::new(Vec::new());
+        s.open(Path::new("/nowhere/film.mkv"), &[], &[]);
         assert_eq!((s.toggle(), s.cycle()), ("Subtitr yo\u{2018}q".into(), "Subtitr yo\u{2018}q".into()));
-        assert_eq!(s.at(0).as_deref(), None);
+        assert_eq!(said(&s, 0).as_deref(), None);
     }
 }

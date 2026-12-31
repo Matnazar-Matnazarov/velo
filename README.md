@@ -119,6 +119,7 @@ cargo build --release       # or only build it
 | <img src="docs/images/list.webp" alt="The list of videos"> | **Playlist of the folder**<br>Every video with a picture, its length and size. The one under the pointer plays a short silent piece. Repeat and shuffle are at the top. |
 | <img src="docs/images/settings-picture.webp" alt="Settings of the picture"> | **Picture and sound**<br>Aspect, zoom, brightness, contrast and saturation. Volume up to 200 % without crackling. Speed from 0.25× to 3× with the pitch kept. |
 | <img src="docs/images/menu.webp" alt="The menu"> | **A menu that does it**<br>Speed, tracks, subtitles, turning and more under the right mouse button, one click away, with the key next to each. |
+| <img src="docs/images/subtitles.webp" alt="Styled subtitles"> | **Subtitles as they were made**<br>SubStation files with their fonts, colours, places, movement and karaoke; the fonts come from the video or the system. Plain ones in the size you like. |
 | <img src="docs/images/welcome.webp" alt="The start screen"> | **Start screen**<br>Recent videos and how far you were in each. |
 
 Also:
@@ -126,7 +127,7 @@ Also:
 - HDR10 and HLG videos in the right colours on an ordinary screen
 - turning the picture left, right and upside down, and mirroring it
 - pictures over the seek bar, chapters, stepping by single frames
-- audio and subtitle tracks, SRT, WebVTT and ASS files, subtitle delay and size
+- audio and subtitle tracks, SRT, WebVTT, SSA and ASS files, subtitle delay and size
 - A-B repeat with marks you can drag and the frames between them
 - the current picture as PNG and on the clipboard
 - media keys: MPRIS on Linux, the media overlay on Windows
@@ -154,7 +155,12 @@ Surround sound goes to every speaker there is, up to 7.1, and is mixed for two
 with speech in the middle. Of DTS-HD the DTS core is played, and of Dolby Atmos
 its 7.1 channels.
 
-Not there yet: ASS styling, network streams.
+**Subtitles:** SRT, WebVTT, SSA, ASS and the text of MP4, inside the video or next
+to it. Arabic and Indic letters are not joined yet, and the effects `Banner` and
+`Scroll` stand still.
+
+Not there yet: network streams, and subtitles that are pictures, as on Blu-ray and
+DVD.
 
 ## Keys
 
@@ -225,6 +231,8 @@ flowchart LR
     demux --> video[velo-video<br>VA-API, Media Foundation,<br>rav1d, rusty_h264]
     demux --> audio[velo-audio<br>decoders in Rust, cpal]
     video --> render[velo-render<br>wgpu: Vulkan, Direct3D 12]
+    demux --> subs[velo-subs<br>text to pictures]
+    subs --> render
     audio -- master clock --> app[velo<br>window, interface, timing]
     render --> app
 ```
@@ -240,6 +248,7 @@ against hundreds of damaged ones.
 | [`velo-render`](crates/velo-render) | pictures and interface on the graphics card |
 | [`velo-video`](crates/velo-video) | video decoders and the choice between them |
 | [`velo-audio`](crates/velo-audio) | audio decoders, output, speed without a change of pitch |
+| [`velo-subs`](crates/velo-subs) | subtitles: reading, fonts, drawing |
 | [`velo-demux`](crates/velo-demux) | containers |
 | [`velo-core`](crates/velo-core) | the types they share |
 

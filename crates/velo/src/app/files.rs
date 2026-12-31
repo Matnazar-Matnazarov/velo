@@ -72,7 +72,8 @@ impl Player {
         self.decoder = pipeline.info.decoder;
         self.sound_tries = 0;
         self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
-        self.subs.open(&self.path, &pipeline.info.subtitle_tracks);
+        self.subs.open(&self.path, &pipeline.info.subtitle_tracks, &pipeline.info.fonts);
+        self.painter.forget_captions();
         // Shape and tone carry over to the next file; the rest is per video.
         self.file_turn = Turn::quarters((pipeline.info.video.rotation / 90) as u8);
         self.turn = Turn::default();
@@ -176,6 +177,7 @@ impl Player {
     pub(super) fn show_welcome(&mut self, error: Option<String>) {
         self.pipeline = None;
         self.osd.close_panels();
+        self.painter.forget_captions();
         if let Some(r) = &mut self.renderer {
             r.forget_video();
         }
@@ -212,7 +214,7 @@ impl Player {
         }
         let (subs, videos): (Vec<_>, Vec<_>) = files
             .into_iter()
-            .partition(|p| subs::is_subtitle(p));
+            .partition(|p| velo_subs::is_subtitle(p));
         if let Some(sub) = subs.first()
             && self.pipeline.is_some()
         {
