@@ -462,6 +462,11 @@ impl Samples {
         self.go(i);
     }
 
+    /// Continues one sample earlier.
+    pub fn back(&mut self) {
+        self.go(self.cursor.saturating_sub(1));
+    }
+
     /// Continues at the first sample whose decode time is not `before`.
     pub fn seek_dts(&mut self, before: impl Fn(i64) -> bool) {
         let (mut from, mut to) = (0, self.len());

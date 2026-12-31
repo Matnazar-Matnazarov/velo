@@ -36,6 +36,8 @@ Versions follow [Semantic Versioning](https://semver.org).
   the processor had to decode the rest of the film
 - Seeking in MKV and WebM lands on the nearest keyframe at once, also in
   recordings without an index, and those of browsers now have a length
+- After a seek the subtitles inside a video are there at once, also those that
+  began before the place it went to
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
 - SubStation subtitle files (`.ass`, `.ssa`) are read, and subtitles in a

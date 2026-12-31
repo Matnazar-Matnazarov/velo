@@ -51,7 +51,9 @@ fn seeks_to_every_keyframe(d: &mut dyn Demuxer, keyframes: i64) {
             if p.stream == v {
                 break p;
             }
-            before.push(p.pts);
+            if d.streams()[p.stream].kind == StreamKind::Audio {
+                before.push(p.pts);
+            }
         };
         assert!(first.keyframe && first.pts == at, "seek to {to}: {}", first.pts);
         assert!(before.iter().all(|t| (at - 100_000..at + 1_000_000).contains(t)), "seek to {to}: sound at {before:?}");
@@ -118,5 +120,37 @@ fn playback_goes_on_behind_damage() {
         assert!(all.iter().map(|p| p.pts).max() > Some(4_900_000));
         let gap = all.windows(2).position(|w| w[1].pts - w[0].pts > 500_000).unwrap();
         assert!(all[gap + 1].keyframe, "pictures go on with one that can be decoded");
+    }
+}
+
+/// Words that are on the screen at the place of a seek were often written into
+/// the file before the keyframe there.
+#[test]
+fn subtitles_that_began_before_a_seek_are_read() {
+    let whole = |_: &mut Vec<u8>| ();
+    let without_index = |b: &mut Vec<u8>| {
+        let at = last(b, &CUES);
+        b.truncate(at);
+    };
+    let changes: [(&str, &dyn Fn(&mut Vec<u8>)); 3] = [("tracks.mkv", &whole), ("tracks.mkv", &without_index), ("tracks.mp4", &whole)];
+    for (name, change) in changes {
+        let Some(mut d) = open(name, change) else { return };
+        let v = video(&*d);
+        let text = d.streams().iter().find(|s| s.kind == StreamKind::Subtitle).unwrap().index;
+        // The words are there from 0.5 to 2 s and from 3 to 4.5 s, and there is
+        // a keyframe every second.
+        for (to, words) in [(1_900_000, "Salom dunyo"), (4_200_000, "Ikkinchi"), (2_500_000, ""), (4_800_000, "")] {
+            d.seek(to).unwrap();
+            let mut got = String::new();
+            while let Some(p) = d.read_packet().unwrap() {
+                if p.stream == v && p.pts > to {
+                    break;
+                }
+                if p.stream == text && p.pts <= to && p.pts + p.duration > to {
+                    got += &String::from_utf8_lossy(&p.data);
+                }
+            }
+            assert!(got.contains(words) && got.trim_matches('\0').is_empty() == words.is_empty(), "{name} at {to}: {got:?}");
+        }
     }
 }

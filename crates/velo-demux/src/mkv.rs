@@ -21,6 +21,11 @@ const BEFORE: Micros = 50_000;
 const LOOK: u64 = 256 << 20;
 /// No packet is larger.
 const LARGEST: u64 = 256 << 20;
+/// Without an index of the subtitles, this much before the place of a seek is
+/// looked through for those that are still on: seeking has to stay quick.
+const SUBTITLES_BACK: (Micros, u64) = (10_000_000, 8 << 20);
+/// How long subtitles are on that do not say.
+const SUBTITLE: Micros = 3_000_000;
 
 pub struct MkvDemuxer {
     file: Window,
@@ -35,6 +40,8 @@ pub struct MkvDemuxer {
     /// Keyframes and the clusters they are in, by time; empty if the file has
     /// no index.
     index: Vec<(Micros, u64)>,
+    /// The subtitles in the index, by time.
+    subtitles: Vec<Listed>,
     /// Where the first cluster is.
     first: u64,
     place: Place,
@@ -83,6 +90,16 @@ impl Place {
     fn at(cluster: u64) -> Self {
         Self { at: cluster, cluster, end: None, time: 0 }
     }
+}
+
+/// A subtitle in the index of the file.
+struct Listed {
+    pts: Micros,
+    /// Not known if it is 0.
+    duration: Micros,
+    cluster: u64,
+    /// Where the block is, counted from the contents of the cluster.
+    block: u64,
 }
 
 /// One or more packets of a track in the file.
@@ -280,6 +297,31 @@ impl About {
         MatroskaFile::open(Cursor::new(whole))
     }
 
+    /// The subtitles in the index that say where exactly they are. Those of
+    /// the tracks in `numbers`.
+    fn subtitles(&self, numbers: &[u64]) -> Vec<Listed> {
+        let mut found = Vec::new();
+        for (_, point) in elements(self.cues.as_deref().unwrap_or_default()).filter(|e| e.0 == ebml::CUE_POINT) {
+            let Some((_, time)) = elements(point).find(|e| e.0 == ebml::CUE_TIME) else { continue };
+            for (_, place) in elements(point).filter(|e| e.0 == ebml::CUE_TRACK_POSITIONS) {
+                let get = |id| elements(place).find(|e| e.0 == id).map(|e| unsigned(e.1));
+                if get(ebml::CUE_TRACK).is_some_and(|n| numbers.contains(&n))
+                    && let (Some(p), Some(block)) = (get(ebml::CUE_CLUSTER_POSITION), get(ebml::CUE_RELATIVE_POSITION))
+                {
+                    found.push(Listed {
+                        pts: micros(unsigned(time) as i64, self.tick_ns),
+                        duration: micros(get(ebml::CUE_DURATION).unwrap_or(0) as i64, self.tick_ns),
+                        cluster: self.segment.saturating_add(p),
+                        block,
+                    });
+                }
+            }
+        }
+        found.sort_by_key(|l| l.pts);
+        found.shrink_to_fit();
+        found
+    }
+
     /// The keyframes of the track in the index, and their clusters.
     fn index(&self, track: u64) -> Vec<(Micros, u64)> {
         let mut index = Vec::new();
@@ -434,7 +476,10 @@ impl MkvDemuxer {
         }
         let number = video.and_then(|v| tracks.iter().find(|t: &&Track| t.stream == v)).map(|t| t.number);
 
+        let texts: Vec<u64> = tracks.iter().filter(|t| streams[t.stream].codec.is_text()).map(|t| t.number).collect();
+
         let mut demuxer = Self {
+            subtitles: about.subtitles(&texts),
             index: number.map(|n| about.index(n)).unwrap_or_default(),
             chapters: chapters(&header),
             first: about.first,
@@ -688,13 +733,66 @@ impl MkvDemuxer {
         from
     }
 
+    /// Subtitles that come before `end` in the file and are still on at `to`.
+    fn subtitles_before(&mut self, end: u64, to: Micros) -> VecDeque<Piece> {
+        let mut found = VecDeque::new();
+        if !self.tracks.iter().any(|t| self.streams[t.stream].codec.is_text()) {
+            return found;
+        }
+        if self.subtitles.is_empty() {
+            let (time, bytes) = SUBTITLES_BACK;
+            let mut from = self.cluster_before(to - time);
+            if end.saturating_sub(from) > bytes {
+                from = find_cluster(&mut self.file, end - bytes, bytes).unwrap_or(end);
+            }
+            self.go(from);
+            while self.place.at < end
+                && let Some(b) = self.next_block()
+            {
+                self.keep_subtitle(&b, end, to, &mut found);
+            }
+            return found;
+        }
+        // Signs that are on for a whole scene are rare, and longer ones are not
+        // worth looking through the whole list.
+        let last = self.subtitles.partition_point(|l| l.pts <= to);
+        for i in last.saturating_sub(500)..last {
+            let l = &self.subtitles[i];
+            let length = if l.duration > 0 { l.duration } else { SUBTITLES_BACK.0 };
+            if l.pts + length <= to || l.cluster >= end {
+                continue;
+            }
+            let (cluster, block) = (l.cluster, l.block);
+            let (Some(head), Some(time)) = (self.file.head(cluster), self.ticks_of(cluster)) else { continue };
+            self.place = Place { time, at: (cluster + head.len as u64).saturating_add(block), ..Place::at(cluster) };
+            if let Some(b) = self.next_block() {
+                self.keep_subtitle(&b, end, to, &mut found);
+            }
+        }
+        found
+    }
+
+    fn keep_subtitle(&mut self, b: &Block, end: u64, to: Micros, found: &mut VecDeque<Piece>) {
+        let length = if b.duration > 0 { b.duration } else { SUBTITLE };
+        let on = b.pts <= to && b.pts + length > to;
+        if on && b.at < end && self.streams[self.tracks[b.track].stream].codec.is_text() {
+            self.laced.clear();
+            self.open_block(b);
+            found.append(&mut self.laced);
+        }
+    }
+
     fn time_of(&mut self, cluster: u64) -> Option<Micros> {
+        self.ticks_of(cluster).map(|t| micros(t, self.tick_ns))
+    }
+
+    fn ticks_of(&mut self, cluster: u64) -> Option<i64> {
         let mut at = cluster + self.file.head(cluster)?.len as u64;
         for _ in 0..8 {
             let h = self.file.head(at)?;
             let (data, size) = (at + h.len as u64, h.size?);
             if h.id == ebml::TIMESTAMP {
-                return Some(micros(unsigned(self.file.peek(data, size.min(8) as usize)) as i64, self.tick_ns));
+                return Some(unsigned(self.file.peek(data, size.min(8) as usize)) as i64);
             }
             at = data.checked_add(size)?;
         }
@@ -799,7 +897,9 @@ impl Demuxer for MkvDemuxer {
             let cluster = self.cluster_before(to - back);
             let listed = self.index[..self.index.partition_point(|i| i.0 <= to)].last().map_or(Micros::MAX, |i| i.0);
             if let Some((at, cluster, pts)) = self.keyframe(cluster, to, listed) {
+                let subtitles = self.subtitles_before(cluster, to);
                 self.go(cluster);
+                self.laced = subtitles;
                 (self.pictures_from, self.others_from) = (at, pts - BEFORE);
                 return Ok(pts);
             }

@@ -801,6 +801,10 @@ impl Demuxer for Mp4Demuxer {
             }
             let (ts, shift) = (t.timescale, t.shift);
             t.samples.seek_dts(|dts| us(dts, ts) + shift < start);
+            // The words that are on there began before.
+            if self.streams[i].codec.is_text() {
+                t.samples.back();
+            }
         }
         Ok(self
             .video
