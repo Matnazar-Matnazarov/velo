@@ -39,17 +39,37 @@ The same 1080p H.264 film, playing in a visible window:
 
 ## Install
 
-### Arch Linux
+**Linux**, any distribution from 2023 on:
 
 ```sh
-git clone --depth 1 https://github.com/Matnazar-Matnazarov/velo
-cd velo/packaging/aur/velo-player-bin   # ready-made; velo-player builds it on your computer
-makepkg -si
+curl -fsSL https://raw.githubusercontent.com/Matnazar-Matnazarov/velo/main/install.sh | sh
 ```
 
-It is not in the AUR yet, so `yay` does not find it.
+**Windows** 10 and 11, in PowerShell:
 
-### Debian, Ubuntu, Fedora, openSUSE
+```powershell
+irm https://raw.githubusercontent.com/Matnazar-Matnazarov/velo/main/install.ps1 | iex
+```
+
+Both take the latest release, compare it with its checksum and install it for
+you alone, without root or administrator rights. The same line again updates
+Velo. If a library is missing, the script on Linux names the command that
+installs it, and changes nothing.
+
+<details>
+<summary>A certain version, or removing Velo</summary>
+
+```sh
+url=https://raw.githubusercontent.com/Matnazar-Matnazarov/velo/main/install.sh
+curl -fsSL $url | VELO_VERSION=0.3.0 sh        # a certain version
+curl -fsSL $url | sh -s -- --uninstall         # remove it; the settings stay
+```
+
+On Windows it is under *Settings › Apps › Installed apps*. It goes into
+`~/.local` on Linux and `%LOCALAPPDATA%\Programs\Velo` on Windows.
+</details>
+
+### Packages for Debian, Ubuntu, Fedora, openSUSE
 
 Take the `.deb` or `.rpm` from the [latest release](https://github.com/Matnazar-Matnazarov/velo/releases/latest):
 
@@ -61,11 +81,21 @@ sudo dnf install ./velo-player-*.x86_64.rpm  # Fedora
 There is also a `.tar.gz` for everything else with glibc 2.36 or newer. It needs
 `libva` and `alsa-lib`.
 
-### Windows 10 and 11
+### Package for Arch Linux
+
+```sh
+git clone --depth 1 https://github.com/Matnazar-Matnazarov/velo
+cd velo/packaging/aur/velo-player-bin   # ready-made; velo-player builds it on your computer
+makepkg -si
+```
+
+It is not in the AUR yet, so `yay` does not find it.
+
+### Windows by hand
 
 Run `velo-…-setup.exe` from the [latest release](https://github.com/Matnazar-Matnazarov/velo/releases/latest),
-or unpack the `.zip`. No administrator rights are needed. The program is not
-signed, so SmartScreen may ask first: *More info*, *Run anyway*.
+or unpack the `.zip`. The program is not signed, so SmartScreen may ask first:
+*More info*, *Run anyway*.
 
 HEVC and VP9 need Microsoft's *HEVC Video Extensions* and *VP9 Video Extensions*
 from the Store, which many computers already have.
@@ -78,7 +108,7 @@ Needs Rust 1.95 or newer and `nasm`; on Linux also `clang`, `libva`, `libgbm` an
 ```sh
 git clone https://github.com/Matnazar-Matnazarov/velo
 cd velo
-./scripts/install.sh        # Linux: into ~/.local, without root
+./scripts/install.sh        # Linux: builds it and puts it into ~/.local
 cargo build --release       # or only build it
 ```
 
