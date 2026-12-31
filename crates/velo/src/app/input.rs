@@ -45,6 +45,7 @@ impl Player {
             match c.to_lowercase().as_str() {
                 "o" => self.pick_files(self.modifiers.shift_key()),
                 "n" => spawn_window(None),
+                "v" => self.paste(),
                 "w" | "q" => event_loop.exit(),
                 "=" | "+" if self.pipeline.is_some() => self.set_zoom(self.view.zoom * 1.1),
                 "-" | "_" if self.pipeline.is_some() => self.set_zoom(self.view.zoom / 1.1),
@@ -58,6 +59,7 @@ impl Player {
                 Key::Named(NamedKey::Escape) if self.window().fullscreen().is_some() => {
                     self.window().set_fullscreen(None)
                 }
+                Key::Named(NamedKey::Escape) if self.opening.is_some() => self.show_welcome(None),
                 Key::Named(NamedKey::Escape) => event_loop.exit(),
                 Key::Named(NamedKey::Enter) => {
                     let first = self.welcome.as_ref().and_then(|w| w.recent.first()).map(|e| e.path.clone());

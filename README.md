@@ -130,6 +130,7 @@ Also:
 - audio and subtitle tracks, SRT, WebVTT, SSA and ASS files, subtitle delay and size
 - A-B repeat with marks you can drag and the frames between them
 - the current picture as PNG and on the clipboard
+- videos from the web, by their address
 - media keys: MPRIS on Linux, the media overlay on Windows
 - the interface in English, Uzbek and Russian
 
@@ -159,8 +160,14 @@ its 7.1 channels.
 to it. Arabic and Indic letters are not joined yet, and the effects `Banner` and
 `Scroll` stand still.
 
-Not there yet: network streams, and subtitles that are pictures, as on Blu-ray and
-DVD.
+**From the web:** the address of a video file, `http` or `https`, plays like a file on
+the disk: <kbd>Ctrl</kbd>+<kbd>V</kbd> opens the one on the clipboard, and so does
+`velo https://…` in a terminal. Only what is needed is loaded, so jumping to the end of a
+long film does not wait for the rest. When the network is slow or gone for a while, the
+picture stands still and goes on by itself.
+
+Not there yet: playlists of live television (HLS), and subtitles that are pictures, as on
+Blu-ray and DVD.
 
 ## Keys
 
@@ -204,6 +211,7 @@ DVD.
 | Click on the length | show the time left instead |
 | Double click on the title | maximize |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | open (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>: in new windows) |
+| <kbd>Ctrl</kbd>+<kbd>V</kbd> | open the address or the file on the clipboard |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | new window |
 | <kbd>Q</kbd>, <kbd>Ctrl</kbd>+<kbd>W</kbd>, <kbd>Esc</kbd> | quit |
 
@@ -228,6 +236,7 @@ DVD.
 ```mermaid
 flowchart LR
     file[(File)] --> demux[velo-demux<br>MP4, MKV, TS, MPG]
+    web((Server)) --> net[velo-net<br>HTTP, loading ahead] --> demux
     demux --> video[velo-video<br>VA-API, Media Foundation,<br>rav1d, rusty_h264]
     demux --> audio[velo-audio<br>decoders in Rust, cpal]
     video --> render[velo-render<br>wgpu: Vulkan, Direct3D 12]
@@ -250,6 +259,7 @@ against hundreds of damaged ones.
 | [`velo-audio`](crates/velo-audio) | audio decoders, output, speed without a change of pitch |
 | [`velo-subs`](crates/velo-subs) | subtitles: reading, fonts, drawing |
 | [`velo-demux`](crates/velo-demux) | containers |
+| [`velo-net`](crates/velo-net) | videos from the web: HTTP, loading ahead, connections that break |
 | [`velo-core`](crates/velo-core) | the types they share |
 
 The [design document](docs/design/2026-12-21-velo-design.md) tells why it is built this way.

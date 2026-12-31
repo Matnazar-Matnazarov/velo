@@ -75,5 +75,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
 ] }
 
+[dev-dependencies]
+velo-net = { path = "../velo-net", features = ["testing"] }
+
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }

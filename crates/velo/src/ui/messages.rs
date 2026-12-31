@@ -61,6 +61,19 @@ pub fn paint_captions(p: &mut Painter, shown: &[Shown]) {
     p.captions(&captions.collect::<Vec<_>>());
 }
 
+/// Something is being waited for, since `t` seconds: dots that follow each
+/// other around a circle.
+pub fn paint_wait(p: &mut Painter, (x, y): (f32, f32), radius: f32, t: f32, a: f32) {
+    const DOTS: usize = 9;
+    for i in 0..DOTS {
+        let part = i as f32 / DOTS as f32;
+        let (sin, cos) = (part * std::f32::consts::TAU).sin_cos();
+        let behind = (t * 1.1 - part).rem_euclid(1.0);
+        let on = 1.0 - behind * 0.85;
+        p.circle(x + radius * sin, y - radius * cos, radius * 0.13, white(on * a));
+    }
+}
+
 /// `t` runs from 0 to 1 while the message is shown.
 pub fn paint_flash(p: &mut Painter, f: &Flash, t: f32, (w, h): (f32, f32)) {
     let a = if t < 0.6 { 1.0 } else { 1.0 - (t - 0.6) / 0.4 };

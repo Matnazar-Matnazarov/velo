@@ -99,6 +99,13 @@ texts! {
     cannot_open: "{} ochilmadi: {}", "Не удалось открыть {}: {}", "Cannot open {}: {}";
     damaged: "fayl buzilgan yoki to‘liq yuklanmagan", "файл повреждён или загружен не полностью", "the file is damaged or incomplete";
     no_video: "bu faylda video yo‘q", "в файле нет видео", "there is no video in this file";
+    not_there: "bu manzilda hech narsa yo‘q", "по этому адресу ничего нет", "there is nothing at this address";
+    not_let_in: "server ruxsat bermadi", "сервер не даёт доступа", "the server does not allow it";
+    no_connection: "ulanib bo‘lmadi ({})", "нет соединения ({})", "no connection ({})";
+    connection_lost: "Aloqa uzildi. Davom ettirish: Space", "Связь прервалась. Продолжить: пробел", "Connection lost. Space goes on";
+    no_seeking: "Bu efirda oldinga-orqaga o‘tib bo‘lmaydi", "Этот поток нельзя перематывать", "This stream cannot be skipped through";
+    no_address: "Buferda video manzili yo‘q", "В буфере нет адреса видео", "There is no address of a video on the clipboard";
+    opening: "{} ochilmoqda…", "Открываем {}…", "Opening {}…";
     no_sound: "Ovozsiz: {}", "Без звука: {}", "No sound: {}";
     resuming: "Davom ettirilmoqda  {}", "Продолжаем с {}", "Resuming at {}";
     last_video: "Oxirgi video", "Это последнее видео", "This is the last video";
@@ -241,7 +248,7 @@ texts! {
     // Start screen and file chooser.
     choosing: "Tanlanmoqda…", "Выбираем…", "Choosing…";
     open_video: "Videoni ochish", "Открыть видео", "Open a video";
-    welcome_hint: "yoki faylni shu yerga tashlang  ·  Ctrl+O  ·  Ctrl+N yangi oyna", "или перетащите файл сюда  ·  Ctrl+O  ·  Ctrl+N новое окно", "or drop a file here  ·  Ctrl+O  ·  Ctrl+N new window";
+    welcome_hint: "yoki faylni shu yerga tashlang  ·  Ctrl+O  ·  Ctrl+V internet manzili", "или перетащите файл сюда  ·  Ctrl+O  ·  Ctrl+V адрес из интернета", "or drop a file here  ·  Ctrl+O  ·  Ctrl+V an address from the web";
     recent: "So‘nggi videolar", "Недавние видео", "Recent videos";
     resume_from: "{}  dan", "с {}", "from {}";
     videos: "Videolar", "Видео", "Videos";
@@ -249,7 +256,7 @@ texts! {
 }
 
 /// Keys and what they do.
-const HELP: [(&str, [&str; 3]); 28] = [
+const HELP: [(&str, [&str; 3]); 29] = [
     ("Space, K", ["ijro / pauza", "играть / пауза", "play / pause"]),
     ("← →", ["qisqa sakrash", "перемотка", "skip"]),
     ("Shift+← →, J L", ["uzoq sakrash", "длинная перемотка", "long skip"]),
@@ -275,6 +282,7 @@ const HELP: [(&str, [&str; 3]); 28] = [
     ("S", ["sozlamalar", "настройки", "settings"]),
     ("F", ["to‘liq ekran", "во весь экран", "fullscreen"]),
     ("Ctrl+O, Ctrl+N", ["ochish, yangi oyna", "открыть, новое окно", "open, new window"]),
+    ("Ctrl+V", ["buferdagi manzilni ochish", "открыть адрес из буфера", "open the address on the clipboard"]),
     ("Right click", ["menyu", "меню", "menu"]),
     ("F1, ?", ["shu yordam", "эта справка", "this help"]),
     ("Q, Esc", ["chiqish", "выход", "quit"]),

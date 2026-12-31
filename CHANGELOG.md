@@ -7,6 +7,9 @@ Versions follow [Semantic Versioning](https://semver.org).
 - One line in a terminal installs Velo or updates it, on Linux and on Windows:
   see the README. It needs no root, checks what it has loaded, and goes on where
   it stopped when the network breaks off
+- Videos from the web: Ctrl+V opens the address on the clipboard, and
+  `velo https://...` in a terminal. They play while they load, a jump asks only
+  for the part it needs, and a connection that breaks off is taken up again
 - HDR videos (HDR10 and HLG) and those with BT.2020 colours look right on an
   ordinary screen: highlights keep their shape and hues stay what they are.
   Before, they were pale and grey. Screenshots and the pictures over the seek

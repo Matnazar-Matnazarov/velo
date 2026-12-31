@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -18,11 +18,56 @@ const LARGEST: u64 = 200 << 20;
 const THICKER: u16 = 150;
 
 /// Where the bytes of a font are: a file of its own, or a part of a video.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Bytes {
-    pub path: PathBuf,
-    pub at: u64,
-    pub len: u64,
+    place: Place,
+    at: u64,
+    len: u64,
+}
+
+#[derive(Clone)]
+enum Place {
+    File(PathBuf),
+    Held(Arc<[u8]>),
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Place::File(a), Place::File(b)) => a == b,
+            (Place::Held(a), Place::Held(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+impl Bytes {
+    /// The `len` bytes at `at` in a file.
+    pub fn of(path: &Path, at: u64, len: u64) -> Self {
+        Self { place: Place::File(path.into()), at, len }
+    }
+
+    /// Those of a video that is not on this computer.
+    pub fn held(bytes: Arc<[u8]>) -> Self {
+        Self { at: 0, len: bytes.len() as u64, place: Place::Held(bytes) }
+    }
+
+    fn open(&self) -> Option<Box<dyn ReadSeek>> {
+        Some(match &self.place {
+            Place::File(path) => Box::new(File::open(path).ok()?),
+            Place::Held(b) => Box::new(Cursor::new(b.clone())),
+        })
+    }
+
+    fn name(&self) -> String {
+        match &self.place {
+            Place::File(path) => path.display().to_string(),
+            Place::Held(_) => "loaded".into(),
+        }
+    }
 }
 
 /// What is known about a font without having read it all.
@@ -150,7 +195,8 @@ impl Fonts {
 
     /// Forgets the fonts of the last video and takes those of the next.
     pub fn attach(&mut self, inside: &[Bytes]) {
-        if self.used.len() > 4 || !self.attached.is_empty() {
+        // What has been found so far may be there in a better one now.
+        if self.used.len() > 4 || !self.attached.is_empty() || !inside.is_empty() {
             self.used.truncate(4);
             self.chosen.clear();
             self.others.clear();
@@ -303,8 +349,11 @@ impl Fonts {
 }
 
 fn read(bytes: &Bytes) -> Option<Arc<[u8]>> {
-    log::debug!("font: {}", bytes.path.display());
-    let mut file = File::open(&bytes.path).ok()?;
+    log::debug!("font: {}", bytes.name());
+    if let Place::Held(b) = &bytes.place {
+        return Some(b.clone());
+    }
+    let mut file = bytes.open()?;
     file.seek(SeekFrom::Start(bytes.at)).ok()?;
     let mut data = Vec::new();
     file.take(bytes.len.min(LARGEST)).read_to_end(&mut data).ok()?;
@@ -342,14 +391,7 @@ fn look_in(folders: &[PathBuf]) -> Vec<Known> {
                     open.push((path, deep + 1));
                 }
             } else if is_font(&path) {
-                found.extend(
-                    know(&Bytes {
-                        path,
-                        at: 0,
-                        len: about.len(),
-                    })
-                    .unwrap_or_default(),
-                );
+                found.extend(know(&Bytes::of(&path, 0, about.len())).unwrap_or_default());
             }
         }
     }
@@ -366,7 +408,7 @@ fn is_font(path: &Path) -> bool {
 
 /// Reads only the names and the weight of the fonts in a file.
 fn know(bytes: &Bytes) -> Option<Vec<Known>> {
-    let mut file = File::open(&bytes.path).ok()?;
+    let mut file = bytes.open()?;
     let mut read = |at: u64, len: u32| -> Option<Vec<u8>> {
         // Fonts are small next to these; damaged files say anything.
         if len > TABLE || at.checked_add(len as u64)? > bytes.len {
@@ -443,11 +485,7 @@ pub(crate) mod tests {
         // As in a video: with something before and behind it.
         let path = std::env::temp_dir().join(format!("velo-font-{}", std::process::id()));
         std::fs::write(&path, [&[7; 100], OWN_FONT, &[9; 50]].concat()).unwrap();
-        let inside = Bytes {
-            path: path.clone(),
-            at: 100,
-            len: OWN_FONT.len() as u64,
-        };
+        let inside = Bytes::of(&path, 100, OWN_FONT.len() as u64);
         let known = know(&inside).unwrap();
         assert_eq!(known.len(), 1);
         let family = known[0].families[0].clone();
@@ -463,6 +501,8 @@ pub(crate) mod tests {
         assert_eq!(fonts.find(&wanted(&family, 400, false)), OWN);
         std::fs::remove_file(&path).unwrap();
         assert!(know(&inside).is_none());
+        fonts.attach(&[Bytes::held(OWN_FONT.into())]);
+        assert!(fonts.find(&wanted(&family, 400, false)) >= 4);
     }
 
     #[test]
@@ -482,11 +522,7 @@ pub(crate) mod tests {
             }
             std::fs::write(&path, &bad).unwrap();
             let mut fonts = Fonts::new(OWN_FONT, Vec::new());
-            fonts.attach(&[Bytes {
-                path: path.clone(),
-                at: 0,
-                len: bad.len() as u64,
-            }]);
+            fonts.attach(&[Bytes::of(&path, 0, bad.len() as u64)]);
             let names: Vec<String> = fonts.attached.iter().flat_map(|k| k.families.clone()).collect();
             for n in names {
                 let i = fonts.find(&wanted(&n, 400, false));

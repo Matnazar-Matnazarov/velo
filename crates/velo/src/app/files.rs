@@ -4,7 +4,15 @@ impl Player {
     /// Starts playing `path` in the existing window (or before it exists).
     /// The previous file's position is remembered first.
     pub(super) fn start_file(&mut self, path: PathBuf) -> Result<(), String> {
+        let media = Media::open(&path)?;
+        self.start_media(path, media)
+    }
+
+    /// The same with what is open already.
+    fn start_media(&mut self, path: PathBuf, media: Media) -> Result<(), String> {
         self.remember_position();
+        self.opening = None;
+        (self.stalled, self.stalls) = (None, 0);
         // Stop the old decoder and sound before opening the new ones.
         self.pipeline = None;
         let muted = self.clock.muted();
@@ -32,7 +40,7 @@ impl Player {
         };
         // Where it was left, right away: not first the start and then a seek.
         let from = library::Positions::load().get(&path).unwrap_or(0);
-        let mut pipeline = Pipeline::start(path.clone(), self.mode, from, open_audio, move || {
+        let mut pipeline = Pipeline::play(media, self.mode, from, open_audio, move || {
             if hungry.swap(false, Ordering::SeqCst) {
                 let _ = proxy.send_event(Wake::Frames);
             }
@@ -72,7 +80,17 @@ impl Player {
         self.decoder = pipeline.info.decoder;
         self.sound_tries = 0;
         self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
-        self.subs.open(&self.path, &pipeline.info.subtitle_tracks, &pipeline.info.fonts);
+        let fonts = &pipeline.info.fonts;
+        match pipeline.stream.clone().filter(|_| !fonts.is_empty()) {
+            None => self.subs.open(&self.path, &pipeline.info.subtitle_tracks, fonts),
+            Some(stream) => {
+                self.subs.open(&self.path, &pipeline.info.subtitle_tracks, &[]);
+                let (proxy, places, path) = (self.proxy.clone(), fonts.clone(), self.path.clone());
+                in_background("velo-attached", move || {
+                    let _ = proxy.send_event(Wake::Fonts(path, Media::load_fonts(&stream, &places)));
+                });
+            }
+        }
         self.painter.forget_captions();
         // Shape and tone carry over to the next file; the rest is per video.
         self.file_turn = Turn::quarters((pipeline.info.video.rotation / 90) as u8);
@@ -85,10 +103,9 @@ impl Player {
             ..Default::default()
         };
         self.playlist.open(&self.path);
-        let file_name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.names = self.playlist.items().iter().map(file_name).collect();
+        self.names = self.playlist.items().iter().map(|p| library::name(p)).collect();
 
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = library::name(&self.path);
         let v = &pipeline.info.video;
         let engine = if velo_video::on_gpu(pipeline.info.decoder) { "GPU" } else { "CPU" };
         let mut sub = format!("{}\u{00d7}{}  \u{00b7}  {}  \u{00b7}  {engine}", v.width, v.height, v.codec);
@@ -99,7 +116,8 @@ impl Player {
         }
         self.subtitle = sub;
         self.title = name.clone();
-        self.url = desktop::file_url(&self.path);
+        let address = velo_demux::address(&self.path);
+        self.url = address.map_or_else(|| desktop::file_url(&self.path), |u| u.to_string());
         if let Some(w) = &self.window {
             w.set_title(&format!("{name} \u{2014} velo"));
         }
@@ -164,8 +182,11 @@ impl Player {
         self.remember_position();
         self.advancing = None;
         self.failures = 0;
+        if velo_demux::address(&path).is_some() {
+            return self.ask_for(path);
+        }
         if let Err(e) = self.start_file(path.clone()) {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = library::name(&path);
             log::warn!("{}: {e}", path.display());
             self.show_welcome(Some(fill(t().cannot_open, &[&name, &e])));
         }
@@ -174,8 +195,66 @@ impl Player {
         }
     }
 
+    /// Opens an address. The start screen is shown until the server has
+    /// answered; `Wake::Loaded` tells what it said.
+    pub(super) fn ask_for(&mut self, path: PathBuf) {
+        self.show_welcome(None);
+        self.asked += 1;
+        self.opening = Some(self.asked);
+        if let Some(w) = &mut self.welcome {
+            w.opening = Some((library::name(&path), Instant::now()));
+        }
+        let (proxy, number) = (self.proxy.clone(), self.asked);
+        in_background("velo-open", move || {
+            let media = Media::open(&path);
+            let _ = proxy.send_event(Wake::Loaded(number, path, media));
+        });
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    pub(super) fn on_loaded(&mut self, number: u64, path: PathBuf, media: Result<Media, String>) {
+        if self.opening != Some(number) {
+            // Something else has been opened in the meantime.
+            return;
+        }
+        let first = self.asked == 1 && self.names.is_empty();
+        let name = library::name(&path);
+        if let Err(e) = media.and_then(|m| self.start_media(path, m)) {
+            self.show_welcome(Some(fill(t().cannot_open, &[&name, &e])));
+        } else if let (true, Some(p), Some(w)) = (first, &self.pipeline, &self.window)
+            && !self.tiled
+            && !w.is_maximized()
+            && w.fullscreen().is_none()
+        {
+            let _ = w.request_inner_size(fitting(p.info.video.display_size(), w.current_monitor()));
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Opens what is on the clipboard, if that is an address or a file.
+    pub(super) fn paste(&mut self) {
+        let proxy = self.proxy.clone();
+        in_background("velo-paste", move || {
+            let text = desktop::clipboard_text().unwrap_or_default();
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            let path = velo_demux::address(line.as_ref()).map(|_| PathBuf::from(line));
+            let path = path.or_else(|| desktop::file_path(line));
+            let path = path.or_else(|| Some(PathBuf::from(line)).filter(|p| p.is_absolute() && p.is_file()));
+            let _ = proxy.send_event(match path {
+                Some(p) => Wake::Opened(vec![p], false),
+                None => Wake::NoAddress,
+            });
+        });
+    }
+
     pub(super) fn show_welcome(&mut self, error: Option<String>) {
         self.pipeline = None;
+        self.opening = None;
+        self.stalled = None;
         self.osd.close_panels();
         self.painter.forget_captions();
         if let Some(r) = &mut self.renderer {
@@ -274,7 +353,7 @@ impl Player {
             // Move even if it fails, so the next try is the one after it.
             self.playlist.open(&path);
             self.advancing = Some((dir, wrap));
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = library::name(&path);
             match self.start_file(path) {
                 Ok(()) => return true,
                 Err(e) => {
@@ -344,6 +423,24 @@ impl Player {
         self.osd.flash(Flash::Text(if on { t().shuffle_on } else { t().shuffle_off }.into()));
         self.osd.poke();
     }
+}
+
+/// Does what may take long without anybody waiting for it.
+fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        log::warn!("{name}: {e}");
+    }
+}
+
+/// The size of a window for a video of this size: at most 80 % of the screen,
+/// in the shape of the video.
+pub(super) fn fitting((w, h): (f64, f64), monitor: Option<MonitorHandle>) -> LogicalSize<f64> {
+    let (w, h) = (w.max(320.0), h.max(180.0));
+    let k = monitor.map_or(1.0, |m| {
+        let s = m.size().to_logical::<f64>(m.scale_factor());
+        (s.width * 0.8 / w).min(s.height * 0.8 / h).min(1.0)
+    });
+    LogicalSize::new(w * k, h * k)
 }
 
 /// Starts another Velo window (a separate process, so windows never stall

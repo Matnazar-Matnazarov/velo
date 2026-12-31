@@ -6,8 +6,12 @@ license.workspace = true
 
 [dependencies]
 velo-core.workspace = true
+velo-net = { path = "../velo-net" }
 log.workspace = true
 matroska-demuxer = "0.8"
 # Subtitles in older MKV files are compressed.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 re_mp4 = "0.6"
+
+[dev-dependencies]
+velo-net = { path = "../velo-net", features = ["testing"] }

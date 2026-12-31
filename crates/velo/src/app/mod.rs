@@ -26,13 +26,14 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::clock::Clock;
 use crate::lang::{Lang, fill, t};
 use crate::ui::{self, Cover, Do, Flash, Hit, Item, Kind, Osd, Row, STRIP, Setting, View, tab, welcome};
 use crate::{desktop, lang, library, shot, tracks};
-use crate::pipeline::{Output, Pipeline};
+use crate::pipeline::{Media, Output, Pipeline};
 use crate::playlist::{After, Playlist, Repeat};
 use crate::settings::{LONG_STEPS, SHORT_STEPS, SUB_SIZES, SeekMode, Settings, VOLUME_STEPS};
 use crate::thumbs::{Key as Thumb, Made, Shelf, Thumbs};
@@ -78,6 +79,12 @@ pub enum Wake {
     Shot(Result<shot::Saved, String>),
     /// A cover, a frame of the A-B range or a picture of a preview.
     Made(Made),
+    /// What a server said when it was asked for a video.
+    Loaded(u64, PathBuf, Result<Media, String>),
+    /// The fonts within a video on a server.
+    Fonts(PathBuf, Vec<Arc<[u8]>>),
+    /// The clipboard has nothing that could be opened.
+    NoAddress,
     /// The sound device is gone.
     SoundLost,
     /// It is time to try for another graphics device.
@@ -149,6 +156,16 @@ struct Player {
     failure: Option<String>,
     /// The decoder gave up before the first picture.
     broken: Option<String>,
+    /// Servers are asked in the background: how often one has been, and which
+    /// answer is waited for.
+    asked: u64,
+    opening: Option<u64>,
+    /// Playback stands still until more has come over the network.
+    stalled: Option<Instant>,
+    /// How often it has since the video was opened.
+    stalls: u64,
+    /// When the dots that show it move again.
+    dots_at: Instant,
     subs: SubTracks,
     /// Stream index of the audio track playing.
     audio_track: Option<usize>,
@@ -289,6 +306,11 @@ impl Player {
             failures: 0,
             failure: None,
             broken: None,
+            asked: 0,
+            opening: None,
+            stalled: None,
+            stalls: 0,
+            dots_at: Instant::now(),
             subs: SubTracks::new(desktop::fonts()),
             audio_track: None,
             sound_tries: 0,
@@ -326,32 +348,23 @@ impl ApplicationHandler<Wake> for Player {
         }
         let path = self.path.clone();
         let mut failed = None;
+        let remote = velo_demux::address(&path).is_some();
         if !path.as_os_str().is_empty()
+            && !remote
             && let Err(e) = self.start_file(path.clone())
         {
             eprintln!("velo: {}: {e}", path.display());
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = library::name(&path);
             failed = Some(fill(t().cannot_open, &[&name, &e]));
         }
-        // Fit the video into 80 % of the screen, keeping its aspect ratio.
-        let (mut w, mut h) = match &self.pipeline {
-            Some(p) => {
-                let (w, h) = p.info.video.display_size();
-                (w.max(320.0), h.max(180.0))
-            }
-            None => (960.0, 600.0),
-        };
-        if let Some(m) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) {
-            let s = m.size().to_logical::<f64>(m.scale_factor());
-            let k = (s.width * 0.8 / w).min(s.height * 0.8 / h).min(1.0);
-            (w, h) = (w * k, h * k);
-        }
+        let size = self.pipeline.as_ref().map_or((960.0, 600.0), |p| p.info.video.display_size());
+        let monitor = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
         let title = if self.pipeline.is_some() { format!("{} \u{2014} velo", self.title) } else { "Velo".into() };
         let attrs = Window::default_attributes()
             .with_title(title)
             .with_decorations(false)
             .with_transparent(false)
-            .with_inner_size(LogicalSize::new(w, h))
+            .with_inner_size(files::fitting(size, monitor))
             .with_min_inner_size(LogicalSize::new(240.0, 135.0));
         let window = match event_loop.create_window(desktop::dress(attrs)) {
             Ok(w) => Arc::new(w),
@@ -403,6 +416,8 @@ impl ApplicationHandler<Wake> for Player {
         self.osd.window_buttons = self.window_buttons();
         if self.pipeline.is_some() {
             self.greet();
+        } else if remote {
+            self.ask_for(path);
         } else {
             self.show_welcome(failed);
         }
@@ -441,6 +456,16 @@ impl ApplicationHandler<Wake> for Player {
                     w.request_redraw();
                 }
             }
+            Wake::Loaded(number, path, media) => self.on_loaded(number, path, media),
+            Wake::Fonts(path, fonts) => {
+                if path == self.path {
+                    self.subs.attach(fonts);
+                }
+            }
+            Wake::NoAddress => match &mut self.welcome {
+                Some(w) => w.error = Some(t().no_address.into()),
+                None => self.osd.flash(Flash::Text(t().no_address.into())),
+            },
             Wake::Graphics => self.renew_graphics(event_loop),
             Wake::Frames => {}
         }
@@ -629,7 +654,14 @@ impl Player {
         }
         self.order_thumbs();
         let (redraw, ui) = self.osd.tick(paused, Instant::now());
-        if redraw {
+        // The dots that say so move while something is waited for.
+        let waits = self.stalled.is_some() || self.opening.is_some();
+        let turn = waits && Instant::now() >= self.dots_at;
+        if turn {
+            self.dots_at = Instant::now() + Duration::from_millis(50);
+        }
+        let dots = waits.then_some(self.dots_at);
+        if redraw || turn {
             window.request_redraw();
         }
         let hide = self.osd.hide_pointer();
@@ -637,7 +669,7 @@ impl Player {
             self.pointer_hidden = hide;
             window.set_cursor_visible(!hide);
         }
-        match [video, ui, self.fingers.deadline()].into_iter().flatten().min() {
+        match [video, ui, dots, self.fingers.deadline()].into_iter().flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

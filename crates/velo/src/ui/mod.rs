@@ -167,6 +167,8 @@ pub struct View<'a> {
     pub info: Vec<String>,
     /// Playback speed (1.0 = normal).
     pub speed: f64,
+    /// Seconds for which nothing has come over the network.
+    pub waits: Option<f32>,
 }
 
 pub struct Osd {
@@ -467,6 +469,11 @@ impl Osd {
 
         // Above the controls while those are shown.
         captions(p, (BOTTOM_H + 16.0 + self.strip.as_ref().map_or(0.0, |s| s.card.h + 4.0)) * a);
+        if let Some(t) = v.waits {
+            let r = 24.0;
+            p.circle(w / 2.0, h / 2.0, r * 1.7, black(0.55));
+            messages::paint_wait(p, (w / 2.0, h / 2.0), r, t, 1.0);
+        }
         if let Some((f, at)) = &self.flash {
             let t = at.elapsed().as_secs_f32() / FLASH.as_secs_f32();
             messages::paint_flash(p, f, t.min(1.0), v.size);

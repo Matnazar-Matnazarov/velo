@@ -17,7 +17,8 @@ pub struct Saved {
 
 /// `film_00-12-34.567.png`
 fn file_name(video: &Path, at: Micros) -> String {
-    let stem = video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
+    let name = crate::library::name(video);
+    let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
     let ms = at.max(0) / 1000;
     let (h, m, s, ms) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
     format!("{stem}_{h:02}-{m:02}-{s:02}.{ms:03}.png")

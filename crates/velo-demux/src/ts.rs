@@ -5,8 +5,6 @@
 //! file is and where its keyframes are has to be found by looking.
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{Seek, SeekFrom};
 
 use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, Result, StreamInfo, StreamKind};
 
@@ -15,7 +13,7 @@ use crate::mpeg::{
     Frames, Picture, Pictures, Piecewise, STEP, find_frame, find_key, frame_header, micros, mpeg2_header, stamps,
     starts_intra,
 };
-use crate::read_full;
+use crate::Source;
 
 const SYNC: u8 = 0x47;
 const CELL: usize = 188;
@@ -114,7 +112,7 @@ struct Track {
 }
 
 pub struct TsDemuxer {
-    file: File,
+    file: Source,
     len: u64,
     first: u64,
     stride: usize,
@@ -137,10 +135,10 @@ pub struct TsDemuxer {
 }
 
 impl TsDemuxer {
-    pub fn open(mut file: File) -> Result<Self> {
-        let len = file.metadata()?.len();
+    pub fn open(file: Source) -> Result<Self> {
+        let len = file.size()?;
         let mut head = vec![0; 204 * 9];
-        let n = read_full(&mut file, &mut head)?;
+        let n = file.read_at(&mut head, 0)?;
         let (first, stride) = layout(&head[..n]).ok_or_else(|| Error::Malformed("no transport stream cells".into()))?;
         let mut d = Self {
             file,
@@ -161,7 +159,9 @@ impl TsDemuxer {
         };
         d.find_streams()?;
         d.learn()?;
-        d.duration = d.find_end()?.map(|end| micros(end - d.base).max(0) + d.frame);
+        if !d.file.is_endless() {
+            d.duration = d.find_end()?.map(|end| micros(end - d.base).max(0) + d.frame);
+        }
         d.go(d.first)?;
         Ok(d)
     }
@@ -173,7 +173,6 @@ impl TsDemuxer {
     }
 
     fn go(&mut self, to: u64) -> Result<()> {
-        self.file.seek(SeekFrom::Start(to))?;
         self.pos = to;
         self.buf.clear();
         self.at = 0;
@@ -201,7 +200,7 @@ impl TsDemuxer {
                 self.at = 0;
                 let old = self.buf.len();
                 self.buf.resize(old + (self.stride * 1024), 0);
-                let n = read_full(&mut self.file, &mut self.buf[old..])?;
+                let n = self.file.read_at(&mut self.buf[old..], self.pos)?;
                 self.buf.truncate(old + n);
                 self.pos += n as u64;
                 if self.buf.len() < CELL {
@@ -673,6 +672,9 @@ impl Demuxer for TsDemuxer {
     }
 
     fn seek(&mut self, to: Micros) -> Result<Micros> {
+        if self.file.is_endless() {
+            return Err(Error::Unsupported("a stream without an end has no places to go to".into()));
+        }
         let (pos, t) = find_key(self, self.first, self.len, to)?;
         self.go(pos)?;
         Ok(t)
