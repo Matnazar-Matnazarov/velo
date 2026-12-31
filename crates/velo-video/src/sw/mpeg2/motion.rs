@@ -81,11 +81,11 @@ impl Macroblock {
         s.copy::<16>(&mut self.y[first * 16..], step * 16, count, mix);
         // Half as many samples, so half as far, towards none.
         let by = by.map(|v| v / 2);
-        for i in 0..2 {
+        for (i, c) in self.c.iter_mut().enumerate() {
             let s = Source::new(from, i + 1, lines, (x / 2, y / 2), by, (8, count / 2));
             // Halves of a macroblock one above the other are so in the colours.
             let first = if step == 1 { first / 2 } else { first };
-            s.copy::<8>(&mut self.c[i][first * 8..], step * 8, count / 2, mix);
+            s.copy::<8>(&mut c[first * 8..], step * 8, count / 2, mix);
         }
     }
 }
@@ -175,9 +175,9 @@ mod tests {
         for (i, s) in f.planes[0].iter_mut().enumerate() {
             *s = (i % 64 * 2 + i / 64) as u8;
         }
-        for p in 1..3 {
-            for (i, s) in f.planes[p].iter_mut().enumerate() {
-                *s = (i % 32 * 2 + i / 32 + 100 * (p - 1)) as u8;
+        for (p, plane) in f.planes[1..].iter_mut().enumerate() {
+            for (i, s) in plane.iter_mut().enumerate() {
+                *s = (i % 32 * 2 + i / 32 + 100 * p) as u8;
             }
         }
         f
