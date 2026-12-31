@@ -645,6 +645,7 @@ fn send_planes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     const BT709: Color =
         Color { matrix: velo_core::ColorSpace::Bt709, full_range: false, transfer: velo_core::Transfer::Sdr, wide: false };
@@ -695,7 +696,15 @@ mod tests {
         }
     }
 
-    fn graphics() -> Option<(wgpu::Device, wgpu::Queue)> {
+    /// A graphics device for one test at a time. The one Windows has for
+    /// computers without a card crashes now and then when a second device is
+    /// in use while it compiles a shader. The player never has two.
+    ///
+    /// The guard comes first, for what is declared first is dropped last.
+    fn graphics() -> Option<(MutexGuard<'static, ()>, wgpu::Device, wgpu::Queue)> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        // A test that failed has let go of its device too.
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skip: no GPU");
@@ -703,12 +712,13 @@ mod tests {
         };
         let deep = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         let wanted = wgpu::DeviceDescriptor { required_features: deep, ..Default::default() };
-        Some(pollster::block_on(adapter.request_device(&wanted)).unwrap())
+        let (device, queue) = pollster::block_on(adapter.request_device(&wanted)).unwrap();
+        Some((alone, device, queue))
     }
 
     /// Red, green and blue of every pixel of a picture shown at `target`.
     fn seen(size: (u32, u32), target: (u32, u32), y: impl Fn(u32, u32) -> u8, u: impl Fn(u32, u32) -> u8) -> Option<Vec<[u8; 3]>> {
-        let (device, queue) = graphics()?;
+        let (_alone, device, queue) = graphics()?;
         let screen = wgpu::TextureFormat::Rgba8Unorm;
         let mut picture = Picture::new(&device, &queue, screen);
         let ((w, h), (cw, ch)) = (size, (size.0 / 2, size.1 / 2));
@@ -766,7 +776,7 @@ mod tests {
     /// buffers they travel in are used again.
     #[test]
     fn pictures_arrive_in_the_textures() {
-        let Some((device, queue)) = graphics() else { return };
+        let Some((_alone, device, queue)) = graphics() else { return };
         for (width, height, pad) in [(333u32, 77u32, 11usize), (512, 64, 0)] {
             let texture = |w, h| {
                 device.create_texture(&wgpu::TextureDescriptor {
@@ -830,7 +840,7 @@ mod tests {
     /// ordinary and HDR.
     #[test]
     fn the_shader_agrees_with_the_formulas() {
-        let Some((device, queue)) = graphics() else { return };
+        let Some((_alone, device, queue)) = graphics() else { return };
         let deep = device.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         let screen = wgpu::TextureFormat::Rgba8Unorm;
         let mut picture = Picture::new(&device, &queue, screen);
