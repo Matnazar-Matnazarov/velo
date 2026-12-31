@@ -22,6 +22,13 @@ Versions follow [Semantic Versioning](https://semver.org).
 - Colours follow what the video or the file says instead of being guessed from
   its height, and videos with the full range of brightness are no longer too
   dark in the shadows and too bright in the lights
+- On Linux the graphics card decodes AV1 too, where it can, with the film grain
+- AV1 in black and white, with twelve bits or with finer colours (4:2:2, 4:4:4)
+  is shown. Before, the picture stayed black or came out too bright
+- VP9 on Linux no longer stutters where a video shows a picture that was decoded
+  long before: it came with the wrong time
+- A damaged HEVC file can no longer make the program hang, and damage in VP9 no
+  longer ends the video: it goes on with the next keyframe
 - AV1 on the CPU decodes up to half as fast again: its threads no longer wait
   for each other after every picture
 - Picture and sound stay together however long a video plays. Where the sound

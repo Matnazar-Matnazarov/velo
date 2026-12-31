@@ -1768,8 +1768,8 @@ impl Parser {
             spatial_id: Default::default(),
         };
 
-        let obu_reserved_1bit = r.0.read_bit()?;
-        assert!(!obu_reserved_1bit); // Must be set to zero as per spec.
+        // velo: a decoder has to ignore it. It ended the program here.
+        let _obu_reserved_1bit = r.0.read_bit()?;
 
         if header.extension_flag {
             header.temporal_id = r.0.read_bits::<u32>(3)?;
@@ -1822,12 +1822,12 @@ impl Parser {
         // Both "low-overhead" and Annex B are now at the same point, i.e.: a
         // open_bitstream_unit() follows.
         let header = Self::parse_obu_header(&mut reader)?;
-        if matches!(self.stream_format, StreamFormat::LowOverhead) {
-            assert!(header.has_size_field);
-        }
-
         let obu_size: usize = if header.has_size_field {
             reader.read_leb128()? as usize
+        } else if matches!(self.stream_format, StreamFormat::LowOverhead) {
+            // velo: the last OBU of a sample in MP4 and Matroska may leave its
+            // size out; it goes on to the end.
+            data.len() - reader.consumed(0) as usize
         } else {
             /* trap any bugs when computing the final length */
             obu_length
@@ -1870,9 +1870,13 @@ impl Parser {
             }
         }
 
+        // velo: a cut off or damaged one says more than there is.
+        let body = start_offset.checked_add(obu_size).and_then(|end| data.get(start_offset..end));
+        let body = body.ok_or("OBU goes on past the end of the data")?;
+
         Ok(ObuAction::Process(Obu {
             header,
-            data: Cow::from(&data[start_offset..start_offset + obu_size]),
+            data: Cow::from(body),
             bytes_used: start_offset + obu_size,
         }))
     }
@@ -2349,11 +2353,15 @@ impl Parser {
                 i -= 1;
             }
         } else {
-            let mut widest_tile_sb = 0;
+            let mut widest_tile_sb = 1;
             let mut start_sb = 0;
             let mut i = 0;
 
             while start_sb < sb_cols {
+                // velo: only damaged streams have more, and here was no end to it.
+                if i >= MAX_TILE_COLS {
+                    return Err("too many tile columns".into());
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
 
                 let max_width = std::cmp::min(sb_cols - start_sb, max_tile_width_sb);
@@ -2380,6 +2388,9 @@ impl Parser {
             let mut start_sb = 0;
             let mut i = 0;
             while start_sb < sb_rows {
+                if i >= MAX_TILE_ROWS {
+                    return Err("too many tile rows".into());
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 let max_height = std::cmp::min(sb_rows - start_sb, max_tile_height_sb);
                 ti.height_in_sbs_minus_1[i] = r.read_ns(max_height.try_into().unwrap())?;
@@ -2589,6 +2600,8 @@ impl Parser {
     ) -> Result<(), String> {
         let lf = &mut fh.loop_filter_params;
         if fh.coded_lossless || fh.allow_intrabc {
+            // velo: nothing is filtered, so there is nothing to adjust.
+            lf.loop_filter_delta_enabled = false;
             lf.loop_filter_level[0] = 0;
             lf.loop_filter_level[1] = 0;
             lf.loop_filter_ref_deltas = [1, 0, 0, 0, -1, 0, -1, -1];
@@ -2896,32 +2909,26 @@ impl Parser {
             return Ok(true);
         }
 
-        let alpha0 = helpers::clip3(-32768, 32767, warp_params[2] - (1 << WARPEDMODEL_PREC_BITS));
-        let beta0 = helpers::clip3(-32768, 32767, warp_params[3]);
-
+        // velo: 7.11.3.6 in 64 bits, as the products need. They were cut off to
+        // 32, and drivers were told that good parameters are not valid.
+        if warp_params[2] <= 0 {
+            return Ok(false);
+        }
+        let mat = warp_params.map(i64::from);
+        let round = |x: i64, n: u32| {
+            let half = if n == 0 { 0 } else { 1 << (n - 1) };
+            ((x.abs() + half) >> n) * x.signum()
+        };
+        let clip = |x: i64| x.clamp(-32768, 32767);
+        let reduce = |x: i64| round(x, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS;
         let (div_shift, div_factor) = helpers::resolve_divisor(warp_params[2])?;
+        let divide = |x: i64| round(x * i64::from(div_factor), div_shift);
 
-        let v = i64::from(warp_params[4] << WARPEDMODEL_PREC_BITS);
-        let v = (v * i64::from(div_factor)) as i32;
-        let gamma0 = helpers::clip3(-32678, 32767, helpers::round2signed(v, div_shift)?);
-
-        let w = warp_params[3] * warp_params[4];
-
-        let delta0 = helpers::clip3(
-            -32768,
-            32767,
-            warp_params[5]
-                - helpers::round2signed(w * div_factor, div_shift)?
-                - (1 << WARPEDMODEL_PREC_BITS),
-        );
-
-        let alpha =
-            helpers::round2signed(alpha0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
-        let beta = helpers::round2signed(beta0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
-        let gamma =
-            helpers::round2signed(gamma0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
-        let delta =
-            helpers::round2signed(delta0, WARP_PARAM_REDUCE_BITS)? << WARP_PARAM_REDUCE_BITS;
+        let one = 1 << WARPEDMODEL_PREC_BITS;
+        let alpha = reduce(clip(mat[2] - one));
+        let beta = reduce(clip(mat[3]));
+        let gamma = reduce(clip(divide(mat[4] << WARPEDMODEL_PREC_BITS)));
+        let delta = reduce(clip(mat[5] - divide(mat[3] * mat[4]) - one));
 
         #[allow(clippy::needless_bool)]
         let warp_valid = if 4 * alpha.abs() + 7 * beta.abs() >= (1 << WARPEDMODEL_PREC_BITS)
@@ -2996,9 +3003,11 @@ impl Parser {
         if fh.primary_ref_frame == PRIMARY_REF_NONE {
             // setup_past_independence()
             #[allow(clippy::needless_range_loop)]
-            for ref_frame in ReferenceFrameType::Last as usize..ReferenceFrameType::AltRef as usize
+            // velo: the last reference and the last parameter were left out,
+            // and with them the rest of the header was read wrong.
+            for ref_frame in ReferenceFrameType::Last as usize..=ReferenceFrameType::AltRef as usize
             {
-                for i in 0..5 {
+                for i in 0..6 {
                     prev_gm_params[ref_frame][i] =
                         if i % 3 == 2 { 1 << WARPEDMODEL_PREC_BITS } else { 0 }
                 }
@@ -3862,6 +3871,10 @@ impl Parser {
         }
 
         let frame_header_obu = self.parse_frame_header_obu(&obu)?;
+        // velo: with a damaged length nothing is left after the header.
+        if obu.data.len() < frame_header_obu.header_bytes {
+            return Err("the frame ends inside its header".into());
+        }
         let obu = Obu {
             header: obu.header,
             data: match obu.data {
@@ -3956,7 +3969,8 @@ impl Parser {
     }
 
     pub fn highest_operating_point(&self) -> Option<u32> {
-        if self.operating_point_idc == 0 {
+        // velo: a damaged one may name layers in time and none in space.
+        if self.operating_point_idc >> 8 == 0 {
             /* No scalability information, all OBUs must be decoded */
             None
         } else {

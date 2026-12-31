@@ -1,5 +1,7 @@
 //! Video decoders. `open` picks the best one available for a stream.
 
+#[cfg(target_os = "linux")]
+mod av1;
 #[cfg(windows)]
 mod mediafoundation;
 pub mod nal;

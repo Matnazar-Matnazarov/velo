@@ -142,7 +142,7 @@ Also:
 | HEVC, 8 and 10 bit | GPU | GPU, with the extension |
 | VP9 | GPU | GPU, with the extension |
 | VP8 | GPU | where Windows has a decoder |
-| AV1 | CPU | GPU with the extension, CPU |
+| AV1 | GPU, CPU | GPU with the extension, CPU |
 | MPEG-2, MPEG-1 | CPU | CPU |
 
 **Containers:** MP4, MOV, MKV, WebM, MPEG transport streams (`.ts`, `.m2ts`) and

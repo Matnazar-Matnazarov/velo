@@ -644,7 +644,13 @@ impl Parser {
         let sz_index = 2 + frames_in_superframe * bytes_per_framesize;
 
         let data = resource.as_ref();
-        let index_offset = data.len() - sz_index as usize;
+        // velo: a damaged frame may end like an index that would be longer.
+        let Some(index_offset) = data.len().checked_sub(sz_index as usize) else {
+            return Ok(SuperframeHeader {
+                frames_in_superframe: 1,
+                frame_sizes: vec![bitstream.len()],
+            });
+        };
         let first_byte = data[index_offset];
         let last_byte = *data.last().ok_or_else(|| String::from("superframe header is empty"))?;
 
@@ -1177,6 +1183,10 @@ impl Parser {
 
         for i in 0..superframe_hdr.frames_in_superframe {
             let frame_sz = superframe_hdr.frame_sizes[i as usize];
+            // velo: so may the sizes in it be.
+            if frame_sz > resource.len() - offset {
+                return Err("a frame goes on past the end of its superframe".into());
+            }
             let frame = self.parse_frame(resource, offset, frame_sz)?;
             offset += frame_sz;
             frames.push(frame);

@@ -51,23 +51,32 @@ fn check(name: &str) {
     assert_eq!((gpu[0].width, gpu[0].height), (1280, 720));
 }
 
-#[test]
-fn h264_matches_cpu_decoder() {
-    let Some(gpu) = decode("h264_high.mp4", Mode::Gpu) else { return };
-    let cpu = decode("h264_high.mp4", Mode::Cpu).unwrap();
+fn matches_cpu_decoder(name: &str) {
+    let Some(gpu) = decode(name, Mode::Gpu) else { return };
+    let cpu = decode(name, Mode::Cpu).unwrap();
     assert_eq!(gpu.len(), cpu.len());
     for (g, c) in gpu.iter().zip(&cpu) {
         assert_eq!(g.pts, c.pts);
         let p = luma_psnr(g, c);
         // Both decoders are bit-exact by spec; allow a margin, never artifacts.
-        assert!(p > 50.0, "frame {} differs: {p:.1} dB", g.pts);
+        assert!(p > 50.0, "{name}: frame {} differs: {p:.1} dB", g.pts);
     }
 }
+
+#[test]
+fn h264_matches_cpu_decoder() { matches_cpu_decoder("h264_high.mp4") }
+/// Runs only where the graphics card knows AV1.
+#[test]
+fn av1_matches_cpu_decoder() { matches_cpu_decoder("av1.mkv") }
 
 #[test]
 fn hevc() { check("hevc.mp4") }
 #[test]
 fn vp9() { check("vp9.webm") }
+/// A picture that was decoded long before it is shown comes at the time of the
+/// packet that shows it, not at the one of its own.
+#[test]
+fn vp9_shown_again() { check("vp9_again.webm") }
 #[test]
 fn h264_mkv() { check("h264_high.mkv") }
 

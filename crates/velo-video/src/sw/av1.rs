@@ -6,7 +6,7 @@ use velo_core::{Codes, Error, Extradata, Packet, PixelFormat, Result, StreamInfo
 use rav1d::Dav1dResult;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
-use rav1d::include::dav1d::headers::DAV1D_PIXEL_LAYOUT_I420;
+use rav1d::include::dav1d::headers::{DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I422, DAV1D_PIXEL_LAYOUT_I444};
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use rav1d::src::lib::{
     dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_flush, dav1d_get_picture,
@@ -119,26 +119,35 @@ impl Av1Cpu {
     }
 
     fn convert(&self, pic: &Dav1dPicture) -> Option<VideoFrame> {
-        if pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 {
-            log::warn!("AV1 layout {} not supported yet", pic.p.layout);
-            return None;
-        }
         let (w, h) = (pic.p.w as usize, pic.p.h as usize);
         let hbd = pic.p.bpc > 8;
         let bps = if hbd { 2 } else { 1 };
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let mut planes: [Vec<u8>; 3] = Default::default();
         for (i, plane) in planes.iter_mut().enumerate() {
-            let ptr = pic.data[i]?.as_ptr() as *const u8;
-            let stride = pic.stride[(i > 0) as usize] as usize;
             let (pw, ph) = if i == 0 { (w, h) } else { (cw, ch) };
-            let row = pw * bps;
-            plane.reserve_exact(row * ph);
-            for y in 0..ph {
-                // SAFETY: rav1d guarantees `ph` rows of `stride` bytes per plane.
-                let src = unsafe { std::slice::from_raw_parts(ptr.add(y * stride), row) };
-                plane.extend_from_slice(src);
+            if i > 0 && pic.p.layout == DAV1D_PIXEL_LAYOUT_I400 {
+                *plane = if hbd { 512u16.to_le_bytes().repeat(pw * ph) } else { vec![128; pw * ph] };
+                continue;
             }
+            // How large the plane is in the file. The rest of the player knows
+            // colours at half the size, so finer ones are averaged.
+            let (sw, sh) = match pic.p.layout {
+                DAV1D_PIXEL_LAYOUT_I444 => (w, h),
+                DAV1D_PIXEL_LAYOUT_I422 if i > 0 => (pw, h),
+                _ => (pw, ph),
+            };
+            let ptr = pic.data[i]?.as_ptr() as *const u8;
+            let stride = pic.stride[(i > 0) as usize];
+            // SAFETY: rav1d guarantees `sh` rows, `stride` bytes apart, with
+            // `sw` samples each. The picture outlives the closure.
+            let row = |y: usize| unsafe { std::slice::from_raw_parts(ptr.offset(y as isize * stride), sw * bps) };
+            plane.reserve_exact(pw * bps * ph);
+            if (sw, sh) == (pw, ph) && pic.p.bpc <= 10 {
+                (0..ph).for_each(|y| plane.extend_from_slice(row(y)));
+                continue;
+            }
+            shrink(plane, row, (sw, sh), (pw, ph), pic.p.bpc as u32);
         }
         // SAFETY: the picture keeps its header alive.
         let said = pic.seq_hdr.map(|h| unsafe { h.as_ref() }).map(|h| Codes {
@@ -158,6 +167,37 @@ impl Av1Cpu {
             interlaced: false,
             gpu: None,
         })
+    }
+}
+
+/// Writes a plane of `from` samples as one of `to`, with ten bits instead of
+/// twelve.
+fn shrink<'a>(
+    out: &mut Vec<u8>,
+    row: impl Fn(usize) -> &'a [u8],
+    from: (usize, usize),
+    to: (usize, usize),
+    bits: u32,
+) {
+    let read = |row: &[u8], x: usize| match bits {
+        8 => row[x] as u32,
+        _ => u16::from_le_bytes([row[2 * x], row[2 * x + 1]]) as u32,
+    };
+    // With an odd size the last sample stands for itself.
+    let (dx, dy) = ((from.0 > to.0) as usize, (from.1 > to.1) as usize);
+    let shift = 2 + bits.saturating_sub(10);
+    for y in 0..to.1 {
+        let (y0, y1) = (y << dy, ((y << dy) + dy).min(from.1 - 1));
+        let (a, b) = (row(y0), row(y1));
+        for x in 0..to.0 {
+            let (x0, x1) = (x << dx, ((x << dx) + dx).min(from.0 - 1));
+            let sum = read(a, x0) + read(a, x1) + read(b, x0) + read(b, x1);
+            let mean = (sum + (1 << (shift - 1))) >> shift;
+            match bits {
+                8 => out.push(mean as u8),
+                _ => out.extend_from_slice(&(mean.min(1023) as u16).to_le_bytes()),
+            }
+        }
     }
 }
 

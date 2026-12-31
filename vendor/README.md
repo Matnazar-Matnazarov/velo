@@ -25,3 +25,20 @@ folder). They are changed here as listed below.
   picture this is normal, and it was an error that ended decoding there.
 - `cros-codecs`: start codes of H.264 and HEVC are searched for with `memchr`
   instead of byte by byte.
+- `cros-codecs`, AV1, compared call by call with what ffmpeg tells the driver:
+  - film grain: the picture with the grain gets a surface of its own, and later
+    pictures refer to the one without;
+  - a frame is submitted with its last tile. When its header and its tiles came
+    apart, the next header was read with the state from before the frame;
+  - global motion: a term was missing in the coding of its parameters, the last
+    reference had none of its defaults, and whether they are valid was computed
+    in too few bits;
+  - the size to render at no longer makes a new context for every picture, and
+    pictures may be smaller than the largest of the sequence;
+  - streams without order hints, and OBUs without their size, are read;
+  - after a keyframe that is shown there are no references;
+  - black and white is refused, for the CPU to decode.
+- `cros-codecs`: a VA config is made for whichever profile the driver has. Mesa
+  without H.264 ended the program.
+- `cros-codecs`: damaged AV1 and VP9 is an error where it was a panic, and a HEVC
+  slice without a single reference no longer loops for ever.
