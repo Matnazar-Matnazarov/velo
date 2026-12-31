@@ -4,7 +4,7 @@
 #   irm https://raw.githubusercontent.com/Matnazar-Matnazarov/velo/main/install.ps1 | iex
 #
 # The same line again updates it. Windows removes it under "Installed apps".
-# $env:VELO_VERSION = "0.3.0" picks a version, $env:VELO_URL another place to
+# $env:VELO_VERSION = "0.4.0" picks a version, $env:VELO_URL another place to
 # load the files from.
 & {
     $ErrorActionPreference = "Stop"
