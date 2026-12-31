@@ -19,7 +19,8 @@ struct Uniforms {
     tone: [[f32; 4]; 3],
     /// Quad scale in clip space (letterbox), semi-planar flag, table flag.
     scale: [f32; 4],
-    /// Quad centre in clip space; zw unused.
+    /// Quad centre in clip space, and how far the colours of a texel are from
+    /// where the texture has them, in texture coordinates.
     shift: [f32; 4],
     /// 2x2 matrix (row by row) turning screen into texture coordinates.
     turn: [f32; 4],
@@ -92,11 +93,62 @@ fn table(c: vec3<f32>) -> vec3<f32> {
         + textureLoad(cube, low + 1, 0).rgb * least;
 }
 
+fn plain(uv: vec2<f32>) -> f32 {
+    return textureSampleLevel(ty, samp, uv, 0.0).r;
+}
+
+// Catmull-Rom: edges stay sharp where plain mixing blurs them. The sampler
+// mixes two of the four samples each way; the corners weigh next to nothing.
+fn larger(uv: vec2<f32>, size: vec2<f32>) -> f32 {
+    let p = uv * size;
+    let c = floor(p - 0.5) + 0.5;
+    let f = p - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = 1.0 - w0 - w3;
+    let t0 = (c - 1.0) / size;
+    let t12 = (c + w2 / w12) / size;
+    let t3 = (c + 2.0) / size;
+    let w = vec4<f32>(w12.x * w0.y, w0.x * w12.y, w3.x * w12.y, w12.x * w3.y);
+    let m = w12.x * w12.y;
+    let sum = m * plain(t12) + w.x * plain(vec2<f32>(t12.x, t0.y)) + w.y * plain(vec2<f32>(t0.x, t12.y))
+        + w.z * plain(vec2<f32>(t3.x, t12.y)) + w.w * plain(vec2<f32>(t12.x, t3.y));
+    return sum / (m + w.x + w.y + w.z + w.w);
+}
+
+// The mean of what lies under a pixel of the screen, looked at in steps of no
+// more than a sample. Fewer would leave out some of it, and fine detail
+// flickers when it moves.
+fn smaller(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, ratio: f32) -> f32 {
+    let n = clamp(i32(ceil(ratio)), 2, 6);
+    var sum = 0.0;
+    for (var i = 0; i < n * n; i++) {
+        let at = (vec2<f32>(f32(i % n), f32(i / n)) + 0.5) / f32(n) - 0.5;
+        sum += plain(uv + dx * at.x + dy * at.y);
+    }
+    return sum / f32(n * n);
+}
+
 @fragment
 fn fs(i: V) -> @location(0) vec4<f32> {
-    let y = textureSample(ty, samp, i.uv).r;
-    let c = textureSample(tu, samp, i.uv).rg;
-    let v = textureSample(tv, samp, i.uv).r;
+    let size = vec2<f32>(textureDimensions(ty));
+    let dx = dpdx(i.uv);
+    let dy = dpdy(i.uv);
+    // Samples of the video for each pixel of the screen, turned or not.
+    let step = (abs(dx) + abs(dy)) * size;
+    let ratio = max(step.x, step.y);
+    var y: f32;
+    if (ratio > 1.01) {
+        y = smaller(i.uv, dx, dy, ratio);
+    } else if (ratio < 0.99) {
+        y = larger(i.uv, size);
+    } else {
+        y = plain(i.uv);
+    }
+    // The eye sees colours less sharply, and there are fewer samples of them.
+    let c = textureSampleLevel(tu, samp, i.uv + u.shift.zw, 0.0).rg;
+    let v = textureSampleLevel(tv, samp, i.uv + u.shift.zw, 0.0).r;
     // scale.z = 1: semi-planar (U and V interleaved in one texture).
     let uv = select(vec2<f32>(c.r, v), c, u.scale.z > 0.5);
     let yuv = vec3<f32>(y, uv) + u.offset.xyz;
@@ -499,12 +551,16 @@ impl Picture {
         // Adjustments are made to what is seen, so after the table if there is
         // one, and else for free within the matrix.
         let table = self.color.cube().is_some();
+        // The samples of colour are not in the middle of the four pixels they
+        // are for but on their left edge, and in the corner in HDR video.
+        let chroma = (self.size.0.div_ceil(2) as f32, self.size.1.div_ceil(2) as f32);
+        let corner = if self.color.wide { 0.25 / chroma.1 } else { 0.0 };
         let new = Uniforms {
             rows: if table { rows } else { view.tone.apply(rows) },
             offset,
             tone: view.tone.on_rgb(),
             scale: [place.scale.0, place.scale.1, flag(self.format.semi_planar()), flag(table)],
-            shift: [place.shift.0, place.shift.1, 0.0, 0.0],
+            shift: [place.shift.0, place.shift.1, 0.25 / chroma.0, corner],
             turn: view.turn.matrix(),
         };
         if self.uniforms_are != Some(new) {
@@ -639,15 +695,78 @@ mod tests {
         }
     }
 
+    fn graphics() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("skip: no GPU");
+            return None;
+        };
+        let deep = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        let wanted = wgpu::DeviceDescriptor { required_features: deep, ..Default::default() };
+        Some(pollster::block_on(adapter.request_device(&wanted)).unwrap())
+    }
+
+    /// Red, green and blue of every pixel of a picture shown at `target`.
+    fn seen(size: (u32, u32), target: (u32, u32), y: impl Fn(u32, u32) -> u8, u: impl Fn(u32, u32) -> u8) -> Option<Vec<[u8; 3]>> {
+        let (device, queue) = graphics()?;
+        let screen = wgpu::TextureFormat::Rgba8Unorm;
+        let mut picture = Picture::new(&device, &queue, screen);
+        let ((w, h), (cw, ch)) = (size, (size.0 / 2, size.1 / 2));
+        let fill = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> u8| (0..w * h).map(|i| f(i % w, i / w)).collect::<Vec<u8>>();
+        let planes = [fill(w, h, &y), fill(cw, ch, &u), fill(cw, ch, &|_, _| 128)];
+        let strides = [w as usize, cw as usize, cw as usize];
+        let f = VideoFrame { pts: 0, width: w, height: h, format: PixelFormat::I420, planes, strides, gpu: None, color: BT709 };
+        picture.show(f);
+        assert!(picture.prepare(View::default(), target));
+        let texture = crate::make_target(&device, screen, target);
+        let shot = crate::read_back(&device, &queue, &texture, |pass| picture.draw(pass)).unwrap();
+        Some(shot.rgb.as_chunks::<3>().0.to_vec())
+    }
+
+    /// Stripes too fine for the screen turn grey; with one sample for each
+    /// pixel some of them came out black and others white.
+    #[test]
+    fn fine_detail_does_not_flicker_in_a_small_window() {
+        for width in [300, 500, 640, 730, 820, 1200] {
+            let height = width * 9 / 16;
+            let stripes = |x: u32, _| if x.is_multiple_of(2) { 16 } else { 235 };
+            let Some(got) = seen((1920, 1080), (width, height), stripes, |_, _| 128) else { return };
+            let row = &got[(height / 2 * width) as usize..][4..width as usize - 4];
+            let (least, most) = (row.iter().map(|p| p[0]).min().unwrap(), row.iter().map(|p| p[0]).max().unwrap());
+            assert!(most - least < 90, "{width}: {least} to {most}");
+        }
+    }
+
+    /// Larger than it is, a picture keeps its brightness, and an edge stays
+    /// sharper than mixing the two samples next to it would leave it.
+    #[test]
+    fn edges_stay_sharp_in_a_large_window() {
+        let edge = |x: u32, _| if x < 32 { 60 } else { 180 };
+        let Some(got) = seen((64, 64), (512, 512), edge, |_, _| 128) else { return };
+        let row: Vec<i32> = got[256 * 512..][..512].iter().map(|p| p[0] as i32).collect();
+        let level = |y: i32| ((y - 16) as f32 * 255.0 / 219.0).round() as i32;
+        assert!((row[100] - level(60)).abs() <= 1 && (row[400] - level(180)).abs() <= 1, "{} {}", row[100], row[400]);
+        let steepest = row.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        // Eight pixels for every sample: plain mixing climbs an eighth each.
+        assert!(steepest as f32 > (level(180) - level(60)) as f32 / 8.0 * 1.2, "{steepest}");
+    }
+
+    /// Where the colour changes, not half a pixel beside it.
+    #[test]
+    fn colours_are_where_they_belong() {
+        // Blue from the sample on that is on the left edge of pixel 32.
+        let Some(got) = seen((64, 64), (64, 64), |_, _| 120, |x, _| if x < 16 { 90 } else { 170 }) else { return };
+        let row: Vec<i32> = got[32 * 64..][..64].iter().map(|p| p[2] as i32).collect();
+        // Pixel 32 has the new colour in full, 31 is half way, 30 has the old.
+        assert!((row[32] - row[40]).abs() <= 1 && (row[30] - row[20]).abs() <= 1, "{:?}", &row[28..36]);
+        assert!((row[31] - (row[20] + row[40]) / 2).abs() <= 2, "{:?}", &row[28..36]);
+    }
+
     /// Pictures arrive whole, whatever their width and padding, also when the
     /// buffers they travel in are used again.
     #[test]
     fn pictures_arrive_in_the_textures() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return eprintln!("skip: no GPU");
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some((device, queue)) = graphics() else { return };
         for (width, height, pad) in [(333u32, 77u32, 11usize), (512, 64, 0)] {
             let texture = |w, h| {
                 device.create_texture(&wgpu::TextureDescriptor {
@@ -711,13 +830,8 @@ mod tests {
     /// ordinary and HDR.
     #[test]
     fn the_shader_agrees_with_the_formulas() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return eprintln!("skip: no GPU");
-        };
-        let deep = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
-        let wanted = wgpu::DeviceDescriptor { required_features: deep, ..Default::default() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wanted)).unwrap();
+        let Some((device, queue)) = graphics() else { return };
+        let deep = device.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         let screen = wgpu::TextureFormat::Rgba8Unorm;
         let mut picture = Picture::new(&device, &queue, screen);
         let hdr = Color { matrix: velo_core::ColorSpace::Bt2020, full_range: false, transfer: velo_core::Transfer::Pq, wide: true };

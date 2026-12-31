@@ -18,5 +18,7 @@ folder). They are changed here as listed below.
 - `cros-codecs`: HEVC scaling list reference checked (a damaged stream panicked).
 - `pulseaudio` 0.3.2: reads in steps of 16 KiB. It cleared 2 MiB on each of its
   40 wakeups a second, which was more work than decoding the sound.
+- `pulseaudio`: a stream that the server ends, as when its device goes away, is
+  dropped. Whoever waited for its end did so for ever, and closing it hung.
 - `cros-codecs`: start codes of H.264 and HEVC are searched for with `memchr`
   instead of byte by byte.

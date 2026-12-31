@@ -8,6 +8,8 @@ Versions follow [Semantic Versioning](https://semver.org).
   ordinary screen: highlights keep their shape and hues stay what they are.
   Before, they were pale and grey. Screenshots and the pictures over the seek
   bar are done the same way
+- Pictures are sharper in a window larger than the video, and fine detail no
+  longer flickers in a smaller one. Colours sit exactly on what they belong to
 - Colours follow what the video or the file says instead of being guessed from
   its height, and videos with the full range of brightness are no longer too
   dark in the shadows and too bright in the lights
@@ -20,6 +22,9 @@ Versions follow [Semantic Versioning](https://semver.org).
   sound that starts later than the picture is waited for
 - On a computer too slow for a video the sound no longer breaks up: pictures are
   left out instead, and the rest stay on time
+- When headphones are pulled out or the sound server starts again, the video
+  goes on and so does the sound, on the device that is there then. Before, the
+  picture stood still
 - A video that was watched before starts right where it was left, without
   showing its beginning first
 - Keeping the pitch at speeds other than 1x takes a twentieth of the processor
