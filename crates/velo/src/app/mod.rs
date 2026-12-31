@@ -76,6 +76,8 @@ pub enum Wake {
     Shot(Result<shot::Saved, String>),
     /// A cover, a frame of the A-B range or a picture of a preview.
     Made(Made),
+    /// The sound device is gone.
+    SoundLost,
 }
 
 struct Player {
@@ -143,6 +145,8 @@ struct Player {
     subs: SubTracks,
     /// Stream index of the audio track playing.
     audio_track: Option<usize>,
+    /// Failed attempts to find another sound device after one was lost.
+    sound_tries: u32,
     /// Loop points: start, and end once it is set.
     loop_ab: Option<(Micros, Option<Micros>)>,
     /// Playback stopped at the end of the A-B range; playing on starts at A.
@@ -276,6 +280,7 @@ impl Player {
             broken: None,
             subs: SubTracks::default(),
             audio_track: None,
+            sound_tries: 0,
             loop_ab: None,
             range_done: false,
             view: velo_render::View::default(),
@@ -423,6 +428,12 @@ impl ApplicationHandler<Wake> for Player {
                 self.osd.flash(Flash::Text(text));
             }
             Wake::Made(m) => self.on_made(m),
+            Wake::SoundLost => {
+                self.reopen_sound();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             Wake::Frames => {}
         }
     }

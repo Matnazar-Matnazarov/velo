@@ -71,6 +71,20 @@ impl Clock {
         self.apply_volume();
     }
 
+    /// Goes on without sound.
+    pub fn detach_audio(&mut self) {
+        let now = self.system_now();
+        self.audio = None;
+        self.last_audio = None;
+        self.hold_since = None;
+        self.set(now);
+    }
+
+    /// Whether there is a device that takes sound.
+    pub fn is_heard(&self) -> bool {
+        self.audio.as_ref().is_some_and(|a| !a.is_lost())
+    }
+
     fn system_now(&self) -> Micros {
         if self.paused {
             self.base

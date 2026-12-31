@@ -17,7 +17,8 @@ impl Player {
         hungry.store(true, Ordering::SeqCst);
         let mut audio_out = None;
         let mut no_device = None;
-        let open_audio = |a: &velo_core::StreamInfo| match velo_audio::AudioOutput::open(a.sample_rate) {
+        let proxy_of_sound = self.proxy.clone();
+        let open_audio = |a: &velo_core::StreamInfo| match open_sound(a.sample_rate, proxy_of_sound) {
             Ok(o) => {
                 let sink = o.sink();
                 audio_out = Some(o);
@@ -69,6 +70,7 @@ impl Player {
         self.meter = Meter::new();
         self.saved_at = Instant::now();
         self.decoder = pipeline.info.decoder;
+        self.sound_tries = 0;
         self.audio_track = pipeline.info.audio.as_ref().map(|a| a.index);
         self.subs.open(&self.path, &pipeline.info.subtitle_tracks);
         // Shape and tone carry over to the next file; the rest is per video.
@@ -111,6 +113,48 @@ impl Player {
             self.publish(true);
         }
         Ok(())
+    }
+
+    /// The sound device is gone, as when headphones are pulled out: goes on
+    /// with the one that is there now, or silently until there is one.
+    pub(super) fn reopen_sound(&mut self) {
+        // A sound server that starts again takes a moment.
+        const TRIES: u32 = 20;
+        if self.clock.is_heard() {
+            // It was about a file that is closed by now.
+            return;
+        }
+        let (Some(p), Some(stream)) = (&mut self.pipeline, self.audio_track) else { return };
+        let rate = p.info.audio_tracks.iter().find(|a| a.index == stream).map_or(48_000, |a| a.sample_rate);
+        match open_sound(rate, self.proxy.clone()) {
+            Ok(o) => {
+                p.set_sink(Some(o.sink()));
+                if let Err(e) = p.set_audio(stream) {
+                    log::warn!("no sound: {e}");
+                }
+                self.clock.attach_audio(o);
+                self.sound_tries = 0;
+                if !self.ended {
+                    self.seek_to(self.shown_pts);
+                }
+            }
+            Err(e) => {
+                log::warn!("no sound: {e}");
+                if self.sound_tries == 0 {
+                    p.set_sink(None);
+                    self.clock.detach_audio();
+                    self.osd.flash(Flash::Text(fill(t().no_sound, &[&e])));
+                }
+                self.sound_tries += 1;
+                if self.sound_tries < TRIES {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("velo-sound".into()).stack_size(64 << 10).spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = proxy.send_event(Wake::SoundLost);
+                    });
+                }
+            }
+        }
     }
 
     /// Opens `path` here; on failure shows the start screen with the reason.
@@ -316,4 +360,11 @@ pub fn spawn_window(file: Option<&std::path::Path>) {
         }
         Err(e) => log::warn!("new window: {e}"),
     }
+}
+
+/// Opens the sound device, which asks for another one when it is gone.
+fn open_sound(rate: u32, proxy: EventLoopProxy<Wake>) -> velo_core::Result<velo_audio::AudioOutput> {
+    velo_audio::AudioOutput::open(rate, move || {
+        let _ = proxy.send_event(Wake::SoundLost);
+    })
 }

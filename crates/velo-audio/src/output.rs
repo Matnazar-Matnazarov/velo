@@ -355,11 +355,17 @@ pub struct AudioOutput {
     /// Whether the device stream is running (ALSA refuses to pause a stream
     /// that never started).
     running: std::cell::Cell<bool>,
+    /// The device is gone and will not take any more sound.
+    lost: Arc<AtomicBool>,
 }
 
 impl AudioOutput {
     /// Opens the default device, at `rate` Hz if it accepts that (no resampling).
-    pub fn open(rate: u32) -> Result<Self> {
+    /// `on_lost` is called once if it goes away, as when headphones are pulled
+    /// out or the sound server ends; what is there then has to be opened anew.
+    pub fn open(rate: u32, on_lost: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        let lost = Arc::new(AtomicBool::new(false));
+        let on_lost = Arc::new(on_lost);
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or_else(|| Error::Unsupported("no audio device".into()))?;
         let def = device.default_output_config().map_err(|e| Error::Unsupported(format!("audio device: {e}")))?;
@@ -368,11 +374,21 @@ impl AudioOutput {
         let try_rate = |r: u32| -> Result<(cpal::Stream, Arc<Shared>)> {
             let config = cpal::StreamConfig { channels, sample_rate: r, buffer_size: cpal::BufferSize::Fixed(r / 20) };
             let shared = Arc::new(Shared::new(r, channels as usize));
+            let (lost, on_lost) = (lost.clone(), on_lost.clone());
+            let failed = move |e: cpal::Error| {
+                log::warn!("audio stream: {e}");
+                use cpal::ErrorKind::{DeviceNotAvailable, HostUnavailable, StreamInvalidated};
+                if matches!(e.kind(), DeviceNotAvailable | HostUnavailable | StreamInvalidated)
+                    && !lost.swap(true, Ordering::Relaxed)
+                {
+                    on_lost();
+                }
+            };
             let stream = match fmt {
-                cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared.clone()),
-                cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared.clone()),
-                cpal::SampleFormat::I32 => build::<i32>(&device, &config, shared.clone()),
-                _ => build::<f32>(&device, &config, shared.clone()),
+                cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared.clone(), failed),
+                cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared.clone(), failed),
+                cpal::SampleFormat::I32 => build::<i32>(&device, &config, shared.clone(), failed),
+                _ => build::<f32>(&device, &config, shared.clone(), failed),
             }?;
             Ok((stream, shared))
         };
@@ -383,7 +399,12 @@ impl AudioOutput {
                 try_rate(def.sample_rate())?
             }
         };
-        Ok(Self { stream, shared, running: std::cell::Cell::new(false) })
+        Ok(Self { stream, shared, running: std::cell::Cell::new(false), lost })
+    }
+
+    /// Whether the device is gone.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     pub fn sink(&self) -> AudioSink {
@@ -482,6 +503,7 @@ fn build<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     shared: Arc<Shared>,
+    failed: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream> {
     device
         .build_output_stream::<T, _, _>(
@@ -491,7 +513,7 @@ fn build<T: SizedSample + FromSample<f32>>(
                 let delay = ts.playback.checked_duration_since(ts.callback).unwrap_or_default();
                 shared.fill(out, delay);
             },
-            |e| log::warn!("audio stream: {e}"),
+            failed,
             None,
         )
         .map_err(|e| Error::Unsupported(format!("audio stream: {e}")))

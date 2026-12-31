@@ -45,7 +45,9 @@ type OpenDecoder = fn(&StreamInfo, Mode) -> velo_core::Result<Box<dyn VideoDecod
 pub enum Command {
     Seek(Micros),
     /// Take sound from another stream; followed by a seek.
-    Audio(usize, Box<AudioDecoder>),
+    Audio(usize, Box<AudioDecoder>, AudioSink),
+    /// There is nothing to play sound on any more.
+    Silence,
     Stop,
 }
 
@@ -233,12 +235,21 @@ impl Pipeline {
     /// caller seeks afterwards, so both start again from the same place.
     pub fn set_audio(&self, stream: usize) -> Result<(), String> {
         let info = self.info.audio_tracks.iter().find(|s| s.index == stream).ok_or("no such track")?;
-        if self.sink.is_none() {
-            return Err("no audio device".into());
-        }
+        let sink = self.sink.clone().ok_or("no audio device")?;
         let decoder = AudioDecoder::new(info).map_err(|e| e.to_string())?;
-        let _ = self.cmd.send(Command::Audio(stream, Box::new(decoder)));
+        let _ = self.cmd.send(Command::Audio(stream, Box::new(decoder), sink));
         Ok(())
+    }
+
+    /// Sends the sound to `sink` from the next `set_audio` on, or nowhere from
+    /// now on.
+    pub fn set_sink(&mut self, sink: Option<AudioSink>) {
+        if sink.is_none() {
+            let _ = self.cmd.send(Command::Silence);
+        }
+        if let Some(old) = std::mem::replace(&mut self.sink, sink) {
+            old.interrupt();
+        }
     }
 
     pub fn seek(&self, to: Micros) {
@@ -386,12 +397,13 @@ impl<W: Fn()> Worker<W> {
             };
             match command {
                 Command::Stop => return Err(Stopped),
-                Command::Audio(stream, new) => {
-                    if let Some(a) = &mut self.audio {
-                        a.stream = stream;
-                        a.decoder = *new;
-                        a.sink.clear();
-                    }
+                Command::Audio(stream, decoder, sink) => {
+                    sink.clear();
+                    self.audio = Some(Audio { stream, decoder: *decoder, sink });
+                    self.place.sound = None;
+                }
+                Command::Silence => {
+                    self.audio = None;
                     self.place.sound = None;
                 }
                 Command::Seek(to) => {
@@ -853,6 +865,37 @@ mod timing_tests {
         let Some((shown, worst, gaps)) = play(open) else { return };
         assert_eq!(gaps, 0, "the sound stopped");
         assert!(worst < 1_800 && shown > 10, "{shown} pictures, up to {worst} ms late");
+    }
+
+    /// As when headphones are pulled out: the picture goes on, and the sound
+    /// with it once there is another device.
+    #[test]
+    fn goes_on_when_the_sound_device_is_lost() {
+        if !std::path::Path::new(CLIP).exists() {
+            return eprintln!("skip: fixture missing");
+        }
+        let mut device = None;
+        let audio = |a: &StreamInfo| Some(device.insert(ManualDevice::new(a.sample_rate)).sink());
+        let mut p = Pipeline::start(CLIP.into(), Mode::Cpu, 0, audio, || {}).unwrap();
+        // Nobody takes sound from it, so pictures stop coming after a while.
+        while p.frames.recv_timeout(Duration::from_millis(300)).is_ok() {}
+        p.set_sink(None);
+        assert!(p.frames.recv_timeout(Duration::from_secs(5)).is_ok(), "stuck without a device");
+        assert!(p.set_audio(p.info.audio_tracks[0].index).is_err());
+
+        let new = ManualDevice::new(44_100);
+        p.set_sink(Some(new.sink()));
+        p.set_audio(p.info.audio_tracks[0].index).unwrap();
+        p.seek(2_000_000);
+        let limit = Instant::now() + Duration::from_secs(5);
+        let heard = loop {
+            assert!(Instant::now() < limit, "no sound on the new device");
+            let _ = p.frames.recv_timeout(Duration::from_millis(20));
+            if let (Some(at), 1..) = new.pull(441) {
+                break at;
+            }
+        };
+        assert!((2_000_000..2_200_000).contains(&heard), "sound from {heard}");
     }
 
     #[test]
