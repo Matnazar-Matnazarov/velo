@@ -138,6 +138,7 @@ fn shot_with(name: &str, size: (f32, f32), subtitles: &str, set: impl FnOnce(&mu
         chapters: &chapters,
         speed: 1.0,
         waits: None,
+        live: false,
         ..Default::default()
     };
     set(&mut o, &mut v);
@@ -278,6 +279,7 @@ fn gallery() {
         v.info = vec!["Video: 1920×1080 H264, h264/vaapi, zero-copy".into(), "GPU: Intel(R) UHD Graphics".into()];
     });
     shot("loading", hd, |_, v| v.waits = Some(1.3));
+    shot("live", hd, |_, v| (v.live, v.duration, v.chapters) = (true, None, &[]));
     shot("help", hd, |o, _| o.toggle_help());
     shot("volume", hd, |o, v| {
         v.volume = 1.3;

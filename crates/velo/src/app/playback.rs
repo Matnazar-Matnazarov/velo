@@ -34,7 +34,7 @@ impl Player {
         self.last_pts = None;
         self.finish_at = None;
         self.stepping = false;
-        self.stepped = false;
+        (self.stepped, self.lost) = (false, false);
         self.ended = false;
         self.range_done = false;
         self.clock.reset_to(to);
@@ -89,7 +89,7 @@ impl Player {
                     // Playing on seeks to the same place, which asks again.
                     self.clock.hold(false);
                     self.clock.pause();
-                    (self.stalled, self.stepped) = (None, true);
+                    (self.stalled, self.stepped, self.lost) = (None, true, true);
                     self.osd.flash(Flash::Text(t().connection_lost.into()));
                     self.osd.poke();
                     self.window().request_redraw();
@@ -215,9 +215,7 @@ impl Player {
 
     /// A stream without an end: there is only what is sent now.
     pub(super) fn is_live(&self) -> bool {
-        self.pipeline.as_ref().is_some_and(|p| {
-            p.info.duration.is_none() && p.stream.as_ref().is_some_and(|s| s.len().is_none() && !s.can_jump())
-        })
+        self.pipeline.as_ref().and_then(|p| p.net.as_ref()).is_some_and(|n| n.is_live())
     }
 
     /// Stands still while the network does not keep up, until there is enough
@@ -225,24 +223,22 @@ impl Player {
     fn mind_network(&mut self) -> Option<Instant> {
         /// So far behind the clock is a picture that is missing.
         const BEHIND: Micros = 60_000;
-        let p = self.pipeline.as_ref()?;
-        let stream = p.stream.as_ref()?;
+        let net = self.pipeline.as_ref()?.net.as_ref()?;
         let seeking = self.seek_target.is_some() || !self.started;
         let idle = self.clock.paused() && !seeking && self.stalled.is_none();
         if idle || self.ended || self.finish_at.is_some() {
             return None;
         }
-        let s = stream.state();
-        let second = p.rate.unwrap_or(256 << 10);
+        let s = net.state();
         if self.stalled.is_none() {
             // It is the network, and not a slow decoder.
-            let short = !s.full && s.ahead < second / 4;
+            let short = !s.full && s.ahead < 0.25;
             let behind = self.clock.now() > self.shown_pts + self.frame_time + BEHIND;
             let missing = self.next.is_none() && (seeking || behind);
             if short && missing {
                 // At the start and after a seek there is nothing ready yet.
                 self.stalls += !seeking as u64;
-                log::debug!("waiting for the network, {} bytes ahead", s.ahead);
+                log::debug!("waiting for the network, {:.1} s ahead", s.ahead);
                 self.stalled = Some(Instant::now());
                 self.clock.hold(true);
                 if !seeking {
@@ -252,7 +248,7 @@ impl Player {
             }
         } else {
             // The more often it happens, the more is kept ready.
-            let enough = second * (1 + self.stalls.min(9));
+            let enough = 1.0 + self.stalls.min(9) as f64;
             if self.next.is_some() && (s.full || s.ahead >= enough || self.clock.paused()) {
                 self.stalled = None;
                 self.clock.hold(false);
@@ -269,6 +265,9 @@ impl Player {
         if self.ended || self.range_done {
             self.seek_to(self.range_start());
             self.clock.resume();
+        } else if self.lost && self.is_live() {
+            // What is sent now is all there is to go on with.
+            return self.ask_for(self.path.clone());
         } else {
             if self.stepped {
                 self.seek_to(self.seek_target.unwrap_or(self.shown_pts));

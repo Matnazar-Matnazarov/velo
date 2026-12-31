@@ -108,3 +108,31 @@ ffmpeg $q $moving $tone -vf fps=25 -c:v mpeg2video -b:v 2M -bf 2 -g 12 -pix_fmt 
 ffmpeg $q $moving $tone -vf fps=25 -c:v mpeg1video -b:v 1M -bf 2 -g 15 -pix_fmt yuv420p -c:a mp2 -f mpeg "$d/mpeg1.mpg"
 ffmpeg $q -i "$d/mpeg2.mkv" -an -c copy "$d/mpeg2.mp4"
 for f in mpeg2.vob mpeg2.ts mpeg2.mkv mpeg2.mp4 mpeg1.mpg; do pictures "$d/$f" "$d/$f.yuv"; done
+
+# HTTP Live Streaming: films in pieces of 2 s, in the ways they are put up.
+hls() { # NAME, then what to make in the folder of that name
+  mkdir -p "$d/hls/$1"
+  (cd "$d/hls/$1" && shift && ffmpeg $q "$@")
+}
+film="-f lavfi -i testsrc2=size=640x360:rate=30:duration=10 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=10"
+h264="-c:v libx264 -preset veryfast -pix_fmt yuv420p -g 30 -keyint_min 30 -sc_threshold 0 -c:a aac -b:a 96k"
+pieces="-f hls -hls_time 2 -hls_playlist_type vod"
+hls ts $film $h264 -b:v 600k $pieces -hls_segment_filename '%d.ts' list.m3u8
+hls one $film $h264 -b:v 600k $pieces -hls_segment_type fmp4 -hls_flags single_file list.m3u8
+# Two qualities, with the sound on its own.
+hls mp4 $film -f lavfi -i testsrc2=size=1280x720:rate=30:duration=10 -map 2:v -map 0:v -map 1:a $h264 -b:v:0 2500k -b:v:1 500k \
+  $pieces -hls_segment_type fmp4 -master_pl_name master.m3u8 -hls_segment_filename '%v_%d.m4s' \
+  -var_stream_map 'v:0,agroup:s,name:high v:1,agroup:s,name:low a:0,agroup:s,default:yes,language:uz,name:sound' '%v.m3u8'
+# Two in transport streams, each with its sound.
+hls two $film -f lavfi -i testsrc2=size=1280x720:rate=30:duration=10 -map 2:v -map 1:a -map 0:v -map 1:a $h264 -b:v:0 2500k -b:v:1 500k \
+  $pieces -master_pl_name master.m3u8 -hls_segment_filename '%v_%d.ts' -var_stream_map 'v:0,a:0,name:high v:1,a:1,name:low' '%v.m3u8'
+# Locked, and with sound that has no container.
+printf 'velo test key 16' > "$t/key"
+printf 'key\n%s\n' "$t/key" > "$t/keyinfo"
+hls locked $film $h264 -b:v 600k $pieces -hls_key_info_file "$t/keyinfo" -hls_segment_filename '%d.ts' list.m3u8
+cp "$t/key" "$d/hls/locked/key"
+hls packed $film -map 0:v $h264 -b:v 600k $pieces -hls_segment_filename 'v%d.ts' video.m3u8 \
+  -map 1:a -c:a aac -b:a 96k -f segment -segment_format adts -segment_time 2 \
+  -segment_list_type m3u8 -segment_list sound.m3u8 'a%d.aac'
+printf '%s\n' '#EXTM3U' '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="s",NAME="Sound",DEFAULT=YES,URI="sound.m3u8"' \
+  '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="s"' video.m3u8 > "$d/hls/packed/master.m3u8"

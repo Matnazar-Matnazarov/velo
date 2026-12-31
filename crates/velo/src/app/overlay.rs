@@ -56,6 +56,7 @@ impl Player {
             paused: self.clock.paused() || self.ended,
             volume: self.clock.volume(),
             muted: self.clock.muted(),
+            live: self.is_live(),
             remaining: self.settings.remaining,
             fullscreen,
             maximized: window.is_maximized(),

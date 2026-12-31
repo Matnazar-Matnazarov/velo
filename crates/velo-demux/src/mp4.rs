@@ -12,6 +12,8 @@ use crate::{Source, chapters};
 use crate::samples::{Pieces, Sample, Samples, Table};
 
 struct TrackState {
+    /// Its number in the file.
+    id: u32,
     samples: Samples,
     timescale: u64,
     /// Added to its times, to start together with the picture.
@@ -39,6 +41,10 @@ pub struct Mp4Demuxer {
     lost: bool,
     /// Samples that could not be read since the last one that could.
     failed: u32,
+    /// Where to look for the next fragment, if the file is still being sent.
+    next: Option<u64>,
+    /// What fragments do not say.
+    usual: Vec<TrexBox>,
 }
 
 fn us(t: i64, timescale: u64) -> Micros {
@@ -390,8 +396,7 @@ fn index(raw: Vec<u8>) -> Result<(MoovBox, Vec<u8>)> {
 }
 
 /// The boxes of the file, up to one that is damaged or cut off.
-fn top_boxes(file: &Source, size: u64) -> impl Iterator<Item = TopBox> + '_ {
-    let mut at = 0u64;
+fn top_boxes(file: &Source, size: u64, mut at: u64) -> impl Iterator<Item = TopBox> + '_ {
     std::iter::from_fn(move || {
         if at.checked_add(8)? > size {
             return None;
@@ -414,6 +419,13 @@ fn top_boxes(file: &Source, size: u64) -> impl Iterator<Item = TopBox> + '_ {
         at += len;
         Some(found)
     })
+}
+
+/// Where the data of a fragment ends. Once that has been read, nobody can go
+/// back there in a file that is still being sent.
+fn behind(file: &Source, size: u64, moof: &TopBox) -> Option<u64> {
+    let data = top_boxes(file, size, moof.at + moof.len).find(|b| &b.name == b"mdat")?;
+    Some(data.at + data.len)
 }
 
 /// Adds the samples of a fragment that starts at `start` in the file.
@@ -500,7 +512,7 @@ impl Mp4Demuxer {
     pub fn open(file: Source) -> Result<Self> {
         let size = file.size()?;
         // A damaged file may be full of empty boxes, hence the limit.
-        let raw_moov = top_boxes(&file, size)
+        let raw_moov = top_boxes(&file, size, 0)
             .take(100_000)
             .find(|b| &b.name == b"moov")
             .and_then(|b| b.read(&file))
@@ -508,6 +520,7 @@ impl Mp4Demuxer {
         let (mut moov, raw_moov) = index(raw_moov.bytes.into_inner())?;
         // Files recorded in fragments continue the index all over the file.
         let mut fragments: HashMap<u32, Pieces> = HashMap::new();
+        let mut next = None;
         if let Some(mvex) = &moov.mvex {
             for trak in &moov.traks {
                 // Some have the beginning in the usual tables.
@@ -517,7 +530,7 @@ impl Mp4Demuxer {
                 std::iter::from_fn(|| start.next()).for_each(|s| pieces.push(s));
                 fragments.insert(trak.tkhd.track_id, pieces);
             }
-            for b in top_boxes(&file, size).filter(|b| &b.name == b"moof") {
+            for b in top_boxes(&file, size, 0).filter(|b| &b.name == b"moof") {
                 let Some(mut raw) = b.read(&file) else { break };
                 match parse(&mut raw, |c, size| MoofBox::read_box(c, size)) {
                     Ok(moof) => add_fragment(&moof, b.at, &mvex.trexs, &mut fragments),
@@ -526,8 +539,14 @@ impl Mp4Demuxer {
                         break;
                     }
                 }
+                // The others are not there yet.
+                if file.is_endless() {
+                    next = behind(&file, size, &b);
+                    break;
+                }
             }
         }
+        let usual = moov.mvex.take().map_or_else(Vec::new, |m| m.trexs);
         moov.traks.sort_by_key(|t| t.tkhd.track_id);
 
         let mut streams = Vec::new();
@@ -713,7 +732,7 @@ impl Mp4Demuxer {
                 first.any(|s| read_sample(&file, size, &s).is_ok_and(|b| mend::from_keyframe(&mut streams[index], &b)));
                 samples.restart();
             }
-            tracks.push(TrackState { samples, timescale, shift });
+            tracks.push(TrackState { id: trak.tkhd.track_id, samples, timescale, shift });
         }
         for t in &mut tracks {
             // A damaged file may say anything; no real one is off by an hour.
@@ -721,7 +740,28 @@ impl Mp4Demuxer {
         }
 
         titles.iter_mut().for_each(|t| t.0 = (t.0 - picture).max(0));
-        Ok(Self { file, size, streams, tracks, duration, video, chapters: chapters::listed(index_bytes), titles, lost: false, failed: 0 })
+        let chapters = chapters::listed(index_bytes);
+        Ok(Self { file, size, streams, tracks, duration, video, chapters, titles, lost: false, failed: 0, next, usual })
+    }
+
+    /// When the first sample is to be shown.
+    pub(crate) fn first(&self) -> Option<Micros> {
+        self.tracks.iter().filter_map(|t| t.samples.next_pts().map(|p| t.time(p))).min()
+    }
+
+    /// Takes in the next fragment of a file that is still being sent.
+    fn more(&mut self) -> Option<()> {
+        let b = top_boxes(&self.file, self.size, self.next?).find(|b| &b.name == b"moof")?;
+        self.next = behind(&self.file, self.size, &b);
+        let mut pieces: HashMap<u32, Pieces> = self.tracks.iter().map(|t| (t.id, Pieces::default())).collect();
+        match parse(&mut b.read(&self.file)?, |c, size| MoofBox::read_box(c, size)) {
+            Ok(moof) => add_fragment(&moof, b.at, &self.usual, &mut pieces),
+            Err(e) => log::warn!("mp4: a damaged fragment: {e}"),
+        }
+        for t in &mut self.tracks {
+            t.samples = Samples::pieces(pieces.remove(&t.id).unwrap_or_default());
+        }
+        Some(())
     }
 
     fn next_track(&self) -> Option<usize> {
@@ -748,7 +788,13 @@ impl Demuxer for Mp4Demuxer {
         // A place on the disk that cannot be read takes a few samples with it;
         // where all fail, the disk is gone.
         const MOST: u32 = 50;
-        while let Some(i) = self.next_track() {
+        loop {
+            let Some(i) = self.next_track() else {
+                match self.more() {
+                    Some(()) => continue,
+                    None => break,
+                }
+            };
             let t = &mut self.tracks[i];
             let Some(s) = t.samples.next() else { break };
             let is_video = Some(i) == self.video;
@@ -762,7 +808,12 @@ impl Demuxer for Mp4Demuxer {
             }
             let data = match read_sample(&self.file, self.size, &s) {
                 Ok(data) => data,
-                Err(e) if self.failed >= MOST => return Err(e),
+                // Half a piece of a film in pieces, which goes on in another quality.
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof && self.file.is_endless() => {
+                    self.next = None;
+                    break;
+                }
+                Err(e) if self.failed >= MOST || self.file.is_remote() => return Err(e),
                 Err(e) => {
                     log::warn!("mp4: a sample at {} cannot be read: {e}", s.offset);
                     self.failed += 1;

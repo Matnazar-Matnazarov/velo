@@ -178,6 +178,34 @@ fn hevc_sps(record: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// The parameter sets in a record.
+pub fn sets(record: &[u8], hevc: bool) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut list = |mut at: usize, count: usize| {
+        for _ in 0..count {
+            let end = past_sets(record, at, 1)?;
+            found.push(&record[at + 2..end]);
+            at = end;
+        }
+        Some(at)
+    };
+    let read = |list: &mut dyn FnMut(usize, usize) -> Option<usize>| {
+        if hevc {
+            let mut at = 23;
+            for _ in 0..*record.get(22)? {
+                let count = record.get(at + 1..at + 3)?;
+                at = list(at + 3, u16::from_be_bytes([count[0], count[1]]) as usize)?;
+            }
+        } else {
+            let at = list(6, (record.get(5)? & 0x1f) as usize)?;
+            list(at + 1, *record.get(at)? as usize)?;
+        }
+        Some(())
+    };
+    let _ = read(&mut list);
+    found
+}
+
 /// The NAL units of a packet that has their lengths, in `size` bytes each.
 fn with_lengths(mut b: &[u8], size: usize) -> Option<Vec<&[u8]>> {
     let mut units = Vec::new();
@@ -271,6 +299,19 @@ mod tests {
         assert_eq!(avcc(&NO_AVCC), Some(false));
         assert_eq!(hvcc(&NO_HVCC), Some(false));
         assert_eq!(hvcc(&NO_HVCC[..22]), None);
+    }
+
+    #[test]
+    fn sets_are_taken_out_of_records() {
+        let good = [1, 100, 0, 31, 0xff, 0xe1, 0, 2, 0x67, 0xaa, 1, 0, 2, 0x68, 0xbb];
+        assert_eq!(sets(&good, false), [[0x67, 0xaa], [0x68, 0xbb]]);
+        let mut hevc = NO_HVCC.to_vec();
+        hevc[22] = 2;
+        hevc.extend([0xa0, 0, 1, 0, 2, 0x40, 1, 0xa1, 0, 2, 0, 1, 0x42, 0, 1, 0x43]);
+        assert_eq!(sets(&hevc, true), [&[0x40, 1][..], &[0x42], &[0x43]]);
+        for n in 0..hevc.len() {
+            assert!(sets(&hevc[..n], true).len() < 3 && sets(&good[..n.min(14)], false).len() < 2);
+        }
     }
 
     #[test]

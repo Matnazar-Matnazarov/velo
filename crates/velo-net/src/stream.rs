@@ -32,9 +32,9 @@ const LEFT: Duration = Duration::from_secs(15);
 /// Pauses before each new try after a request that failed. The network may
 /// need a while, as after a change of the access point.
 #[cfg(not(any(test, feature = "testing")))]
-const PAUSES: [u64; 14] = [0, 300, 1000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000];
+pub(crate) const PAUSES: [u64; 14] = [0, 300, 1000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000];
 #[cfg(any(test, feature = "testing"))]
-const PAUSES: [u64; 4] = [0, 10, 20, 50];
+pub(crate) const PAUSES: [u64; 4] = [0, 10, 20, 50];
 
 struct Block {
     /// Where in the block `data` begins: requests start anywhere.
@@ -79,6 +79,8 @@ struct Held {
     /// `None` while the end is not known.
     len: Option<u64>,
     ahead: u64,
+    /// Bytes used in a second, or what is likely.
+    rate: u64,
     /// Someone wants the reader to give up; more than one may.
     stops: u32,
     /// Why nothing more comes. There is no use in trying again for everything
@@ -176,10 +178,10 @@ struct Shared {
 }
 
 /// How loading goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct State {
-    /// Bytes loaded ahead of what was read last.
-    pub ahead: u64,
+    /// Seconds loaded ahead of what was read last.
+    pub ahead: f64,
     /// No more will be loaded before something is read.
     pub full: bool,
 }
@@ -201,7 +203,7 @@ impl Drop for Handle {
 }
 
 /// What a server says when it does not give what was asked for.
-fn refusal(status: u16) -> io::Error {
+pub(crate) fn refusal(status: u16) -> io::Error {
     let kind = match status {
         401 | 403 => io::ErrorKind::PermissionDenied,
         404 | 410 => io::ErrorKind::NotFound,
@@ -211,7 +213,7 @@ fn refusal(status: u16) -> io::Error {
 }
 
 /// Whether it may go better the next time.
-fn is_hopeless(status: u16) -> bool {
+pub(crate) fn is_hopeless(status: u16) -> bool {
     (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
 }
 
@@ -240,7 +242,7 @@ impl Stream {
             url: url.clone(),
             moved: Mutex::new(Some(r.url.clone())),
             parts: r.status == 206,
-            held: Mutex::new(Held { len, ahead: LEAST_AHEAD, now: 1, ..Default::default() }),
+            held: Mutex::new(Held { len, ahead: LEAST_AHEAD, rate: 256 << 10, now: 1, ..Default::default() }),
             changed: Condvar::new(),
         });
         let stream = Stream(Arc::new(Handle(shared)));
@@ -268,7 +270,10 @@ impl Stream {
 
     /// Bytes that are used in a second: how much is loaded ahead depends on it.
     pub fn set_rate(&self, rate: u64) {
-        self.lock().ahead = rate.saturating_mul(AHEAD).clamp(LEAST_AHEAD, MOST_AHEAD);
+        let mut h = self.lock();
+        h.rate = rate.max(1);
+        h.ahead = rate.saturating_mul(AHEAD).clamp(LEAST_AHEAD, MOST_AHEAD);
+        drop(h);
         self.0.0.changed.notify_all();
     }
 
@@ -277,7 +282,18 @@ impl Stream {
         let l = h.lanes.iter().filter(|l| l.is_on()).max_by_key(|l| l.used);
         let ahead = l.map_or(0, |l| l.at.saturating_sub(l.reader));
         let whole = l.is_none_or(|l| h.len.is_some_and(|len| l.at >= len));
-        State { ahead, full: whole || ahead >= h.ahead }
+        State { ahead: ahead as f64 / h.rate as f64, full: whole || ahead >= h.ahead }
+    }
+
+    /// The address that was asked for.
+    pub fn address(&self) -> Url {
+        self.0.0.url.clone()
+    }
+
+    /// Where it is, after all that the server said about that.
+    pub fn url(&self) -> Url {
+        let moved = self.0.0.moved.lock().unwrap().clone();
+        moved.unwrap_or_else(|| self.0.0.url.clone())
     }
 
     /// Why loading was given up. It is taken up again by `go_on`.
