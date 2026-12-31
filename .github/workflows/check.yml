@@ -26,6 +26,19 @@ jobs:
           path: /var/tmp/velo-fixtures
           retention-days: 3
 
+  # The line in the README, on systems where nothing is prepared.
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["debian:12", "debian:13", "ubuntu:24.04", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck install.sh scripts/*.sh
+      - run: docker run --rm -v "$PWD:/velo:ro" ${{ matrix.system }} sh /velo/scripts/try-install.sh
+
   linux:
     needs: clips
     runs-on: ubuntu-24.04
@@ -67,6 +80,13 @@ jobs:
           path: /var/tmp/velo-fixtures
       - run: cargo clippy --release --workspace --all-targets -- -D warnings
       - run: cargo test --release --workspace -- --nocapture
+      - name: The line in the README, in the PowerShell that comes with Windows
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | iex
+          $said = & "$env:LOCALAPPDATA\Programs\Velo\velo.exe" --version | Out-String
+          if ($said -notmatch "^velo \d") { throw "velo.exe says: $said" }
+          if (Get-ChildItem $env:TEMP -Filter "velo-*-*-*") { throw "files left behind" }
       - name: Interface through Direct3D
         run: cargo test --release -p velo gallery -- --ignored --nocapture
         env:

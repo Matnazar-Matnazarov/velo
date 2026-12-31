@@ -86,6 +86,16 @@ jobs:
           esac
           velo --version
           test -f /usr/share/applications/velo.desktop
+      # The script people run has to understand what this release is made of.
+      - uses: actions/checkout@v7
+        with:
+          path: source
+      - name: Install it by the script
+        run: |
+          command -v curl || apt-get install -y curl || pacman -S --noconfirm curl
+          (cd dist && sha256sum * > SHA256SUMS)
+          VELO_URL="file://$PWD/dist" sh source/install.sh
+          ~/.local/bin/velo --version
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
