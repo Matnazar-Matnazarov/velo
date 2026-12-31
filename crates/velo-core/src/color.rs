@@ -27,6 +27,16 @@ impl ColorSpace {
             Self::Bt2020 => (0.2627, 0.0593),
         }
     }
+
+    /// Red, green and blue of a colour as video has it, in limited range.
+    pub fn rgb(self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+        let (kr, kb) = self.weights();
+        let y = (y as f32 - 16.0) / 219.0;
+        let (cb, cr) = ((cb as f32 - 128.0) / 112.0, (cr as f32 - 128.0) / 112.0);
+        let (r, b) = (y + (1.0 - kr) * cr, y + (1.0 - kb) * cb);
+        let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
+        [r, g, b].map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
+    }
 }
 
 /// How values stand for light.
@@ -271,6 +281,14 @@ mod tests {
 
     fn color(primaries: u8, transfer: u8, matrix: u8) -> Color {
         Codes { primaries, transfer, matrix, full_range: None }.resolve(1080)
+    }
+
+    #[test]
+    fn colours_of_video() {
+        assert_eq!(ColorSpace::Bt709.rgb(16, 128, 128), [0, 0, 0]);
+        assert_eq!(ColorSpace::Bt601.rgb(235, 128, 128), [255, 255, 255]);
+        let is_red = |c: [u8; 3]| c.iter().zip([255, 0, 0]).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(is_red(ColorSpace::Bt709.rgb(63, 102, 240)) && is_red(ColorSpace::Bt601.rgb(81, 90, 240)));
     }
 
     #[test]

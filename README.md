@@ -127,7 +127,7 @@ Also:
 - HDR10 and HLG videos in the right colours on an ordinary screen
 - turning the picture left, right and upside down, and mirroring it
 - pictures over the seek bar, chapters, stepping by single frames
-- audio and subtitle tracks, SRT, WebVTT, SSA and ASS files, subtitle delay and size
+- audio and subtitle tracks, subtitles from files, as text or as pictures, their delay and size
 - A-B repeat with marks you can drag and the frames between them
 - the current picture as PNG and on the clipboard
 - videos from the web and live television (HLS), by their address
@@ -157,8 +157,10 @@ with speech in the middle. Of DTS-HD the DTS core is played, and of Dolby Atmos
 its 7.1 channels.
 
 **Subtitles:** SRT, WebVTT, SSA, ASS and the text of MP4, inside the video or next
-to it. Arabic and Indic letters are not joined yet, and the effects `Banner` and
-`Scroll` stand still.
+to it. Also those that are pictures: of Blu-rays (PGS, `.sup`), of DVDs (VobSub, `.idx`
+with `.sub`) and of European television (DVB). A film copied from a DVD has its
+languages and colours when the `.IFO` file is still beside it. Arabic and Indic letters
+are not joined yet, and the effects `Banner` and `Scroll` stand still.
 
 **From the web:** the address of a video file, `http` or `https`, plays like a file on
 the disk: <kbd>Ctrl</kbd>+<kbd>V</kbd> opens the one on the clipboard, and so does
@@ -170,7 +172,7 @@ Live television and films that come in pieces (HLS, `.m3u8`) play too. The quali
 the network, and never goes above what the screen can show. What shops lock with DRM does
 not play.
 
-Not there yet: subtitles that are pictures, as on Blu-ray and DVD.
+Not there yet: AVI and WMV files, DivX and VC-1, the menus of DVDs, and teletext.
 
 ## Keys
 

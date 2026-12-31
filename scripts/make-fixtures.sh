@@ -33,6 +33,36 @@ ffmpeg $q -i "$d/h264_high.mp4" -f lavfi -i sine=frequency=880:duration=5 -i "$t
   -metadata:s:s:0 language=uzb -metadata:s:s:1 language=eng "$d/tracks.mkv"
 ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a -map 0:s:0 -c:v copy -c:a copy -c:s mov_text -map_chapters -1 "$d/tracks.mp4"
 ffmpeg $q -i "$d/tracks.mkv" -map 0:v -map 0:a:0 -c copy "$d/chapters.mp4"
+# Subtitles that are pictures: a white block at the times of the text above, as
+# on a Blu-ray, on a DVD and on television.
+bytes() { for b; do printf "\\$(printf %03o "$b")"; done; }
+segment() { # KIND, time in ms, then what is in it
+  kind=$1 at=$(($2 * 90)); shift 2
+  printf PG
+  bytes $((at >> 24)) $((at >> 16 & 255)) $((at >> 8 & 255)) $((at & 255)) 0 0 0 0 "$kind" $(($# >> 8)) $(($# & 255)) "$@"
+}
+clear() { # when
+  segment 22 "$1" 5 0 2 208 16 0 1 0 0 0 0
+  segment 23 "$1" 1 0 1 64 2 88 2 128 0 60
+  segment 128 "$1"
+}
+block() { # from, to
+  segment 22 "$1" 5 0 2 208 16 0 0 128 0 0 1 0 0 0 0 1 64 2 88
+  segment 23 "$1" 1 0 1 64 2 88 2 128 0 60
+  segment 20 "$1" 0 0 1 235 128 128 255
+  segment 21 "$1" 0 0 0 192 0 1 108 2 128 0 60 $(for _ in $(seq 60); do echo 0 194 128 1 0 0; done)
+  segment 128 "$1"
+  clear "$2"
+}
+# ffmpeg takes the first for the start of the file.
+{ clear 0; block 500 2000; block 3000 4500; clear 5000; } > "$t/blocks.sup"
+with="$q -i $d/h264_high.mp4 -fix_sub_duration -i $t/blocks.sup -map 0:v -map 1:s"
+ffmpeg $with -c copy "$d/pgs.mkv"
+ffmpeg $with -c copy -f mpegts -mpegts_m2ts_mode 1 "$d/pgs.m2ts"
+ffmpeg $with -c:v copy -c:s dvdsub "$d/vobsub.mkv"
+ffmpeg $with -c:v mpeg2video -b:v 4M -c:s dvdsub -f vob "$d/vobsub.vob"
+ffmpeg $with -c:v copy -c:s dvbsub "$d/dvbsub.ts"
+
 # Pictures after a keyframe that name ones before it, as in many films.
 ffmpeg $q -f lavfi -i testsrc2=s=640x360:r=30:d=10 -pix_fmt yuv420p -c:v libx264 -preset slow \
   -x264-params open-gop=1:bframes=3:b-pyramid=normal:keyint=30:min-keyint=30:ref=4 "$d/open_gop.mp4"

@@ -13,7 +13,7 @@
     <ul>
       <li>Pictures over the seek bar, chapters and exact frame stepping</li>
       <li>AAC, AC-3, DTS, Opus, FLAC and more, with surround sound mixed to stereo</li>
-      <li>Audio and subtitle tracks, SRT and WebVTT files</li>
+      <li>Audio and subtitle tracks, with SRT, WebVTT and styled ASS files, and the subtitles of Blu-rays and DVDs</li>
       <li>Speed from 0.25 to 3 times with the pitch kept, A-B repeat</li>
       <li>Playlist of the folder, and resuming where you stopped</li>
     </ul>

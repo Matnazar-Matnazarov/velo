@@ -388,7 +388,7 @@ impl Canvas {
     }
 }
 
-fn new_id() -> u64 {
+pub(crate) fn new_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed)
 }

@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use velo_audio::{AudioDecoder, AudioSink};
 use velo_core::{
-    Chapter, Codec, Demuxer, Error, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame,
+    Chapter, Demuxer, Error, Micros, Packet, Playhead, StreamInfo, StreamKind, VideoDecoder, VideoFrame,
 };
 use velo_demux::{Net, Stream};
-use velo_subs::Cue;
+use velo_subs::{Cue, Packets};
 use velo_video::Mode;
 
 use crate::lang::{fill, t};
@@ -71,7 +71,7 @@ pub struct MediaInfo {
     pub audio: Option<StreamInfo>,
     /// Why the video plays without the sound it has.
     pub no_sound: Option<String>,
-    /// Every audio stream, and every subtitle stream that is text.
+    /// Every audio stream, and every subtitle stream that can be shown.
     pub audio_tracks: Vec<StreamInfo>,
     pub subtitle_tracks: Vec<StreamInfo>,
     pub chapters: Vec<Chapter>,
@@ -197,7 +197,7 @@ impl Pipeline {
         let video = streams.iter().find(|s| s.kind == StreamKind::Video).cloned().ok_or(t().no_video)?;
         let audio_tracks: Vec<StreamInfo> = streams.iter().filter(|s| s.kind == StreamKind::Audio).cloned().collect();
         let subtitle_tracks: Vec<StreamInfo> =
-            streams.iter().filter(|s| s.kind == StreamKind::Subtitle && s.codec.is_text()).cloned().collect();
+            streams.iter().filter(|s| s.kind == StreamKind::Subtitle && s.codec.is_subtitle()).cloned().collect();
         // The default track first, then the others, until one can be decoded.
         let mut order: Vec<&StreamInfo> = audio_tracks.iter().collect();
         order.sort_by_key(|s| !s.default);
@@ -223,7 +223,7 @@ impl Pipeline {
                 }
             }
         }
-        let text_codecs: Vec<_> = subtitle_tracks.iter().map(|s| (s.index, s.codec)).collect();
+        let subtitles = subtitle_tracks.iter().map(|s| (s.index, Packets::new(s.codec, &s.extradata))).collect();
         let sink = audio.as_ref().map(|a| a.sink.clone());
         let duration = demux.duration();
         let keyframes = demux.keyframes();
@@ -267,7 +267,7 @@ impl Pipeline {
                     mode,
                     decoder,
                     audio,
-                    text_codecs,
+                    subtitles,
                     playhead: head,
                     commands,
                     out,
@@ -421,7 +421,8 @@ struct Worker<W: Fn()> {
     mode: Mode,
     decoder: Box<dyn VideoDecoder>,
     audio: Option<Audio>,
-    text_codecs: Vec<(usize, Codec)>,
+    /// The streams of subtitles.
+    subtitles: Vec<(usize, Packets)>,
     playhead: Arc<Playhead>,
     commands: Receiver<Command>,
     out: SyncSender<Output>,
@@ -518,6 +519,11 @@ impl<W: Fn()> Worker<W> {
         if let Some(a) = &mut self.audio {
             a.decoder.reset();
             a.sink.clear();
+        }
+        for (stream, packets) in &mut self.subtitles {
+            for cue in packets.leave(self.place.newest) {
+                let _ = self.cues.send((*stream, cue));
+            }
         }
         self.place = Place::at(to);
         if let Err(e) = self.demux.seek(to) {
@@ -684,10 +690,10 @@ impl<W: Fn()> Worker<W> {
                     self.place.sound = Some(Sound { skip, channels, rate, pts });
                 }
             }
-        } else if let Some(&(_, codec)) = self.text_codecs.iter().find(|(i, _)| *i == p.stream)
-            && let Some(cue) = velo_subs::cue_from_packet(codec, &p)
-        {
-            let _ = self.cues.send((p.stream, cue));
+        } else if let Some((_, packets)) = self.subtitles.iter_mut().find(|(i, _)| *i == p.stream) {
+            for cue in packets.read(&p) {
+                let _ = self.cues.send((p.stream, cue));
+            }
         }
         Ok(())
     }
@@ -812,6 +818,46 @@ mod track_tests {
             // Without a sound device there is nothing to switch.
             assert!(p.set_audio(p.info.audio_tracks[1].index).is_err());
             assert!(p.set_audio(99).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod picture_subtitle_tests {
+    use super::*;
+    use velo_subs::Subtitles;
+
+    /// Those of the only track, from `from` to the end.
+    fn subtitles(name: &str, from: Micros) -> Option<Subtitles> {
+        let path = PathBuf::from("/var/tmp/velo-fixtures").join(name);
+        if !path.exists() {
+            eprintln!("skip {name}: fixture missing");
+            return None;
+        }
+        let p = Pipeline::start(path, Mode::Cpu, from, |_| None, || {}).unwrap();
+        assert_eq!(p.info.subtitle_tracks.len(), 1, "{name}");
+        while !matches!(p.frames.recv_timeout(Duration::from_secs(10)).expect("stalled"), Output::End { .. }) {}
+        let mut subs = Subtitles::pictures(name.into());
+        p.cues.try_iter().for_each(|(_, c)| subs.add(c));
+        Some(subs)
+    }
+
+    const CLIPS: [&str; 5] = ["pgs.mkv", "pgs.m2ts", "vobsub.mkv", "vobsub.vob", "dvbsub.ts"];
+
+    #[test]
+    fn come_and_go_in_time() {
+        for name in CLIPS {
+            let Some(subs) = subtitles(name, 0) else { continue };
+            let on: Vec<bool> = [250, 700, 1800, 2300, 3200, 4300, 4700].map(|t| subs.any(t * 1000)).into();
+            assert_eq!(on, [false, true, true, false, true, true, false], "{name}");
+        }
+    }
+
+    #[test]
+    fn are_there_after_a_seek_into_them() {
+        for name in CLIPS {
+            let Some(subs) = subtitles(name, 1_600_000) else { continue };
+            assert!(subs.any(1_700_000) && !subs.any(2_300_000) && subs.any(3_300_000), "{name}");
         }
     }
 }

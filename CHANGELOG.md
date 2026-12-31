@@ -68,6 +68,12 @@ Versions follow [Semantic Versioning](https://semver.org).
 - Dolby TrueHD plays, without losing a bit, in MKV, MP4 and `.m2ts`
 - Chapters of MP4 and MOV files are shown
 - An MP4 file with a place that cannot be read goes on behind it
+- Subtitles that are pictures are shown: those of Blu-rays (PGS), of DVDs
+  (VobSub) and of European television (DVB), inside the video and as `.sup` and
+  `.idx` files next to it. They are as sharp as the window allows, follow the
+  size you set and make room for the controls
+- Films copied from a DVD know the languages of their sound and subtitles, when
+  the `.IFO` file is still next to them
 - SubStation subtitles (`.ass`, `.ssa`, and inside MKV) look as they were made:
   fonts, colours, outlines, places, turning, movement, fading, drawn shapes and
   karaoke. The fonts come from the video itself or from the system

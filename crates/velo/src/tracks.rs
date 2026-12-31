@@ -69,7 +69,8 @@ impl SubTracks {
                 Extradata::Raw(h) if s.codec == Codec::Ass => Some(h.as_slice()),
                 _ => None,
             };
-            let subs = Subtitles::named(name(s, i), header);
+            let name = name(s, i);
+            let subs = if s.codec.is_pictures() { Subtitles::pictures(name) } else { Subtitles::named(name, header) };
             subs.prepare(&self.fonts);
             self.tracks.push(Track { subs, short: short_name(s, i), stream: Some(s.index) });
         }
@@ -77,13 +78,16 @@ impl SubTracks {
         self.at = if files > 0 { 0 } else { streams.iter().position(|s| s.default).unwrap_or(0) };
     }
 
+    /// Adds the tracks of a file, and says which is the first of them.
     fn load_quietly(&mut self, path: &Path) -> Option<usize> {
-        let subs = Subtitles::load(path)?;
-        subs.prepare(&self.fonts);
-        log::info!("subtitles: {} ({} cues)", subs.name, subs.count());
-        let short = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-        self.tracks.push(Track { subs, short, stream: None });
-        Some(self.tracks.len() - 1)
+        let first = self.tracks.len();
+        for subs in Subtitles::load(path) {
+            subs.prepare(&self.fonts);
+            log::info!("subtitles: {} ({} cues)", subs.name, subs.count());
+            let short = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+            self.tracks.push(Track { subs, short, stream: None });
+        }
+        (first < self.tracks.len()).then_some(first)
     }
 
     /// Adds a file the user picked and shows it. Returns its name.
@@ -152,6 +156,14 @@ impl SubTracks {
     pub fn attach(&mut self, fonts: Vec<Arc<[u8]>>) {
         self.fonts.attach(&fonts.into_iter().map(Bytes::held).collect::<Vec<_>>());
         self.stage = Stage::default();
+    }
+
+    /// Has what is needed at media time `t` read from files that are too large
+    /// to keep.
+    pub fn come_to(&mut self, t: Micros) {
+        if let Some(i) = self.selected() {
+            self.tracks[i].subs.come_to(t - self.delay);
+        }
     }
 
     /// Whether there is anything to show at media time `t`.

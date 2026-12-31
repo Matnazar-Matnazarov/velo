@@ -5,7 +5,7 @@
 use velo_core::Micros;
 
 use crate::cue::{Cue, Subtitles};
-use crate::draw::{Drawn, Layout, Picture, draw};
+use crate::draw::{Drawn, Layout, Picture, draw, new_id};
 use crate::fonts::{Fonts, Wanted};
 use crate::shape::point;
 use crate::style::{Event, Fade, Look, Path, Style, read};
@@ -163,6 +163,24 @@ fn adjust(event: &mut Event, s: &Screen) {
 }
 
 fn hold(cue: &Cue, subs: &Subtitles, at: Micros, screen: &Screen, fonts: &mut Fonts) -> Held {
+    if let Some(image) = &cue.line.image {
+        let drawn = image.draw(screen, new_id());
+        let middle = screen.video[1] + screen.video[3];
+        return Held {
+            cue: cue.id,
+            phase: Phase::After(0),
+            changes: Vec::new(),
+            path: None,
+            fade: None,
+            // Up from the controls, or not.
+            height: if drawn.block[1] + drawn.block[3] > middle { 0 } else { 2 },
+            layer: 0,
+            unit: (1.0, 1.0),
+            // It is where the file wants it.
+            moved: Some(0.0),
+            drawn,
+        };
+    }
     let (t, long) = (at as f32 / 1000.0, (cue.end - cue.start) as f32 / 1000.0);
     let (event, margins, layout, layer) = match &cue.line.ass {
         None => {
@@ -413,6 +431,25 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn pictures_make_room_for_the_controls() {
+        use crate::image::{Bitmap, Image};
+        let at = |y| {
+            let map = Bitmap::of(&[0; 800], 40, 20).unwrap().into();
+            let image = Image { screen: Some((1280, 720)), square: true, at: (600, y), map, colors: [[255; 4]].into() };
+            crate::Cue::image(0, 5_000_000, image)
+        };
+        let mut subs = Subtitles::pictures(String::new());
+        subs.add(at(20));
+        subs.add(at(680));
+        let mut stage = Stage::default();
+        let still = seen(&mut stage, &subs, 1.0, &SCREEN, 0.0);
+        assert_eq!(still, [[300.0, 10.0, 320.0, 20.0], [300.0, 340.0, 320.0, 350.0]]);
+        let lifted = seen(&mut stage, &subs, 1.0, &SCREEN, 50.0);
+        assert_eq!(lifted[0], [300.0, 10.0, 320.0, 20.0]);
+        assert!(lifted[1][3] <= 310.0, "{lifted:?}");
     }
 
     fn near(a: f32, b: f32) -> bool {

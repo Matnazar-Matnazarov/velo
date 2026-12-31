@@ -11,7 +11,7 @@ use velo_core::{Codec, Codes, Demuxer, Error, Extradata, Micros, Packet, Result,
 use crate::bits::{h264_size, hevc_size, nal_units};
 use crate::mpeg::{
     Frames, Picture, Pictures, Piecewise, STEP, find_frame, find_key, frame_header, micros, mpeg2_header, stamps,
-    starts_intra,
+    starts_intra, subtitles_back,
 };
 use crate::Source;
 
@@ -244,12 +244,12 @@ impl TsDemuxer {
                 && let Some(s) = section(c.payload, 2)
             {
                 let found = streams_of(s);
-                for (index, (pid, kind, codec, language)) in found.into_iter().enumerate() {
+                for (index, Found { pid, kind, codec, language, about }) in found.into_iter().enumerate() {
                     self.streams.push(StreamInfo {
                         index,
                         kind,
                         codec,
-                        extradata: Extradata::None,
+                        extradata: about,
                         width: 0,
                         height: 0,
                         sample_rate: 0,
@@ -293,7 +293,8 @@ impl TsDemuxer {
                 s.codec = c;
                 self.tracks[i].codec = c;
             }
-            if let Some(p) = pts {
+            // Subtitles may be sent long before their time, or late.
+            if let Some(p) = pts.filter(|_| s.kind != StreamKind::Subtitle) {
                 let f = firsts[i].get_or_insert(p);
                 *f = p.min(*f);
                 if s.kind == StreamKind::Video {
@@ -429,6 +430,11 @@ impl TsDemuxer {
             if !c.start {
                 if t.open && t.unit.len() < MAX_UNIT {
                     t.unit.extend_from_slice(c.payload);
+                    if is_whole(&t.unit)
+                        && let Some(u) = self.finish(i)
+                    {
+                        return Ok(Some(u));
+                    }
                 }
                 continue;
             }
@@ -438,6 +444,11 @@ impl TsDemuxer {
             (t.unit, t.open, t.entry) = (payload, true, entry);
             if done.is_some() {
                 return Ok(done);
+            }
+            if is_whole(&self.tracks[i].unit)
+                && let Some(u) = self.finish(i)
+            {
+                return Ok(Some(u));
             }
         }
     }
@@ -488,8 +499,29 @@ impl TsDemuxer {
                 t.pictures.push(&unit, pts, &mut self.cut);
                 self.take_pictures(i);
             }
+            Codec::Pgs | Codec::DvbSub => {
+                let Some(pts) = pts.or(t.last).map(time) else { return };
+                self.ready.push_back(Packet { stream: i, pts, dts: pts, duration: 0, keyframe: true, data: unit });
+            }
             _ => {}
         }
+    }
+
+    /// Subtitles that come shortly before `end` in the file.
+    fn subtitles_before(&mut self, end: u64) -> Result<VecDeque<Packet>> {
+        if self.file.is_remote() || !self.tracks.iter().any(|t| t.codec.is_pictures()) {
+            return Ok(VecDeque::new());
+        }
+        let from = end.saturating_sub(subtitles_back(self.len, self.duration));
+        self.go(self.cell_at(from))?;
+        while self.here() < end
+            && let Some((i, unit, pts, dts, entry)) = self.next_unit()?
+        {
+            if self.tracks[i].codec.is_pictures() {
+                self.queue(i, unit, pts, dts, entry);
+            }
+        }
+        Ok(std::mem::take(&mut self.ready))
     }
 
     /// Pictures that have been cut out of the units of stream `i`.
@@ -566,9 +598,25 @@ fn is_video(c: Codec) -> bool {
     matches!(c, Codec::H264 | Codec::Hevc | Codec::Mpeg2)
 }
 
-/// Streams of a program: number, kind, codec, language. Codecs this player does not
-/// know are listed as such, so that they can be named.
-fn streams_of(s: &[u8]) -> Vec<(u16, StreamKind, Codec, Option<String>)> {
+/// Whether all of a unit is there, if it says how long it is. The next one of
+/// subtitles may only come much later.
+fn is_whole(unit: &[u8]) -> bool {
+    let long = unit.get(4..6).map_or(0, |n| u16::from_be_bytes([n[0], n[1]]) as usize);
+    long > 0 && unit.len() >= 6 + long
+}
+
+/// A stream of a program.
+struct Found {
+    pid: u16,
+    kind: StreamKind,
+    codec: Codec,
+    language: Option<String>,
+    about: Extradata,
+}
+
+/// Codecs this player does not know are listed as such, so that they can be
+/// named.
+fn streams_of(s: &[u8]) -> Vec<Found> {
     let mut out = Vec::new();
     let word = |at: usize| s.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     let Some(info) = word(10) else { return out };
@@ -591,20 +639,25 @@ fn streams_of(s: &[u8]) -> Vec<(u16, StreamKind, Codec, Option<String>)> {
             // MPEG-4 and VC-1; then LATM.
             0x10 | 0xea => (StreamKind::Video, Codec::Unknown),
             0x11 => (StreamKind::Audio, Codec::Unknown),
+            0x90 => (StreamKind::Subtitle, Codec::Pgs),
+            0x06 if tags(about).any(|(tag, body)| tag == 0x59 && body.len() >= 8) => (StreamKind::Subtitle, Codec::DvbSub),
             // European broadcasts name AC-3, E-AC-3 and DTS in a descriptor.
             0x06 if let Some(codec) = tags(about).find_map(named) => (StreamKind::Audio, codec),
             // Nameless: found out from what is in it, unless it is known to be
-            // subtitles or teletext.
+            // teletext.
             0x06 if !tags(about).any(|(tag, _)| matches!(tag, 0x45 | 0x46 | 0x56 | 0x59)) => (StreamKind::Audio, GUESS),
             _ => continue,
         };
         let language = tags(about)
-            .find_map(|(tag, body)| body.get(..3).filter(|l| tag == 0x0a && l.iter().all(u8::is_ascii_alphabetic)))
+            .find_map(|(tag, body)| body.get(..3).filter(|l| matches!(tag, 0x0a | 0x59) && l.iter().all(u8::is_ascii_alphabetic)))
             .map(|l| String::from_utf8_lossy(l).to_lowercase());
-        out.push((pid & 0x1fff, kind, codec, language));
+        // The numbers of its pages, behind the language and the kind.
+        let pages = tags(about).find(|t| t.0 == 0x59).and_then(|t| t.1.get(4..8)).filter(|_| codec == Codec::DvbSub);
+        let about = pages.map_or(Extradata::None, |p| Extradata::Raw(p.to_vec()));
+        out.push(Found { pid: pid & 0x1fff, kind, codec, language, about });
     }
     // Pictures first, as in other containers.
-    out.sort_by_key(|s| s.1 != StreamKind::Video);
+    out.sort_by_key(|s| s.kind != StreamKind::Video);
     out
 }
 
@@ -681,7 +734,9 @@ impl Demuxer for TsDemuxer {
             return Err(Error::Unsupported("a stream without an end has no places to go to".into()));
         }
         let (pos, t) = find_key(self, self.first, self.len, to)?;
+        let subtitles = self.subtitles_before(pos)?;
         self.go(pos)?;
+        self.ready = subtitles;
         Ok(t)
     }
 }

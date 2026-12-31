@@ -2,6 +2,7 @@
 
 mod bits;
 mod chapters;
+mod disc;
 mod ebml;
 mod hls;
 mod mend;
@@ -35,7 +36,7 @@ pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
 /// The same, with what it is loaded with if it comes over the network.
 pub fn open_media(path: &Path) -> Result<(Box<dyn Demuxer>, Option<Net>)> {
     let source = Source::open(path)?;
-    let Some(stream) = source.stream().cloned() else { return Ok((open_source(source)?, None)) };
+    let Some(stream) = source.stream().cloned() else { return Ok((open_beside(source, disc::Disc::next_to(path))?, None)) };
     let mut head = [0; 16];
     let n = stream.read_at(&mut head, 0)?;
     if velo_net::Playlist::is_one(&head[..n]) {
@@ -55,6 +56,11 @@ fn is_mp4(head: &[u8]) -> bool {
 }
 
 pub fn open_source(source: Source) -> Result<Box<dyn Demuxer>> {
+    open_beside(source, None)
+}
+
+/// `disc` is what lies next to the file about it.
+fn open_beside(source: Source, disc: Option<disc::Disc>) -> Result<Box<dyn Demuxer>> {
     let mut head = [0u8; 204 * 9];
     let n = source.read_at(&mut head, 0)?;
     if n >= 4 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
@@ -64,7 +70,7 @@ pub fn open_source(source: Source) -> Result<Box<dyn Demuxer>> {
         return Ok(Box::new(Mp4Demuxer::open(source)?));
     }
     if ps::is_program_stream(&head[..n]) {
-        return Ok(Box::new(PsDemuxer::open(source)?));
+        return Ok(Box::new(PsDemuxer::open(source, disc)?));
     }
     if ts::layout(&head[..n]).is_some() {
         return Ok(Box::new(TsDemuxer::open(source)?));
